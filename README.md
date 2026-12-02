@@ -1,5 +1,8 @@
 # SumSync
 
+[![CI](https://github.com/SUM-Soft/sum-sync/actions/workflows/ci.yml/badge.svg)](https://github.com/SUM-Soft/sum-sync/actions/workflows/ci.yml)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
+
 **A 100% native Rust file synchronization and versioned backup engine by [SUMsoft Solutions](https://sumsoftsolutions.com/).**
 
 > **Core Principle: Zero silent data loss.**  
