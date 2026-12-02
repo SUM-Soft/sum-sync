@@ -207,9 +207,9 @@ impl RelPath {
     /// NFC-normalized) powered by ICU4X (`icu_casemap`), folding multi-character mappings such as
     /// `ß`/`ẞ` -> `ss` and `ﬁ` -> `fi`.
     ///
-    /// For endpoint-accurate collision and case-only rename detection (avoiding false `ß` vs `ss`
-    /// collisions on Windows NTFS and OneDrive), use [`crate::EndpointCapabilities::case_fold`].
-    pub fn case_folded(&self) -> String {
+    /// Named `case_folded_full` explicitly so callers do not confuse it with endpoint-specific
+    /// folding. Prefer [`crate::EndpointCapabilities::case_fold`] in planner code.
+    pub fn case_folded_full(&self) -> String {
         CASE_MAPPER.fold_string(&self.0).nfc().collect()
     }
 
@@ -231,7 +231,7 @@ impl RelPath {
         match mode {
             CaseFoldingMode::None => self.0.clone(),
             CaseFoldingMode::UnicodeSimple => self.case_folded_simple(),
-            CaseFoldingMode::UnicodeFull => self.case_folded(),
+            CaseFoldingMode::UnicodeFull => self.case_folded_full(),
         }
     }
 }

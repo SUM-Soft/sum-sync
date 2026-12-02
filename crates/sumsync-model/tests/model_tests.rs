@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashSet};
 
+use proptest::prelude::*;
 use sumsync_model::{
     Action, AuditOutcome, BaselineEntry, CaseFoldingMode, CompareMethod, CompareOutcome,
     ConfigError, Conflict, ConflictKind, ConflictPolicy, ContentHash, DecisionReason, DeltaBatch,
@@ -106,25 +107,28 @@ fn relpath_normalizes_unicode_to_nfc_consistently() {
 fn relpath_full_unicode_case_folding_via_icu_casemap() {
     let upper = RelPath::new("Readme.md").unwrap();
     let lower = RelPath::new("readme.md").unwrap();
-    assert_eq!(upper.case_folded(), lower.case_folded());
+    assert_eq!(upper.case_folded_full(), lower.case_folded_full());
 
     // Accented Latin across NFC/NFD + case
     let cafe_upper = RelPath::new("CAF\u{00c9}/DOC.TXT").unwrap();
     let cafe_nfd = RelPath::new("Cafe\u{0301}/doc.txt").unwrap();
-    assert_eq!(cafe_upper.case_folded(), cafe_nfd.case_folded());
+    assert_eq!(cafe_upper.case_folded_full(), cafe_nfd.case_folded_full());
 
     // German sharp S (ß / ẞ / SS)
     let strasse_eszett = RelPath::new("Stra\u{00df}e.txt").unwrap();
     let strasse_cap_eszett = RelPath::new("STRA\u{1e9e}E.txt").unwrap();
     let strasse_ss = RelPath::new("STRASSE.txt").unwrap();
-    assert_eq!(strasse_eszett.case_folded(), "strasse.txt");
-    assert_eq!(strasse_cap_eszett.case_folded(), "strasse.txt");
-    assert_eq!(strasse_ss.case_folded(), "strasse.txt");
+    assert_eq!(strasse_eszett.case_folded_full(), "strasse.txt");
+    assert_eq!(strasse_cap_eszett.case_folded_full(), "strasse.txt");
+    assert_eq!(strasse_ss.case_folded_full(), "strasse.txt");
 
     // Greek final sigma (ς -> σ) vs capital sigma (Σ -> σ)
     let greek_upper = RelPath::new("\u{038c}\u{0394}\u{039f}\u{03a3}.txt").unwrap(); // ΌΔΟΣ
     let greek_lower = RelPath::new("\u{03cc}\u{03b4}\u{03bf}\u{03c2}.txt").unwrap(); // όδος
-    assert_eq!(greek_upper.case_folded(), greek_lower.case_folded());
+    assert_eq!(
+        greek_upper.case_folded_full(),
+        greek_lower.case_folded_full()
+    );
     assert_eq!(
         greek_upper.case_folded_simple(),
         greek_lower.case_folded_simple()
@@ -135,16 +139,22 @@ fn relpath_full_unicode_case_folding_via_icu_casemap() {
     let turkish_dotless_low = RelPath::new("\u{0131}stanbul.txt").unwrap(); // ı
     let ascii_cap_i = RelPath::new("Istanbul.txt").unwrap();
     let ascii_low_i = RelPath::new("istanbul.txt").unwrap();
-    assert_eq!(turkish_dotted_cap.case_folded(), "i\u{0307}stanbul.txt");
+    assert_eq!(
+        turkish_dotted_cap.case_folded_full(),
+        "i\u{0307}stanbul.txt"
+    );
     assert_eq!(
         turkish_dotted_cap.case_folded_simple(),
         "\u{0130}stanbul.txt"
     );
     assert_eq!(
-        turkish_dotless_low.case_folded(),
+        turkish_dotless_low.case_folded_full(),
         turkish_dotless_low.case_folded_simple()
     );
-    assert_eq!(ascii_cap_i.case_folded(), ascii_low_i.case_folded());
+    assert_eq!(
+        ascii_cap_i.case_folded_full(),
+        ascii_low_i.case_folded_full()
+    );
     assert_eq!(
         ascii_cap_i.case_folded_simple(),
         ascii_low_i.case_folded_simple()
@@ -153,7 +163,10 @@ fn relpath_full_unicode_case_folding_via_icu_casemap() {
     // Georgian Mtavruli (Unicode 11+: Ა U+1C90 -> ა U+10D0) — proves full modern Unicode table
     let georgian_upper = RelPath::new("\u{1c90}\u{1c91}.txt").unwrap();
     let georgian_lower = RelPath::new("\u{10d0}\u{10d1}.txt").unwrap();
-    assert_eq!(georgian_upper.case_folded(), georgian_lower.case_folded());
+    assert_eq!(
+        georgian_upper.case_folded_full(),
+        georgian_lower.case_folded_full()
+    );
     assert_eq!(
         georgian_upper.case_folded_simple(),
         georgian_lower.case_folded_simple()
@@ -162,7 +175,7 @@ fn relpath_full_unicode_case_folding_via_icu_casemap() {
     // Kelvin sign (U+212A -> k) and Angstrom sign (U+212B -> NFC U+00C5 Å -> å)
     let kelvin = RelPath::new("\u{212a}.txt").unwrap();
     let ascii_k = RelPath::new("k.txt").unwrap();
-    assert_eq!(kelvin.case_folded(), ascii_k.case_folded());
+    assert_eq!(kelvin.case_folded_full(), ascii_k.case_folded_full());
     assert_eq!(kelvin.case_folded_simple(), ascii_k.case_folded_simple());
 
     let angstrom = RelPath::new("\u{212b}.txt").unwrap();
@@ -170,23 +183,23 @@ fn relpath_full_unicode_case_folding_via_icu_casemap() {
     let latin_a_ring_lower = RelPath::new("\u{00e5}.txt").unwrap();
     // NFC normalizes ANGSTROM SIGN U+212B directly to LATIN CAPITAL LETTER A WITH RING ABOVE U+00C5
     assert_eq!(angstrom, latin_a_ring_upper);
-    assert_eq!(angstrom.case_folded(), latin_a_ring_lower.as_str());
+    assert_eq!(angstrom.case_folded_full(), latin_a_ring_lower.as_str());
     assert_eq!(angstrom.case_folded_simple(), latin_a_ring_lower.as_str());
 
     // Ligatures, micro sign, long s, Cyrillic
     assert_eq!(
-        RelPath::new("\u{fb01}le.txt").unwrap().case_folded(),
+        RelPath::new("\u{fb01}le.txt").unwrap().case_folded_full(),
         "file.txt"
     );
     assert_eq!(
         RelPath::new("\u{00b5}m/\u{212a}/\u{017f}")
             .unwrap()
-            .case_folded(),
+            .case_folded_full(),
         "\u{03bc}m/k/s"
     );
     let cyr_mixed = RelPath::new("Привет/Файл.txt").unwrap();
     let cyr_upper = RelPath::new("ПРИВЕТ/ФАЙЛ.TXT").unwrap();
-    assert_eq!(cyr_mixed.case_folded(), cyr_upper.case_folded());
+    assert_eq!(cyr_mixed.case_folded_full(), cyr_upper.case_folded_full());
 
     // Separate idempotency checks for BOTH Full and Simple case folding
     for sample in [
@@ -201,8 +214,8 @@ fn relpath_full_unicode_case_folding_via_icu_casemap() {
         &angstrom,
         &cyr_upper,
     ] {
-        let once_full = sample.case_folded();
-        let twice_full = RelPath::new(&once_full).unwrap().case_folded();
+        let once_full = sample.case_folded_full();
+        let twice_full = RelPath::new(&once_full).unwrap().case_folded_full();
         assert_eq!(once_full, twice_full);
 
         let once_simple = sample.case_folded_simple();
@@ -214,6 +227,7 @@ fn relpath_full_unicode_case_folding_via_icu_casemap() {
 #[test]
 fn endpoint_capabilities_case_folding_avoids_false_eszett_collisions_and_is_monotonic() {
     let linux = EndpointCapabilities::linux_ext4();
+    let macos = EndpointCapabilities::macos_apfs();
     let ntfs = EndpointCapabilities::windows_ntfs();
     let onedrive = EndpointCapabilities::onedrive_business();
     let fat32 = EndpointCapabilities::fat32_usb();
@@ -222,19 +236,21 @@ fn endpoint_capabilities_case_folding_avoids_false_eszett_collisions_and_is_mono
 
     // Single source of truth: is_case_sensitive() derives strictly from case_folding
     assert!(linux.is_case_sensitive());
-    assert!(webdav.is_case_sensitive());
+    assert!(!macos.is_case_sensitive());
     assert!(!ntfs.is_case_sensitive());
     assert!(!onedrive.is_case_sensitive());
     assert!(!fat32.is_case_sensitive());
     assert!(!smb.is_case_sensitive());
+    assert!(!webdav.is_case_sensitive());
 
     assert_eq!(linux.case_folding, CaseFoldingMode::None);
-    assert_eq!(webdav.case_folding, CaseFoldingMode::None);
     assert_eq!(ntfs.case_folding, CaseFoldingMode::UnicodeSimple);
     assert_eq!(onedrive.case_folding, CaseFoldingMode::UnicodeSimple);
     assert_eq!(fat32.case_folding, CaseFoldingMode::UnicodeSimple);
-    // Conservative safe default for unknown server-side SMB filesystems
+    // Conservative safe default for macOS APFS and unknown remote server filesystems (SMB/SFTP/WebDAV)
+    assert_eq!(macos.case_folding, CaseFoldingMode::UnicodeFull);
     assert_eq!(smb.case_folding, CaseFoldingMode::UnicodeFull);
+    assert_eq!(webdav.case_folding, CaseFoldingMode::UnicodeFull);
 
     let readme_u = RelPath::new("Readme.md").unwrap();
     let readme_l = RelPath::new("readme.md").unwrap();
@@ -286,44 +302,139 @@ fn endpoint_capabilities_case_folding_avoids_false_eszett_collisions_and_is_mono
         assert_eq!(caps.case_fold(&strasse_eszett), "stra\u{00df}e.txt");
     }
 
-    // Conservative SMB preset (UnicodeFull) catches multi-char expansions as well
-    assert!(smb.paths_case_collide(&strasse_eszett, &strasse_ss));
-    assert!(smb.is_case_only_rename(&strasse_eszett, &strasse_ss));
-    assert!(smb.paths_case_collide(&masse_eszett, &masse_ss));
-    assert!(smb.paths_case_collide(&ligature, &ascii_file));
+    // Conservative Full presets (macOS APFS, SMB NAS, WebDAV/SFTP) catch multi-char expansions too
+    for caps in [&macos, &smb, &webdav] {
+        assert!(caps.paths_case_collide(&readme_u, &readme_l));
+        assert!(caps.paths_case_collide(&strasse_eszett, &strasse_ss));
+        assert!(caps.is_case_only_rename(&strasse_eszett, &strasse_ss));
+        assert!(caps.paths_case_collide(&masse_eszett, &masse_ss));
+        assert!(caps.paths_case_collide(&ligature, &ascii_file));
+    }
+}
 
-    // Monotonicity property: Full folding is NEVER softer than Simple folding
-    // (for any pair (a, b): simple_collide(a, b) => full_collide(a, b))
-    let all_samples = [
-        &readme_u,
-        &readme_l,
-        &cafe_u,
-        &cafe_l,
-        &strasse_eszett,
-        &strasse_cap_eszett,
-        &strasse_ss,
-        &masse_eszett,
-        &masse_ss,
-        &greek_u,
-        &greek_l,
-        &greek_mid,
-        &turkish_cap,
-        &turkish_dotless,
-        &ascii_cap_i,
-        &ascii_low_i,
-        &kelvin,
-        &ascii_k,
-        &ligature,
-        &ascii_file,
+#[test]
+fn exhaustive_unicode_scalar_monotonicity_and_idempotency() {
+    // Exhaustively check every single valid Unicode scalar value (excluding '/' and '.' and '\0').
+    // Given Simple idempotency (`simple(simple(x)) == simple(x)`), global scalar monotonicity
+    // (`simple(x) == simple(y) ==> full(x) == full(y)`) is mathematically equivalent to
+    // `full(x) == full(simple(x))` for every scalar `x`.
+    let mut buf = [0u8; 4];
+
+    for ch in '\u{0001}'..=char::MAX {
+        if ch == '/' || ch == '.' {
+            continue;
+        }
+        let s = ch.encode_utf8(&mut buf);
+        let p = RelPath::new(s).unwrap();
+        let simple = p.case_folded_simple();
+        let full = p.case_folded_full();
+
+        if simple != p.as_str() {
+            let simple_path = RelPath::new(&simple).unwrap();
+            assert_eq!(
+                simple_path.case_folded_simple(),
+                simple,
+                "simple_fold not idempotent for U+{:04X}",
+                ch as u32
+            );
+            assert_eq!(
+                simple_path.case_folded_full(),
+                full,
+                "Full folding softer than Simple for U+{:04X} (simple={simple:?}, full={full:?})",
+                ch as u32
+            );
+        }
+
+        if full != p.as_str() {
+            assert_eq!(
+                RelPath::new(&full).unwrap().case_folded_full(),
+                full,
+                "full_fold not idempotent for U+{:04X}",
+                ch as u32
+            );
+        }
+    }
+}
+
+fn arb_relpath_segment() -> impl Strategy<Value = String> {
+    // Mix ASCII, accented Latin, German ß/ẞ, Greek Σ/σ/ς, Turkish İ/ı/I/i, Kelvin, ligatures,
+    // combining accents, and arbitrary Unicode scalars so proptest exercises tricky compositions.
+    let tricky = prop_oneof![
+        Just('a'),
+        Just('A'),
+        Just('i'),
+        Just('I'),
+        Just('\u{0130}'), // İ
+        Just('\u{0131}'), // ı
+        Just('\u{00df}'), // ß
+        Just('\u{1e9e}'), // ẞ
+        Just('s'),
+        Just('S'),
+        Just('\u{017f}'), // ſ
+        Just('\u{03a3}'), // Σ
+        Just('\u{03c3}'), // σ
+        Just('\u{03c2}'), // ς
+        Just('\u{212a}'), // K
+        Just('k'),
+        Just('K'),
+        Just('\u{212b}'), // Å
+        Just('\u{00c5}'), // Å
+        Just('\u{00e5}'), // å
+        Just('\u{00e9}'), // é
+        Just('\u{00c9}'), // É
+        Just('\u{0301}'), // combining acute
+        Just('\u{0307}'), // combining dot above
+        Just('\u{fb01}'), // ﬁ
+        Just('\u{1c90}'), // Ა
+        Just('\u{10d0}'), // ა
+        any::<char>().prop_filter("valid segment char", |&c| c != '/' && c != '\0'),
     ];
-    for a in all_samples {
-        for b in all_samples {
-            if ntfs.paths_case_collide(a, b) {
-                assert!(
-                    smb.paths_case_collide(a, b),
-                    "UnicodeFull must never be softer than UnicodeSimple for ({a}, {b})"
-                );
-            }
+    prop::collection::vec(tricky, 1..=8)
+        .prop_map(|chars| chars.into_iter().collect::<String>())
+        .prop_filter("not dot segment", |s| s != "." && s != "..")
+}
+
+fn arb_relpath() -> impl Strategy<Value = RelPath> {
+    prop::collection::vec(arb_relpath_segment(), 1..=3)
+        .prop_map(|segs| RelPath::from_segments(segs).expect("generated valid RelPath"))
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 512,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn proptest_case_folding_idempotency_and_monotonicity(
+        a in arb_relpath(),
+        b in arb_relpath(),
+    ) {
+        let simple_caps = EndpointCapabilities::windows_ntfs();
+        let full_caps = EndpointCapabilities::smb_nas();
+
+        // Separate idempotency for Simple and Full across arbitrary multi-segment paths
+        let a_simple = a.case_folded_simple();
+        prop_assert_eq!(RelPath::new(&a_simple).unwrap().case_folded_simple(), a_simple);
+
+        let a_full = a.case_folded_full();
+        prop_assert_eq!(RelPath::new(&a_full).unwrap().case_folded_full(), a_full);
+
+        // Monotonicity: Full is NEVER softer than Simple on arbitrary strings
+        if simple_caps.paths_case_collide(&a, &b) {
+            prop_assert!(
+                full_caps.paths_case_collide(&a, &b),
+                "UnicodeFull softer than UnicodeSimple for ({}, {})",
+                a,
+                b
+            );
+        }
+
+        // Also test a path against its own simple-folded variant (forces high hit rate of Simple collisions!)
+        let a_simple_path = RelPath::new(a.case_folded_simple()).unwrap();
+        if simple_caps.paths_case_collide(&a, &a_simple_path) {
+            prop_assert!(full_caps.paths_case_collide(&a, &a_simple_path));
         }
     }
 }

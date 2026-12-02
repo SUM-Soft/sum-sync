@@ -23,8 +23,8 @@ pub enum CaseFoldingMode {
     UnicodeSimple,
     /// Multi-character Unicode Full Case Folding (`CaseFolding.txt` `C+F`, NFC-normalized):
     /// folds `ß`/`ẞ` -> `ss`, ligatures `ﬁ` -> `fi`, `İ` -> `i\u{0307}`, etc.
-    /// Used as the safe conservative default for remote endpoints whose underlying server
-    /// filesystem rules are unknown (e.g., SMB NAS shares).
+    /// Used as the safe conservative default for macOS APFS and remote endpoints whose
+    /// underlying server filesystem rules are unknown (e.g., SMB NAS, SFTP, WebDAV).
     UnicodeFull,
 }
 
@@ -205,13 +205,50 @@ impl EndpointCapabilities {
         }
     }
 
-    /// Preset for non-atomic WebDAV / legacy SFTP servers without atomic replace support.
-    pub fn non_atomic_webdav() -> Self {
+    /// Preset for macOS APFS (default case-insensitive, normalization-insensitive volume).
+    ///
+    /// Defaults conservatively to [`CaseFoldingMode::UnicodeFull`]; `LocalEndpoint::probe_root`
+    /// may narrow this to [`CaseFoldingMode::None`] on explicitly case-sensitive APFS volumes.
+    pub fn macos_apfs() -> Self {
         Self {
-            case_folding: CaseFoldingMode::None,
+            case_folding: CaseFoldingMode::UnicodeFull,
             supports_server_side_move: true,
             supports_dir_move: true,
-            supports_case_only_rename: true,
+            supports_case_only_rename: false,
+            supports_delta_scan: false,
+            preserves_mtime: true,
+            mtime_granularity_ms: 1,
+            supports_atomic_rename: true,
+            supports_symlinks: true,
+            preferred_hash: Some(HashAlgorithm::Blake3),
+            supported_hashes: vec![
+                HashAlgorithm::Blake3,
+                HashAlgorithm::QuickXor,
+                HashAlgorithm::Sha256,
+            ],
+            max_path_len: None,
+            root_prefix_len: 0,
+            max_component_len: Some(255),
+            disallowed_chars: String::new(),
+            forbids_leading_space: false,
+            forbids_trailing_space_or_dot: false,
+            forbids_windows_reserved_names: false,
+            forbids_onedrive_reserved_names: false,
+        }
+    }
+
+    /// Preset for non-atomic WebDAV / legacy SFTP servers without atomic replace support.
+    ///
+    /// Defaults conservatively to [`CaseFoldingMode::UnicodeFull`] because servers such as
+    /// Windows OpenSSH-SFTP, IIS WebDAV, and SharePoint WebDAV are case-insensitive.
+    /// Remote backends should dynamically probe case sensitivity in `probe_root` when writable
+    /// and fall back to [`CaseFoldingMode::UnicodeFull`] when probing is unavailable.
+    pub fn non_atomic_webdav() -> Self {
+        Self {
+            case_folding: CaseFoldingMode::UnicodeFull,
+            supports_server_side_move: true,
+            supports_dir_move: true,
+            supports_case_only_rename: false,
             supports_delta_scan: false,
             preserves_mtime: false,
             mtime_granularity_ms: 1_000,

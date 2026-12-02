@@ -16,6 +16,7 @@ authors = ["SUMsoft Solutions"]
 [workspace.dependencies]
 globset = "0.4"
 icu_casemap = "2"
+proptest = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
