@@ -1,0 +1,29 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local SQLite state / test databases
+*.db
+*.db-wal
+*.db-shm
+*.db.bak.*
+
+# SumSync runtime artifacts
+.sumsync-versions/
+.sumsync.tmp.*
+.sumsync.case.*
+.sumsync.swap.*
+
+# Environment / local secrets
+.env
+.env.*
+
+# Editor & OS files
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+Desktop.ini
