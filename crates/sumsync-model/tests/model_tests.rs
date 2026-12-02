@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, HashSet};
 
 use sumsync_model::{
-    Action, AuditOutcome, BaselineEntry, CompareMethod, CompareOutcome, ConfigError, Conflict,
-    ConflictKind, ConflictPolicy, ContentHash, DecisionReason, DeltaBatch, DeltaItem, DiffPlan,
-    EndpointCapabilities, EndpointSnapshot, EntryKind, ExecutionEvent, ExpectedEntryState,
-    FileEntry, FilterDecision, FilterError, FilterRules, HashAlgorithm, HashError, HashStrength,
-    IssueScope, IssueSeverity, JobConfig, JournalStatus, OverrideRequirement, PathDecision,
-    PathError, PlanIssue, PlanIssueKind, RelPath, RemoteItemMetadata, SafetyPolicy,
-    SafetyViolation, ScanIssue, Side, SymlinkPolicy, SyncMode, VerifyPolicy, VersioningPolicy,
+    Action, AuditOutcome, BaselineEntry, CaseFoldingMode, CompareMethod, CompareOutcome,
+    ConfigError, Conflict, ConflictKind, ConflictPolicy, ContentHash, DecisionReason, DeltaBatch,
+    DeltaItem, DiffPlan, EndpointCapabilities, EndpointSnapshot, EntryKind, ExecutionEvent,
+    ExpectedEntryState, FileEntry, FilterDecision, FilterError, FilterRules, HashAlgorithm,
+    HashError, HashStrength, IssueScope, IssueSeverity, JobConfig, JournalStatus,
+    OverrideRequirement, PathDecision, PathError, PlanIssue, PlanIssueKind, RelPath,
+    RemoteItemMetadata, SafetyPolicy, SafetyViolation, ScanIssue, Side, SymlinkPolicy, SyncMode,
+    VerifyPolicy, VersioningPolicy,
 };
 
 #[test]
@@ -152,7 +153,7 @@ fn relpath_full_unicode_case_folding_via_icu_casemap() {
     let cyr_upper = RelPath::new("ПРИВЕТ/ФАЙЛ.TXT").unwrap();
     assert_eq!(cyr_mixed.case_folded(), cyr_upper.case_folded());
 
-    // Case-folding is idempotent
+    // Case-folding is idempotent (both Full and Simple)
     for sample in [
         &upper,
         &cafe_upper,
@@ -165,7 +166,66 @@ fn relpath_full_unicode_case_folding_via_icu_casemap() {
         let once = sample.case_folded();
         let twice = RelPath::new(&once).unwrap().case_folded();
         assert_eq!(once, twice);
+
+        let once_simple = sample.case_folded_simple();
+        let twice_simple = RelPath::new(&once_simple).unwrap().case_folded_simple();
+        assert_eq!(once_simple, twice_simple);
     }
+}
+
+#[test]
+fn endpoint_capabilities_case_folding_avoids_false_eszett_collisions_on_ntfs_and_onedrive() {
+    let linux = EndpointCapabilities::linux_ext4();
+    let ntfs = EndpointCapabilities::windows_ntfs();
+    let onedrive = EndpointCapabilities::onedrive_business();
+    let fat32 = EndpointCapabilities::fat32_usb();
+    let smb = EndpointCapabilities::smb_nas();
+    let webdav = EndpointCapabilities::non_atomic_webdav();
+
+    assert_eq!(linux.case_folding, CaseFoldingMode::None);
+    assert_eq!(webdav.case_folding, CaseFoldingMode::None);
+    assert_eq!(ntfs.case_folding, CaseFoldingMode::UnicodeSimple);
+    assert_eq!(onedrive.case_folding, CaseFoldingMode::UnicodeSimple);
+    assert_eq!(fat32.case_folding, CaseFoldingMode::UnicodeSimple);
+    assert_eq!(smb.case_folding, CaseFoldingMode::UnicodeSimple);
+
+    let readme_u = RelPath::new("Readme.md").unwrap();
+    let readme_l = RelPath::new("readme.md").unwrap();
+    let cafe_u = RelPath::new("CAF\u{00c9}.txt").unwrap();
+    let cafe_l = RelPath::new("caf\u{00e9}.txt").unwrap();
+    let strasse_eszett = RelPath::new("Stra\u{00df}e.txt").unwrap();
+    let strasse_cap_eszett = RelPath::new("STRA\u{1e9e}E.txt").unwrap();
+    let strasse_ss = RelPath::new("STRASSE.txt").unwrap();
+    let masse_eszett = RelPath::new("Ma\u{00df}e.txt").unwrap();
+    let masse_ss = RelPath::new("Masse.txt").unwrap();
+    let ligature = RelPath::new("\u{fb01}le.txt").unwrap();
+    let ascii_file = RelPath::new("file.txt").unwrap();
+
+    // Case-sensitive Linux ext4 never reports case collisions
+    assert!(!linux.paths_case_collide(&readme_u, &readme_l));
+    assert!(!linux.paths_case_collide(&strasse_eszett, &strasse_ss));
+
+    // Windows NTFS and OneDrive use 1-to-1 UnicodeSimple:
+    for caps in [&ntfs, &onedrive, &fat32, &smb] {
+        // Real case collisions MUST be detected
+        assert!(caps.paths_case_collide(&readme_u, &readme_l));
+        assert!(caps.paths_case_collide(&cafe_u, &cafe_l));
+        assert!(caps.paths_case_collide(&strasse_eszett, &strasse_cap_eszett));
+        assert!(!caps.paths_case_collide(&readme_u, &readme_u));
+
+        // Distinct ß vs ss and ligatures MUST NOT cause false CaseCollision
+        assert!(!caps.paths_case_collide(&strasse_eszett, &strasse_ss));
+        assert!(!caps.paths_case_collide(&masse_eszett, &masse_ss));
+        assert!(!caps.paths_case_collide(&ligature, &ascii_file));
+        assert_eq!(caps.case_fold(&strasse_eszett), "stra\u{00df}e.txt");
+    }
+
+    // Explicit UnicodeFull mode folds ß -> ss and ﬁ -> fi
+    let mut strict_full = onedrive;
+    strict_full.case_folding = CaseFoldingMode::UnicodeFull;
+    assert!(strict_full.paths_case_collide(&strasse_eszett, &strasse_ss));
+    assert!(strict_full.paths_case_collide(&masse_eszett, &masse_ss));
+    assert!(strict_full.paths_case_collide(&ligature, &ascii_file));
 }
 
 #[test]

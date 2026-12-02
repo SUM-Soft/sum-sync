@@ -8,6 +8,7 @@ use icu_casemap::CaseMapper;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::capabilities::CaseFoldingMode;
 use crate::error::PathError;
 
 /// A validated, NFC-normalized relative path shared across `sumsync-engine` and `sumsync-state`.
@@ -199,14 +200,38 @@ impl RelPath {
         Self(combined)
     }
 
-    /// Returns a locale-independent full Unicode case-folded key (`CaseFolding.txt` `C+F`,
-    /// NFC-normalized) powered by ICU4X (`icu_casemap`), used exclusively for case-collision
-    /// detection and case-only rename detection.
+    /// Returns a locale-independent **full** Unicode case-folded key (`CaseFolding.txt` `C+F`,
+    /// NFC-normalized) powered by ICU4X (`icu_casemap`), folding multi-character mappings such as
+    /// `ß`/`ẞ` -> `ss` and `ﬁ` -> `fi`.
+    ///
+    /// For endpoint-accurate collision detection (avoiding false `ß` vs `ss` collisions on
+    /// Windows NTFS and OneDrive), prefer [`crate::EndpointCapabilities::case_fold`].
     pub fn case_folded(&self) -> String {
         CaseMapper::new().fold_string(&self.0).nfc().collect()
     }
 
-    /// Returns `true` when `self` and `other` differ only in character casing.
+    /// Returns a locale-independent **1-to-1 simple** Unicode case-folded key
+    /// (`CaseFolding.txt` `C+S`, NFC-normalized) powered by ICU4X (`icu_casemap`).
+    ///
+    /// Preserves single-codepoint boundaries (`ß` stays `ß` instead of expanding to `ss`),
+    /// matching Windows NTFS (`$UpCase`), FAT32/exFAT, SMB, and OneDrive/SharePoint semantics.
+    pub fn case_folded_simple(&self) -> String {
+        let cm = CaseMapper::new();
+        self.0.chars().map(|ch| cm.simple_fold(ch)).nfc().collect()
+    }
+
+    /// Computes the comparison key for `self` under a specific [`CaseFoldingMode`].
+    pub fn case_folded_with(&self, mode: CaseFoldingMode) -> String {
+        match mode {
+            CaseFoldingMode::None => self.0.clone(),
+            CaseFoldingMode::UnicodeSimple => self.case_folded_simple(),
+            CaseFoldingMode::UnicodeFull => self.case_folded(),
+        }
+    }
+
+    /// Returns `true` when `self` and `other` differ only in character casing under full Unicode
+    /// case folding. For endpoint-specific case-only rename checks, use
+    /// [`crate::EndpointCapabilities::paths_case_collide`].
     pub fn is_case_only_rename_of(&self, other: &Self) -> bool {
         self != other && self.case_folded() == other.case_folded()
     }

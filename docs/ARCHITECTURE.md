@@ -50,7 +50,7 @@ sum-sync/
 ### 3.1 Normalized Relative Paths (`RelPath`)
 - Always `/` separated, never empty, never leading/trailing `/`, never `.` or `..` or NUL bytes.
 - Unicode normalized to **NFC** on construction and deserialization; `LocalEndpoint` explicitly detects POSIX NFC/NFD sibling collisions (`ScanIssue::NormalizationCollision`) instead of silently overwriting entries.
-- Full locale-independent Unicode `case_folded()` key powered by `icu_casemap` (`CaseFolding.txt` `C+F`, NFC-normalized) used for cross-OS case-collision detection and case-only rename handling.
+- Endpoint-configured Unicode case folding (`EndpointCapabilities::case_fold` via `CaseFoldingMode`: `None` on `ext4`, 1-to-1 `UnicodeSimple` `C+S` on Windows NTFS / FAT32 / SMB / OneDrive so distinct German names like `Maße.txt` / `Masse.txt` do not produce false `CaseCollision` errors, and `UnicodeFull` `C+F` when full multi-char folding is requested), powered by ICU4X (`icu_casemap`, NFC-normalized).
 
 ### 3.2 Pure 3-Way Diff Planning
 - Supports **`TwoWay`**, **`Mirror`** (with mandatory destructive-direction confirmation on job creation), and **`Update`** (strictly additive, never deletes).
@@ -79,7 +79,7 @@ Every change to the core crates is continuously verified via deterministic `Memo
 | **I3** | **Crash, Dual-Write & Compound-Group Convergence** | Mid-op crashes, dual-write crashes, and mid-`action_group_id` crashes reconcile cleanly on restart to the exact state and baseline of an uninterrupted run with zero temp remnants. |
 | **I4** | **Mid-Stream Drop & Atomicity-Aware Safety** | Interrupted transfers never advance baseline; atomic backends never corrupt targets; non-atomic backends preserve originals via versioning (or require explicit opt-in) with clean Case C recovery; `resumable` sessions adopt cleanly via `resumed_from_op_id`. |
 | **I5** | **Rename Efficiency & Ambiguity Safety** | Stable `file_id` renames of unchanged entries produce zero-byte `Move` ops; ambiguous duplicates and folders with modified target descendants never trigger unsafe renames. |
-| **I6** | **Cross-OS Case Safety** | Syncing case-colliding names (`Readme.md`/`readme.md`, `Straße`/`STRASSE`) from `ext4` to case-insensitive targets emits `PlanIssueKind::CaseCollision` and refuses to overwrite. |
+| **I6** | **Cross-OS Case Safety** | Syncing case-colliding names (`Readme.md`/`readme.md`, `Café.txt`/`CAFÉ.txt`) from `ext4` to case-insensitive targets emits `PlanIssueKind::CaseCollision` and refuses to overwrite, while distinct 1-to-1 names (`Straße.txt`/`STRASSE.txt`, `Maße.txt`/`Masse.txt`) do NOT trigger false collisions on NTFS/OneDrive (`UnicodeSimple`). |
 | **I7** | **FAT32 Granularity & Hash Strictness** | 2s mtime rounding never triggers re-sync loops; mismatched hash algorithms never silently report `Equal`. |
 | **I8** | **Unmounted Root Circuit Breaker** | Empty root vs. non-empty baseline triggers `SafetyViolation::PossibleUnmountedRoot` with **0 deletes**. |
 | **I9** | **QuickXorHash Conformance** | Pure-Rust `QuickXorHash` matches Microsoft's official reference test vectors across edge and streaming inputs. |

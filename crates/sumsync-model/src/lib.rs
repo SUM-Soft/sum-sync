@@ -18,7 +18,7 @@ pub use audit::{
     AuditOutcome, CompareOutcome, ConflictKind, DecisionReason, ExecutionEvent, IssueScope,
     IssueSeverity, JournalStatus, OverrideRequirement, PlanIssue, PlanIssueKind, SafetyViolation,
 };
-pub use capabilities::EndpointCapabilities;
+pub use capabilities::{CaseFoldingMode, EndpointCapabilities};
 pub use error::{ConfigError, FilterError, HashError, PathError};
 pub use path::RelPath;
 pub use plan::{Action, Conflict, DiffPlan, PathDecision};
