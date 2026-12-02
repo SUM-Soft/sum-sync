@@ -50,7 +50,7 @@ sum-sync/
 ### 3.1 Normalized Relative Paths (`RelPath`)
 - Always `/` separated, never empty, never leading/trailing `/`, never `.` or `..` or NUL bytes.
 - Unicode normalized to **NFC** on construction and deserialization; `LocalEndpoint` explicitly detects POSIX NFC/NFD sibling collisions (`ScanIssue::NormalizationCollision`) instead of silently overwriting entries.
-- Endpoint-configured Unicode case folding (`EndpointCapabilities::case_fold` via `CaseFoldingMode`: `None` on `ext4`, 1-to-1 `UnicodeSimple` `C+S` on Windows NTFS / FAT32 / SMB / OneDrive so distinct German names like `Maße.txt` / `Masse.txt` do not produce false `CaseCollision` errors, and `UnicodeFull` `C+F` when full multi-char folding is requested), powered by ICU4X (`icu_casemap`, NFC-normalized).
+- Endpoint-configured Unicode case folding (`EndpointCapabilities::case_fold` / `is_case_only_rename`, with `case_folding: CaseFoldingMode` as the single source of truth via `is_case_sensitive()`): `None` on `ext4`, 1-to-1 `UnicodeSimple` (`C+S`) on known 1-to-1 endpoints (Windows NTFS / FAT32 / OneDrive) so distinct German names like `Maße.txt` / `Masse.txt` do not trigger false `CaseCollision` errors, and conservative `UnicodeFull` (`C+F`) on remote endpoints with server-dependent filesystems (e.g., SMB NAS). Powered by compile-time shared ICU4X (`icu_casemap`, NFC-normalized), computed once per path (`O(N)` grouping) during post-plan checks.
 
 ### 3.2 Pure 3-Way Diff Planning
 - Supports **`TwoWay`**, **`Mirror`** (with mandatory destructive-direction confirmation on job creation), and **`Update`** (strictly additive, never deletes).

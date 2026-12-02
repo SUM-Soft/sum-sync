@@ -107,14 +107,11 @@ fn relpath_full_unicode_case_folding_via_icu_casemap() {
     let upper = RelPath::new("Readme.md").unwrap();
     let lower = RelPath::new("readme.md").unwrap();
     assert_eq!(upper.case_folded(), lower.case_folded());
-    assert!(upper.is_case_only_rename_of(&lower));
-    assert!(!upper.is_case_only_rename_of(&upper));
 
     // Accented Latin across NFC/NFD + case
     let cafe_upper = RelPath::new("CAF\u{00c9}/DOC.TXT").unwrap();
     let cafe_nfd = RelPath::new("Cafe\u{0301}/doc.txt").unwrap();
     assert_eq!(cafe_upper.case_folded(), cafe_nfd.case_folded());
-    assert!(cafe_upper.is_case_only_rename_of(&cafe_nfd));
 
     // German sharp S (ß / ẞ / SS)
     let strasse_eszett = RelPath::new("Stra\u{00df}e.txt").unwrap();
@@ -128,17 +125,55 @@ fn relpath_full_unicode_case_folding_via_icu_casemap() {
     let greek_upper = RelPath::new("\u{038c}\u{0394}\u{039f}\u{03a3}.txt").unwrap(); // ΌΔΟΣ
     let greek_lower = RelPath::new("\u{03cc}\u{03b4}\u{03bf}\u{03c2}.txt").unwrap(); // όδος
     assert_eq!(greek_upper.case_folded(), greek_lower.case_folded());
+    assert_eq!(
+        greek_upper.case_folded_simple(),
+        greek_lower.case_folded_simple()
+    );
 
-    // Turkish dotted capital I (İ -> i + combining dot above, locale-independent C+F folding)
-    let turkish = RelPath::new("\u{0130}stanbul.txt").unwrap();
-    assert_eq!(turkish.case_folded(), "i\u{0307}stanbul.txt");
+    // Turkish dotted/dotless I (İ / ı / I / i)
+    let turkish_dotted_cap = RelPath::new("\u{0130}stanbul.txt").unwrap(); // İ
+    let turkish_dotless_low = RelPath::new("\u{0131}stanbul.txt").unwrap(); // ı
+    let ascii_cap_i = RelPath::new("Istanbul.txt").unwrap();
+    let ascii_low_i = RelPath::new("istanbul.txt").unwrap();
+    assert_eq!(turkish_dotted_cap.case_folded(), "i\u{0307}stanbul.txt");
+    assert_eq!(
+        turkish_dotted_cap.case_folded_simple(),
+        "\u{0130}stanbul.txt"
+    );
+    assert_eq!(
+        turkish_dotless_low.case_folded(),
+        turkish_dotless_low.case_folded_simple()
+    );
+    assert_eq!(ascii_cap_i.case_folded(), ascii_low_i.case_folded());
+    assert_eq!(
+        ascii_cap_i.case_folded_simple(),
+        ascii_low_i.case_folded_simple()
+    );
 
     // Georgian Mtavruli (Unicode 11+: Ა U+1C90 -> ა U+10D0) — proves full modern Unicode table
     let georgian_upper = RelPath::new("\u{1c90}\u{1c91}.txt").unwrap();
     let georgian_lower = RelPath::new("\u{10d0}\u{10d1}.txt").unwrap();
     assert_eq!(georgian_upper.case_folded(), georgian_lower.case_folded());
+    assert_eq!(
+        georgian_upper.case_folded_simple(),
+        georgian_lower.case_folded_simple()
+    );
 
-    // Ligatures, micro sign, Kelvin sign, long s, Cyrillic
+    // Kelvin sign (U+212A -> k) and Angstrom sign (U+212B -> NFC U+00C5 Å -> å)
+    let kelvin = RelPath::new("\u{212a}.txt").unwrap();
+    let ascii_k = RelPath::new("k.txt").unwrap();
+    assert_eq!(kelvin.case_folded(), ascii_k.case_folded());
+    assert_eq!(kelvin.case_folded_simple(), ascii_k.case_folded_simple());
+
+    let angstrom = RelPath::new("\u{212b}.txt").unwrap();
+    let latin_a_ring_upper = RelPath::new("\u{00c5}.txt").unwrap();
+    let latin_a_ring_lower = RelPath::new("\u{00e5}.txt").unwrap();
+    // NFC normalizes ANGSTROM SIGN U+212B directly to LATIN CAPITAL LETTER A WITH RING ABOVE U+00C5
+    assert_eq!(angstrom, latin_a_ring_upper);
+    assert_eq!(angstrom.case_folded(), latin_a_ring_lower.as_str());
+    assert_eq!(angstrom.case_folded_simple(), latin_a_ring_lower.as_str());
+
+    // Ligatures, micro sign, long s, Cyrillic
     assert_eq!(
         RelPath::new("\u{fb01}le.txt").unwrap().case_folded(),
         "file.txt"
@@ -153,19 +188,22 @@ fn relpath_full_unicode_case_folding_via_icu_casemap() {
     let cyr_upper = RelPath::new("ПРИВЕТ/ФАЙЛ.TXT").unwrap();
     assert_eq!(cyr_mixed.case_folded(), cyr_upper.case_folded());
 
-    // Case-folding is idempotent (both Full and Simple)
+    // Separate idempotency checks for BOTH Full and Simple case folding
     for sample in [
         &upper,
         &cafe_upper,
         &strasse_eszett,
         &greek_upper,
-        &turkish,
+        &turkish_dotted_cap,
+        &turkish_dotless_low,
         &georgian_upper,
+        &kelvin,
+        &angstrom,
         &cyr_upper,
     ] {
-        let once = sample.case_folded();
-        let twice = RelPath::new(&once).unwrap().case_folded();
-        assert_eq!(once, twice);
+        let once_full = sample.case_folded();
+        let twice_full = RelPath::new(&once_full).unwrap().case_folded();
+        assert_eq!(once_full, twice_full);
 
         let once_simple = sample.case_folded_simple();
         let twice_simple = RelPath::new(&once_simple).unwrap().case_folded_simple();
@@ -174,7 +212,7 @@ fn relpath_full_unicode_case_folding_via_icu_casemap() {
 }
 
 #[test]
-fn endpoint_capabilities_case_folding_avoids_false_eszett_collisions_on_ntfs_and_onedrive() {
+fn endpoint_capabilities_case_folding_avoids_false_eszett_collisions_and_is_monotonic() {
     let linux = EndpointCapabilities::linux_ext4();
     let ntfs = EndpointCapabilities::windows_ntfs();
     let onedrive = EndpointCapabilities::onedrive_business();
@@ -182,12 +220,21 @@ fn endpoint_capabilities_case_folding_avoids_false_eszett_collisions_on_ntfs_and
     let smb = EndpointCapabilities::smb_nas();
     let webdav = EndpointCapabilities::non_atomic_webdav();
 
+    // Single source of truth: is_case_sensitive() derives strictly from case_folding
+    assert!(linux.is_case_sensitive());
+    assert!(webdav.is_case_sensitive());
+    assert!(!ntfs.is_case_sensitive());
+    assert!(!onedrive.is_case_sensitive());
+    assert!(!fat32.is_case_sensitive());
+    assert!(!smb.is_case_sensitive());
+
     assert_eq!(linux.case_folding, CaseFoldingMode::None);
     assert_eq!(webdav.case_folding, CaseFoldingMode::None);
     assert_eq!(ntfs.case_folding, CaseFoldingMode::UnicodeSimple);
     assert_eq!(onedrive.case_folding, CaseFoldingMode::UnicodeSimple);
     assert_eq!(fat32.case_folding, CaseFoldingMode::UnicodeSimple);
-    assert_eq!(smb.case_folding, CaseFoldingMode::UnicodeSimple);
+    // Conservative safe default for unknown server-side SMB filesystems
+    assert_eq!(smb.case_folding, CaseFoldingMode::UnicodeFull);
 
     let readme_u = RelPath::new("Readme.md").unwrap();
     let readme_l = RelPath::new("readme.md").unwrap();
@@ -198,34 +245,87 @@ fn endpoint_capabilities_case_folding_avoids_false_eszett_collisions_on_ntfs_and
     let strasse_ss = RelPath::new("STRASSE.txt").unwrap();
     let masse_eszett = RelPath::new("Ma\u{00df}e.txt").unwrap();
     let masse_ss = RelPath::new("Masse.txt").unwrap();
+    let greek_u = RelPath::new("\u{038c}\u{0394}\u{039f}\u{03a3}.txt").unwrap();
+    let greek_l = RelPath::new("\u{03cc}\u{03b4}\u{03bf}\u{03c2}.txt").unwrap();
+    let greek_mid = RelPath::new("\u{03cc}\u{03b4}\u{03bf}\u{03c3}.txt").unwrap();
+    let turkish_cap = RelPath::new("\u{0130}.txt").unwrap();
+    let turkish_dotless = RelPath::new("\u{0131}.txt").unwrap();
+    let ascii_cap_i = RelPath::new("I.txt").unwrap();
+    let ascii_low_i = RelPath::new("i.txt").unwrap();
+    let kelvin = RelPath::new("\u{212a}.txt").unwrap();
+    let ascii_k = RelPath::new("k.txt").unwrap();
     let ligature = RelPath::new("\u{fb01}le.txt").unwrap();
     let ascii_file = RelPath::new("file.txt").unwrap();
 
-    // Case-sensitive Linux ext4 never reports case collisions
+    // Case-sensitive Linux ext4 never reports case collisions or case-only renames
     assert!(!linux.paths_case_collide(&readme_u, &readme_l));
+    assert!(!linux.is_case_only_rename(&readme_u, &readme_l));
     assert!(!linux.paths_case_collide(&strasse_eszett, &strasse_ss));
 
-    // Windows NTFS and OneDrive use 1-to-1 UnicodeSimple:
-    for caps in [&ntfs, &onedrive, &fat32, &smb] {
-        // Real case collisions MUST be detected
+    // Known 1-to-1 endpoints (NTFS, OneDrive, FAT32) use UnicodeSimple:
+    for caps in [&ntfs, &onedrive, &fat32] {
+        // Real case collisions & case-only renames MUST be detected
         assert!(caps.paths_case_collide(&readme_u, &readme_l));
+        assert!(caps.is_case_only_rename(&readme_u, &readme_l));
         assert!(caps.paths_case_collide(&cafe_u, &cafe_l));
         assert!(caps.paths_case_collide(&strasse_eszett, &strasse_cap_eszett));
+        assert!(caps.paths_case_collide(&greek_u, &greek_l));
+        assert!(caps.paths_case_collide(&greek_l, &greek_mid));
+        assert!(caps.paths_case_collide(&ascii_cap_i, &ascii_low_i));
+        assert!(!caps.paths_case_collide(&turkish_cap, &ascii_low_i));
+        assert!(!caps.paths_case_collide(&turkish_dotless, &ascii_low_i));
+        // Kelvin sign folds to 'k' in Unicode Simple (conservative/safe direction vs NTFS $UpCase)
+        assert!(caps.paths_case_collide(&kelvin, &ascii_k));
         assert!(!caps.paths_case_collide(&readme_u, &readme_u));
 
-        // Distinct ß vs ss and ligatures MUST NOT cause false CaseCollision
+        // Distinct ß vs ss and ligatures MUST NOT cause false CaseCollision or case_only rename
         assert!(!caps.paths_case_collide(&strasse_eszett, &strasse_ss));
+        assert!(!caps.is_case_only_rename(&strasse_eszett, &strasse_ss));
         assert!(!caps.paths_case_collide(&masse_eszett, &masse_ss));
         assert!(!caps.paths_case_collide(&ligature, &ascii_file));
         assert_eq!(caps.case_fold(&strasse_eszett), "stra\u{00df}e.txt");
     }
 
-    // Explicit UnicodeFull mode folds ß -> ss and ﬁ -> fi
-    let mut strict_full = onedrive;
-    strict_full.case_folding = CaseFoldingMode::UnicodeFull;
-    assert!(strict_full.paths_case_collide(&strasse_eszett, &strasse_ss));
-    assert!(strict_full.paths_case_collide(&masse_eszett, &masse_ss));
-    assert!(strict_full.paths_case_collide(&ligature, &ascii_file));
+    // Conservative SMB preset (UnicodeFull) catches multi-char expansions as well
+    assert!(smb.paths_case_collide(&strasse_eszett, &strasse_ss));
+    assert!(smb.is_case_only_rename(&strasse_eszett, &strasse_ss));
+    assert!(smb.paths_case_collide(&masse_eszett, &masse_ss));
+    assert!(smb.paths_case_collide(&ligature, &ascii_file));
+
+    // Monotonicity property: Full folding is NEVER softer than Simple folding
+    // (for any pair (a, b): simple_collide(a, b) => full_collide(a, b))
+    let all_samples = [
+        &readme_u,
+        &readme_l,
+        &cafe_u,
+        &cafe_l,
+        &strasse_eszett,
+        &strasse_cap_eszett,
+        &strasse_ss,
+        &masse_eszett,
+        &masse_ss,
+        &greek_u,
+        &greek_l,
+        &greek_mid,
+        &turkish_cap,
+        &turkish_dotless,
+        &ascii_cap_i,
+        &ascii_low_i,
+        &kelvin,
+        &ascii_k,
+        &ligature,
+        &ascii_file,
+    ];
+    for a in all_samples {
+        for b in all_samples {
+            if ntfs.paths_case_collide(a, b) {
+                assert!(
+                    smb.paths_case_collide(a, b),
+                    "UnicodeFull must never be softer than UnicodeSimple for ({a}, {b})"
+                );
+            }
+        }
+    }
 }
 
 #[test]

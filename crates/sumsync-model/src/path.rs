@@ -4,12 +4,15 @@ use std::borrow::Borrow;
 use std::fmt;
 use std::str::FromStr;
 
-use icu_casemap::CaseMapper;
+use icu_casemap::{CaseMapper, CaseMapperBorrowed};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::capabilities::CaseFoldingMode;
 use crate::error::PathError;
+
+/// Shared compile-time ICU4X case mapper backed by baked static Unicode data (zero allocation).
+const CASE_MAPPER: CaseMapperBorrowed<'static> = CaseMapper::new();
 
 /// A validated, NFC-normalized relative path shared across `sumsync-engine` and `sumsync-state`.
 ///
@@ -204,20 +207,23 @@ impl RelPath {
     /// NFC-normalized) powered by ICU4X (`icu_casemap`), folding multi-character mappings such as
     /// `ß`/`ẞ` -> `ss` and `ﬁ` -> `fi`.
     ///
-    /// For endpoint-accurate collision detection (avoiding false `ß` vs `ss` collisions on
-    /// Windows NTFS and OneDrive), prefer [`crate::EndpointCapabilities::case_fold`].
+    /// For endpoint-accurate collision and case-only rename detection (avoiding false `ß` vs `ss`
+    /// collisions on Windows NTFS and OneDrive), use [`crate::EndpointCapabilities::case_fold`].
     pub fn case_folded(&self) -> String {
-        CaseMapper::new().fold_string(&self.0).nfc().collect()
+        CASE_MAPPER.fold_string(&self.0).nfc().collect()
     }
 
     /// Returns a locale-independent **1-to-1 simple** Unicode case-folded key
     /// (`CaseFolding.txt` `C+S`, NFC-normalized) powered by ICU4X (`icu_casemap`).
     ///
     /// Preserves single-codepoint boundaries (`ß` stays `ß` instead of expanding to `ss`),
-    /// matching Windows NTFS (`$UpCase`), FAT32/exFAT, SMB, and OneDrive/SharePoint semantics.
+    /// matching Windows NTFS (`$UpCase`), FAT32/exFAT, and OneDrive/SharePoint semantics.
     pub fn case_folded_simple(&self) -> String {
-        let cm = CaseMapper::new();
-        self.0.chars().map(|ch| cm.simple_fold(ch)).nfc().collect()
+        self.0
+            .chars()
+            .map(|ch| CASE_MAPPER.simple_fold(ch))
+            .nfc()
+            .collect()
     }
 
     /// Computes the comparison key for `self` under a specific [`CaseFoldingMode`].
@@ -227,13 +233,6 @@ impl RelPath {
             CaseFoldingMode::UnicodeSimple => self.case_folded_simple(),
             CaseFoldingMode::UnicodeFull => self.case_folded(),
         }
-    }
-
-    /// Returns `true` when `self` and `other` differ only in character casing under full Unicode
-    /// case folding. For endpoint-specific case-only rename checks, use
-    /// [`crate::EndpointCapabilities::paths_case_collide`].
-    pub fn is_case_only_rename_of(&self, other: &Self) -> bool {
-        self != other && self.case_folded() == other.case_folded()
     }
 }
 

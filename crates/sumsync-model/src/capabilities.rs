@@ -13,12 +13,18 @@ pub enum CaseFoldingMode {
     /// Case-sensitive endpoint (e.g., Linux `ext4`): paths compare verbatim with zero folding.
     None,
     /// 1-to-1 Unicode Simple Case Folding (`CaseFolding.txt` `C+S`, NFC-normalized):
-    /// matches Windows NTFS (`$UpCase`), FAT32/exFAT, SMB, and OneDrive/SharePoint so distinct
+    /// approximates Windows NTFS (`$UpCase`), FAT32/exFAT, and OneDrive/SharePoint so distinct
     /// German names like `Maße.txt` / `Masse.txt` or `Straße.txt` / `STRASSE.txt` do NOT produce
     /// false `CaseCollision` errors.
+    ///
+    /// Note: NTFS `$UpCase` is a fixed volume-format table rather than a full Unicode engine
+    /// (e.g. Kelvin Sign `U+212A` folds to `k` here even if an NTFS volume treats them distinctly),
+    /// which errs conservatively in the safe (block rather than overwrite) direction.
     UnicodeSimple,
     /// Multi-character Unicode Full Case Folding (`CaseFolding.txt` `C+F`, NFC-normalized):
     /// folds `ß`/`ẞ` -> `ss`, ligatures `ﬁ` -> `fi`, `İ` -> `i\u{0307}`, etc.
+    /// Used as the safe conservative default for remote endpoints whose underlying server
+    /// filesystem rules are unknown (e.g., SMB NAS shares).
     UnicodeFull,
 }
 
@@ -29,8 +35,8 @@ pub enum CaseFoldingMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct EndpointCapabilities {
-    pub case_sensitive: bool,
-    /// Endpoint-specific case-folding algorithm used for `CaseCollision` and case-only renames.
+    /// Single source of truth for case sensitivity and endpoint-specific case folding.
+    /// Use [`Self::is_case_sensitive`] to query case sensitivity.
     pub case_folding: CaseFoldingMode,
     pub supports_server_side_move: bool,
     pub supports_dir_move: bool,
@@ -62,7 +68,6 @@ impl EndpointCapabilities {
     /// Preset for local Linux `ext4` / POSIX filesystems.
     pub fn linux_ext4() -> Self {
         Self {
-            case_sensitive: true,
             case_folding: CaseFoldingMode::None,
             supports_server_side_move: true,
             supports_dir_move: true,
@@ -92,7 +97,6 @@ impl EndpointCapabilities {
     /// Preset for local Windows `NTFS` filesystems (with `\\?\` extended-length paths).
     pub fn windows_ntfs() -> Self {
         Self {
-            case_sensitive: false,
             case_folding: CaseFoldingMode::UnicodeSimple,
             supports_server_side_move: true,
             supports_dir_move: true,
@@ -122,7 +126,6 @@ impl EndpointCapabilities {
     /// Preset for `FAT32` / `exFAT` removable USB drives (2-second mtime granularity, no symlinks).
     pub fn fat32_usb() -> Self {
         Self {
-            case_sensitive: false,
             case_folding: CaseFoldingMode::UnicodeSimple,
             supports_server_side_move: true,
             supports_dir_move: true,
@@ -152,7 +155,6 @@ impl EndpointCapabilities {
     /// Preset for Microsoft OneDrive Personal / OneDrive for Business / SharePoint.
     pub fn onedrive_business() -> Self {
         Self {
-            case_sensitive: false,
             case_folding: CaseFoldingMode::UnicodeSimple,
             supports_server_side_move: true,
             supports_dir_move: true,
@@ -176,10 +178,12 @@ impl EndpointCapabilities {
     }
 
     /// Preset for SMB2/3 NAS shares.
+    ///
+    /// Defaults conservatively to [`CaseFoldingMode::UnicodeFull`] because server-side case
+    /// folding varies across Samba, ZFS, Btrfs, macOS SMB, and Windows Server.
     pub fn smb_nas() -> Self {
         Self {
-            case_sensitive: false,
-            case_folding: CaseFoldingMode::UnicodeSimple,
+            case_folding: CaseFoldingMode::UnicodeFull,
             supports_server_side_move: true,
             supports_dir_move: true,
             supports_case_only_rename: false,
@@ -204,7 +208,6 @@ impl EndpointCapabilities {
     /// Preset for non-atomic WebDAV / legacy SFTP servers without atomic replace support.
     pub fn non_atomic_webdav() -> Self {
         Self {
-            case_sensitive: true,
             case_folding: CaseFoldingMode::None,
             supports_server_side_move: true,
             supports_dir_move: true,
@@ -227,17 +230,32 @@ impl EndpointCapabilities {
         }
     }
 
+    /// Returns `true` iff this endpoint is strictly case-sensitive (`case_folding == None`).
+    #[must_use]
+    pub const fn is_case_sensitive(&self) -> bool {
+        matches!(self.case_folding, CaseFoldingMode::None)
+    }
+
     /// Computes the endpoint-specific case-comparison key for `path` according to `self.case_folding`.
+    ///
+    /// For bulk post-plan collision checks (up to 500k paths), compute this **once per path**
+    /// and group by key in `O(N)` rather than calling [`Self::paths_case_collide`] pairwise.
     pub fn case_fold(&self, path: &RelPath) -> String {
         path.case_folded_with(self.case_folding)
     }
 
-    /// Returns `true` when two distinct paths collide (or form a case-only rename) under this
-    /// endpoint's [`CaseFoldingMode`].
+    /// Returns `true` when two distinct paths collide under this endpoint's [`CaseFoldingMode`].
     ///
-    /// Always returns `false` when `self.case_folding == CaseFoldingMode::None`.
+    /// Always returns `false` when `self.is_case_sensitive()` is `true`.
     pub fn paths_case_collide(&self, a: &RelPath, b: &RelPath) -> bool {
-        a != b && self.case_fold(a) == self.case_fold(b)
+        !self.is_case_sensitive() && a != b && self.case_fold(a) == self.case_fold(b)
+    }
+
+    /// Returns `true` when renaming `from -> to` changes only character casing under this
+    /// endpoint's [`CaseFoldingMode`] (requiring 2-step `.sumsync.case.*` renaming when
+    /// `!self.supports_case_only_rename`).
+    pub fn is_case_only_rename(&self, from: &RelPath, to: &RelPath) -> bool {
+        self.paths_case_collide(from, to)
     }
 
     /// Computes the decoded UTF-16 path length relative to the remote drive root, avoiding an
