@@ -1,3 +1,4 @@
+# Weekly Dependabot version updates for SumSync (Sunday 03:00 Europe/Berlin)
 version: 2
 updates:
   - package-ecosystem: "cargo"
