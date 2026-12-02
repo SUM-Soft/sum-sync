@@ -17,6 +17,24 @@ Thank you for your interest in contributing to **SumSync**! Because SumSync is a
 - Never log OAuth tokens, refresh tokens, upload session URLs, or SMB/SFTP credentials.
 - Wrap secrets in `secrecy::SecretString` and keep credentials out of job tables and plaintext config files.
 
+## Commit Messages
+
+SumSync follows [Conventional Commits v1.0.0](https://www.conventionalcommits.org/):
+
+```text
+<type>(<optional-scope>): <short imperative summary>
+```
+
+- **Allowed types:** `feat`, `fix`, `docs`, `test`, `refactor`, `perf`, `chore`, `ci`, `build`, `style`, `revert`
+- **Common scopes:** `model`, `engine`, `storage`, `state`, `runner`, `onedrive`, `remote`, `cli`, `ci`, `docs`, `deps`
+- **Breaking changes:** append `!` after type/scope (e.g., `feat(model)!: ...`) and/or include a `BREAKING CHANGE:` footer.
+
+Examples:
+- `feat(engine): implement 3-way diff planner for TwoWay, Mirror, and Update`
+- `fix(model): prevent false CaseCollision on German ß/ss for NTFS and OneDrive`
+- `test(model): add one-sided Windows NTFS $UpCase soundness test`
+- `docs: document Conventional Commits policy`
+
 ## Verification Checklist
 
 Before submitting a pull request, all checks must pass cleanly with zero warnings (and preserve MSRV **1.85**):

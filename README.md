@@ -15,7 +15,7 @@
 - **100% Pure Rust Core:** No Go FFI, no external OpenSSL / `libssh2` / `libsmbclient` runtime dependencies. Built on `rustls`, pure-Rust protocol clients, and bundled SQLite (`WAL` + `synchronous = FULL`).
 - **Pure Functional 3-Way Planner:** `sumsync-model` and `sumsync-engine` perform **zero I/O** (`no tokio`, `no std::fs`), making diff planning deterministic, previewable (`sumsync plan --json`), and exhaustively testable.
 - **Built for Safety & Crash Recovery:**
-  - Monotonic `fencing_token` job leases preventing split-brain runs
+  - Kernel-enforced OS exclusive file locks + monotonic `fencing_token` job leases preventing split-brain runs
   - Two-phase intent journal + Startup Reconciliation closing the filesystem-vs-SQLite dual-write crash window
   - Two-sided TOCTOU checks (source stability mid-read + target stability pre-overwrite/delete)
   - Collision-free version snapshots before destructive operations (`.sumsync-versions/<timestamp>_<run_id>/<op_id>/<path>`)
@@ -25,8 +25,8 @@
 ## Architecture Overview
 
 ```text
-[0. Fence & Reconcile] -> [1. Scan Left & Right] -> [2. Pure 3-Way Planner] -> [3. Safety & Preview Gate] -> [4. Journaled Executor]
-   (Crash Recovery)            (Async I/O)           (Zero I/O, Pure Rust)       (Circuit Breakers + UI)      (Atomic + Verified)
+[0. Lock, Fence & Reconcile] -> [1. Scan Left & Right] -> [2. Pure 3-Way Planner] -> [3. Safety & Preview Gate] -> [4. Journaled Executor]
+   (OS Lock + Recovery)            (Async I/O)           (Zero I/O, Pure Rust)       (Circuit Breakers + UI)      (Atomic + Verified)
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the workspace dependency DAG, crash-recovery protocol, and mandatory verification invariants (**I1–I12**).
@@ -53,7 +53,7 @@ cargo fmt --all -- --check
 
 ## Contributing
 
-Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Strict dependency DAG boundaries and all safety invariants are enforced as CI gates.
+Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Commits follow [Conventional Commits](https://www.conventionalcommits.org/), and strict dependency DAG boundaries plus all safety invariants are enforced as CI gates.
 
 ## License
 
