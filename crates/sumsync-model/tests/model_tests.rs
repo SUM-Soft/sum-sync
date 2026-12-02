@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, HashSet};
 
 use sumsync_model::{
-    AuditOutcome, BaselineEntry, CompareMethod, CompareOutcome, ConfigError, ConflictKind,
-    ConflictPolicy, ContentHash, DecisionReason, EndpointCapabilities, EndpointSnapshot, EntryKind,
-    FileEntry, FilterDecision, FilterError, FilterRules, HashAlgorithm, HashError, JobConfig,
-    JournalStatus, PathError, PlanIssue, RelPath, SafetyPolicy, SafetyViolation, ScanIssue, Side,
-    SymlinkPolicy, SyncMode, VerifyPolicy, VersioningPolicy,
+    Action, AuditOutcome, BaselineEntry, CompareMethod, CompareOutcome, ConfigError, Conflict,
+    ConflictKind, ConflictPolicy, ContentHash, DecisionReason, DeltaBatch, DeltaItem, DiffPlan,
+    EndpointCapabilities, EndpointSnapshot, EntryKind, ExecutionEvent, ExpectedEntryState,
+    FileEntry, FilterDecision, FilterError, FilterRules, HashAlgorithm, HashError, HashStrength,
+    IssueScope, IssueSeverity, JobConfig, JournalStatus, OverrideRequirement, PathDecision,
+    PathError, PlanIssue, PlanIssueKind, RelPath, RemoteItemMetadata, SafetyPolicy,
+    SafetyViolation, ScanIssue, Side, SymlinkPolicy, SyncMode, VerifyPolicy, VersioningPolicy,
 };
 
 #[test]
@@ -100,7 +102,7 @@ fn relpath_normalizes_unicode_to_nfc_consistently() {
 }
 
 #[test]
-fn relpath_unicode_case_folding_and_case_only_renames() {
+fn relpath_full_unicode_case_folding_via_icu_casemap() {
     let upper = RelPath::new("Readme.md").unwrap();
     let lower = RelPath::new("readme.md").unwrap();
     assert_eq!(upper.case_folded(), lower.case_folded());
@@ -126,6 +128,15 @@ fn relpath_unicode_case_folding_and_case_only_renames() {
     let greek_lower = RelPath::new("\u{03cc}\u{03b4}\u{03bf}\u{03c2}.txt").unwrap(); // όδος
     assert_eq!(greek_upper.case_folded(), greek_lower.case_folded());
 
+    // Turkish dotted capital I (İ -> i + combining dot above, locale-independent C+F folding)
+    let turkish = RelPath::new("\u{0130}stanbul.txt").unwrap();
+    assert_eq!(turkish.case_folded(), "i\u{0307}stanbul.txt");
+
+    // Georgian Mtavruli (Unicode 11+: Ა U+1C90 -> ა U+10D0) — proves full modern Unicode table
+    let georgian_upper = RelPath::new("\u{1c90}\u{1c91}.txt").unwrap();
+    let georgian_lower = RelPath::new("\u{10d0}\u{10d1}.txt").unwrap();
+    assert_eq!(georgian_upper.case_folded(), georgian_lower.case_folded());
+
     // Ligatures, micro sign, Kelvin sign, long s, Cyrillic
     assert_eq!(
         RelPath::new("\u{fb01}le.txt").unwrap().case_folded(),
@@ -147,6 +158,8 @@ fn relpath_unicode_case_folding_and_case_only_renames() {
         &cafe_upper,
         &strasse_eszett,
         &greek_upper,
+        &turkish,
+        &georgian_upper,
         &cyr_upper,
     ] {
         let once = sample.case_folded();
@@ -208,7 +221,20 @@ fn relpath_structural_helpers_enforce_segment_boundaries() {
 }
 
 #[test]
-fn content_hash_validates_algorithm_encodings() {
+fn content_hash_validates_encodings_and_classifies_strength() {
+    assert_eq!(
+        HashAlgorithm::Blake3.strength(),
+        HashStrength::CryptographicIntegrity
+    );
+    assert_eq!(
+        HashAlgorithm::Sha256.strength(),
+        HashStrength::CryptographicIntegrity
+    );
+    assert_eq!(
+        HashAlgorithm::QuickXor.strength(),
+        HashStrength::ProviderChecksum
+    );
+
     let valid_hex = "a".repeat(64);
     assert!(ContentHash::new(HashAlgorithm::Blake3, valid_hex.clone()).is_ok());
     assert!(ContentHash::new(HashAlgorithm::Sha256, valid_hex).is_ok());
@@ -247,12 +273,16 @@ fn content_hash_validates_algorithm_encodings() {
 }
 
 #[test]
-fn endpoint_capabilities_select_common_hash_algorithm() {
+fn endpoint_capabilities_hash_selection_and_utf16_path_length() {
     let linux = EndpointCapabilities::linux_ext4();
     let win = EndpointCapabilities::windows_ntfs();
-    let od = EndpointCapabilities::onedrive_business();
+    let mut od = EndpointCapabilities::onedrive_business();
     let smb = EndpointCapabilities::smb_nas();
     let dav = EndpointCapabilities::non_atomic_webdav();
+
+    assert!(od.forbids_leading_space);
+    assert!(!win.forbids_leading_space);
+    assert!(!linux.forbids_leading_space);
 
     assert_eq!(
         linux.common_hash_algorithm(&od),
@@ -269,13 +299,66 @@ fn endpoint_capabilities_select_common_hash_algorithm() {
     assert_eq!(linux.common_hash_algorithm(&smb), None);
     assert_eq!(od.common_hash_algorithm(&dav), None);
 
+    // UTF-16 length without off-by-one when root_prefix_len == 0
+    // Note: "🚀" (U+1F680) is 2 UTF-16 code units.
+    let emoji_path = RelPath::new("dir/\u{1f680}.txt").unwrap();
+    assert_eq!(od.full_remote_utf16_len(&emoji_path), 4 + 2 + 4); // "dir/" (4) + emoji (2) + ".txt" (4) = 10
+
+    od.root_prefix_len = 9; // e.g. "Documents"
+    assert_eq!(od.full_remote_utf16_len(&emoji_path), 9 + 1 + 10);
+
     let json = serde_json::to_string(&od).unwrap();
     let decoded: EndpointCapabilities = serde_json::from_str(&json).unwrap();
     assert_eq!(decoded, od);
 }
 
 #[test]
-fn filter_rules_enforce_non_overridable_system_exclusions_and_user_rules() {
+fn expected_entry_state_omits_dir_size_and_mtime() {
+    let absent = ExpectedEntryState::absent();
+    assert!(!absent.exists);
+    assert_eq!(absent.kind, None);
+
+    let file = FileEntry {
+        path: RelPath::new("notes.txt").unwrap(),
+        kind: EntryKind::File,
+        size: 42,
+        mtime_ms: 1_700_000_000_000,
+        file_id: Some("ino:7".to_owned()),
+        etag: Some("e1".to_owned()),
+        ctag: Some("c1".to_owned()),
+        hash: None,
+        symlink_target: None,
+        unix_mode: Some(0o644),
+    };
+    let file_exp = ExpectedEntryState::from_entry(&file);
+    assert!(file_exp.exists);
+    assert_eq!(file_exp.kind, Some(EntryKind::File));
+    assert_eq!(file_exp.size, Some(42));
+    assert_eq!(file_exp.mtime_ms, Some(1_700_000_000_000));
+    assert_eq!(file_exp.etag.as_deref(), Some("e1"));
+
+    let dir = FileEntry {
+        path: RelPath::new("folder").unwrap(),
+        kind: EntryKind::Directory,
+        size: 4096,
+        mtime_ms: 1_700_000_000_000,
+        file_id: Some("ino:8".to_owned()),
+        etag: Some("e2".to_owned()),
+        ctag: None,
+        hash: None,
+        symlink_target: None,
+        unix_mode: Some(0o755),
+    };
+    let dir_exp = ExpectedEntryState::from_entry(&dir);
+    assert!(dir_exp.exists);
+    assert_eq!(dir_exp.kind, Some(EntryKind::Directory));
+    assert_eq!(dir_exp.size, None);
+    assert_eq!(dir_exp.mtime_ms, None);
+    assert_eq!(dir_exp.file_id.as_deref(), Some("ino:8"));
+}
+
+#[test]
+fn filter_rules_enforce_non_overridable_system_exclusions_and_split_size_eval() {
     let rules = FilterRules {
         include_globs: vec!["**/*.rs".to_owned(), "**/.sumsync-versions/**".to_owned()],
         exclude_globs: vec!["**/target/**".to_owned(), "**/*.log".to_owned()],
@@ -284,35 +367,32 @@ fn filter_rules_enforce_non_overridable_system_exclusions_and_user_rules() {
     };
     let compiled = rules.compile(Some(".custom-trash")).unwrap();
 
-    // System exclusions ALWAYS win, even if explicitly listed in include_globs.
-    assert_eq!(
-        compiled.evaluate(
-            &RelPath::new(".sumsync-versions/2026-12-02_10-00-00_r1/op1/lib.rs").unwrap(),
-            EntryKind::File,
-            Some(100),
-        ),
-        FilterDecision::ExcludedBySystemRule
-    );
-    assert_eq!(
-        compiled.evaluate(
-            &RelPath::new("sub/.custom-trash/old.rs").unwrap(),
-            EntryKind::File,
-            Some(100),
-        ),
-        FilterDecision::ExcludedBySystemRule
-    );
-    for tmp in [
-        "dir/.sumsync.tmp.abc",
-        ".sumsync.case.123",
-        "a/b/.sumsync.swap.xyz",
+    // System exclusions ALWAYS win, including job-scoped temp names.
+    for sys in [
+        ".sumsync-versions/2026-12-02_10-00-00_r1/op1/lib.rs",
+        "sub/.custom-trash/old.rs",
+        "dir/.sumsync.tmp.1a2b3c4d.op-uuid",
+        ".sumsync.case.1a2b3c4d.op-uuid",
+        "a/b/.sumsync.swap.1a2b3c4d.op-uuid",
     ] {
         assert_eq!(
-            compiled.evaluate(&RelPath::new(tmp).unwrap(), EntryKind::File, Some(50)),
+            compiled.evaluate(&RelPath::new(sys).unwrap(), EntryKind::File, Some(100)),
             FilterDecision::ExcludedBySystemRule
         );
     }
 
-    // User excludes
+    // Separate path-only vs size checks support cross-side size boundary conflict detection.
+    let rs_path = RelPath::new("src/main.rs").unwrap();
+    assert_eq!(
+        compiled.evaluate_path(&rs_path, EntryKind::File),
+        FilterDecision::Included
+    );
+    assert!(compiled.matches_size(10));
+    assert!(compiled.matches_size(1_000));
+    assert!(!compiled.matches_size(9));
+    assert!(!compiled.matches_size(1_001));
+
+    // User excludes & directory preservation
     assert_eq!(
         compiled.evaluate(
             &RelPath::new("crates/target/debug/out.rs").unwrap(),
@@ -321,52 +401,6 @@ fn filter_rules_enforce_non_overridable_system_exclusions_and_user_rules() {
         ),
         FilterDecision::ExcludedByUserFilter
     );
-    assert_eq!(
-        compiled.evaluate(
-            &RelPath::new("app.log").unwrap(),
-            EntryKind::File,
-            Some(100),
-        ),
-        FilterDecision::ExcludedByUserFilter
-    );
-
-    // Matching file within size range -> Included
-    assert_eq!(
-        compiled.evaluate(
-            &RelPath::new("src/main.rs").unwrap(),
-            EntryKind::File,
-            Some(250),
-        ),
-        FilterDecision::Included
-    );
-
-    // Non-matching include glob or out-of-range size -> Excluded
-    assert_eq!(
-        compiled.evaluate(
-            &RelPath::new("src/readme.md").unwrap(),
-            EntryKind::File,
-            Some(250),
-        ),
-        FilterDecision::ExcludedByUserFilter
-    );
-    assert_eq!(
-        compiled.evaluate(
-            &RelPath::new("src/tiny.rs").unwrap(),
-            EntryKind::File,
-            Some(5),
-        ),
-        FilterDecision::ExcludedByUserFilter
-    );
-    assert_eq!(
-        compiled.evaluate(
-            &RelPath::new("src/huge.rs").unwrap(),
-            EntryKind::File,
-            Some(5_000),
-        ),
-        FilterDecision::ExcludedByUserFilter
-    );
-
-    // Directories are NOT dropped by include_globs or size bounds (unless explicitly excluded)
     assert_eq!(
         compiled.evaluate(&RelPath::new("src").unwrap(), EntryKind::Directory, None),
         FilterDecision::Included
@@ -382,18 +416,44 @@ fn filter_rules_enforce_non_overridable_system_exclusions_and_user_rules() {
 }
 
 #[test]
-fn job_config_validation_catches_bad_policies() {
+fn job_config_defaults_and_validation_match_spec_v0_3_2() {
     let default_cfg = JobConfig::default();
     assert!(default_cfg.validate().is_ok());
     assert_eq!(default_cfg.mode, SyncMode::TwoWay);
-    assert_eq!(default_cfg.compare_method, CompareMethod::TimeAndSize);
+    assert_eq!(default_cfg.compare_method, CompareMethod::HashIfAvailable);
     assert_eq!(default_cfg.conflict_policy, ConflictPolicy::MarkForReview);
     assert_eq!(default_cfg.symlink_policy, SymlinkPolicy::Skip);
     assert_eq!(default_cfg.verify_policy, VerifyPolicy::StreamHash);
     assert!(!default_cfg.safety.allow_unattended_deletes);
+    assert!(!default_cfg.safety.allow_non_atomic_overwrite);
     assert!(default_cfg.safety.block_if_root_empty);
 
-    // Bad trash folder name
+    // 0.0 and 100.0 are valid inclusive boundaries in SPEC v0.3.2
+    for ok_pct in [0.0, 25.0, 100.0] {
+        let cfg = JobConfig {
+            safety: SafetyPolicy {
+                max_delete_percent: Some(ok_pct),
+                ..SafetyPolicy::default()
+            },
+            ..JobConfig::default()
+        };
+        assert!(cfg.validate().is_ok());
+    }
+
+    for bad_pct in [-0.1, 100.1, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let bad_safety = JobConfig {
+            safety: SafetyPolicy {
+                max_delete_percent: Some(bad_pct),
+                ..SafetyPolicy::default()
+            },
+            ..JobConfig::default()
+        };
+        assert!(matches!(
+            bad_safety.validate(),
+            Err(ConfigError::InvalidDeletePercent(_))
+        ));
+    }
+
     let bad_trash = JobConfig {
         versioning: VersioningPolicy::MoveToTrashFolder {
             folder_name: "../escape".to_owned(),
@@ -406,7 +466,6 @@ fn job_config_validation_catches_bad_policies() {
         Err(ConfigError::InvalidTrashFolderName(_))
     ));
 
-    // Zero retention days
     let zero_retention = JobConfig {
         versioning: VersioningPolicy::MoveToTrashFolder {
             folder_name: ".versions".to_owned(),
@@ -419,22 +478,6 @@ fn job_config_validation_catches_bad_policies() {
         Err(ConfigError::InvalidRetentionDays)
     ));
 
-    // Invalid delete percent
-    for pct in [0.0, -1.0, 100.5, f32::NAN, f32::INFINITY] {
-        let bad_safety = JobConfig {
-            safety: SafetyPolicy {
-                max_delete_percent: Some(pct),
-                ..SafetyPolicy::default()
-            },
-            ..JobConfig::default()
-        };
-        assert!(matches!(
-            bad_safety.validate(),
-            Err(ConfigError::InvalidDeletePercent(_))
-        ));
-    }
-
-    // Invalid size range
     let bad_sizes = JobConfig {
         filters: FilterRules {
             min_size: Some(100),
@@ -448,7 +491,6 @@ fn job_config_validation_catches_bad_policies() {
         Err(ConfigError::Filter(FilterError::InvalidSizeRange { .. }))
     ));
 
-    // Invalid glob pattern
     let bad_glob = JobConfig {
         filters: FilterRules {
             exclude_globs: vec!["[unclosed".to_owned()],
@@ -463,108 +505,178 @@ fn job_config_validation_catches_bad_policies() {
 }
 
 #[test]
-fn domain_and_audit_types_roundtrip_json_cleanly() {
+fn planner_contracts_roundtrip_json() {
     assert_eq!(Side::Left.other(), Side::Right);
     assert_eq!(Side::Right.other(), Side::Left);
 
-    let path = RelPath::new("docs/spec.md").unwrap();
-    let hash = ContentHash::new(HashAlgorithm::Blake3, "0".repeat(64)).unwrap();
+    let path = RelPath::new("Project").unwrap();
+    let child = RelPath::new("Project/a.txt").unwrap();
 
-    let entry = FileEntry {
-        path: path.clone(),
-        kind: EntryKind::File,
-        size: 1234,
-        mtime_ms: 1_764_691_200_000,
-        file_id: Some("dev1:ino42".to_owned()),
-        etag: Some("etag-v1".to_owned()),
-        ctag: Some("ctag-v1".to_owned()),
-        hash: Some(hash.clone()),
-        symlink_target: None,
-        unix_mode: Some(0o644),
-    };
-
-    let baseline = BaselineEntry {
-        path: path.clone(),
-        kind: EntryKind::File,
-        size: 1234,
-        left_file_id: Some("dev1:ino42".to_owned()),
-        right_file_id: Some("od-item-99".to_owned()),
-        left_mtime_ms: 1_764_691_200_000,
-        right_mtime_ms: 1_764_691_200_000,
-        left_etag: Some("etag-l".to_owned()),
-        right_etag: Some("etag-r".to_owned()),
-        left_ctag: None,
-        right_ctag: Some("ctag-r".to_owned()),
-        hash: Some(hash),
-        synced_at_ms: 1_764_691_201_000,
-    };
-    assert_eq!(baseline.file_id_on(Side::Left), Some("dev1:ino42"));
-    assert_eq!(baseline.file_id_on(Side::Right), Some("od-item-99"));
-    assert_eq!(baseline.etag_on(Side::Right), Some("etag-r"));
-    assert_eq!(baseline.ctag_on(Side::Right), Some("ctag-r"));
-    assert_eq!(baseline.ctag_on(Side::Left), None);
-
-    let mut entries = BTreeMap::new();
-    entries.insert(path.clone(), entry);
-    let snap = EndpointSnapshot {
-        entries,
-        issues: vec![ScanIssue::PermissionDenied {
-            path: RelPath::new("Private").unwrap(),
-            is_directory: true,
-            message: "access denied".to_owned(),
-        }],
-    };
-
-    let snap_roundtrip: EndpointSnapshot =
-        serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
-    assert_eq!(snap_roundtrip, snap);
-
-    let cmp_roundtrip: CompareOutcome = serde_json::from_str(
-        &serde_json::to_string(&CompareOutcome::NeedsCommonHash {
-            target_alg: HashAlgorithm::QuickXor,
-        })
-        .unwrap(),
-    )
-    .unwrap();
+    let issue = PlanIssue::overridable_by_policy(
+        PlanIssueKind::NonAtomicOverwriteBlocked {
+            target_side: Side::Right,
+            path: child.clone(),
+        },
+        "safety.allow_non_atomic_overwrite",
+    );
+    assert_eq!(issue.severity, IssueSeverity::Error);
+    assert_eq!(issue.scope, IssueScope::Path);
+    assert!(issue.can_be_overridden);
     assert_eq!(
-        cmp_roundtrip,
-        CompareOutcome::NeedsCommonHash {
-            target_alg: HashAlgorithm::QuickXor
+        issue.override_requirement,
+        OverrideRequirement::ExplicitPolicyConfig {
+            field: "safety.allow_non_atomic_overwrite".to_owned()
         }
     );
 
-    let reason = DecisionReason::ConflictDetected(ConflictKind::TypeMismatch {
-        left_kind: EntryKind::File,
-        right_kind: EntryKind::Directory,
-    });
-    let reason_rt: DecisionReason =
-        serde_json::from_str(&serde_json::to_string(&reason).unwrap()).unwrap();
-    assert_eq!(reason_rt, reason);
-
-    let issue = PlanIssue::SubtreeScanIncomplete {
+    let subtree_issue = PlanIssue::blocking_subtree(PlanIssueKind::SubtreeScanIncomplete {
         side: Side::Left,
         barrier_path: RelPath::new("Private").unwrap(),
         affected_path: RelPath::new("Private/secret.txt").unwrap(),
         message: "permission denied".to_owned(),
-    };
-    let issue_rt: PlanIssue =
-        serde_json::from_str(&serde_json::to_string(&issue).unwrap()).unwrap();
-    assert_eq!(issue_rt, issue);
+    });
+    assert_eq!(subtree_issue.scope, IssueScope::Subtree);
+    assert!(!subtree_issue.can_be_overridden);
 
-    let violation = SafetyViolation::PossibleUnmountedRoot {
-        empty_side: Side::Right,
-        baseline_count: 150,
+    let replace_action = Action::ReplaceSubtree {
+        target_side: Side::Right,
+        path: path.clone(),
+        descendants_deepest_first: vec![(child.clone(), EntryKind::File)],
+        replacement_kind: EntryKind::File,
+        action_group_id: "grp-1".to_owned(),
     };
-    let viol_rt: SafetyViolation =
-        serde_json::from_str(&serde_json::to_string(&violation).unwrap()).unwrap();
-    assert_eq!(viol_rt, violation);
+    assert_eq!(replace_action.primary_path(), &path);
+    assert_eq!(replace_action.action_group_id(), Some("grp-1"));
+
+    let copy_action = Action::Copy {
+        from: Side::Left,
+        to: Side::Right,
+        path: path.clone(),
+        expected_target: ExpectedEntryState::absent(),
+        action_group_id: Some("grp-1".to_owned()),
+    };
+
+    let move_action = Action::Move {
+        side: Side::Right,
+        from: RelPath::new("old.txt").unwrap(),
+        to: RelPath::new("new.txt").unwrap(),
+        kind: EntryKind::File,
+        case_only: false,
+        expected_source: ExpectedEntryState::absent(),
+        expected_target: ExpectedEntryState::absent(),
+        action_group_id: None,
+    };
+    assert_eq!(move_action.primary_path().as_str(), "new.txt");
+
+    let plan = DiffPlan {
+        actions: vec![replace_action, copy_action, move_action],
+        hash_requests: vec![(Side::Left, child, HashAlgorithm::QuickXor)],
+        conflicts: vec![Conflict {
+            path: RelPath::new("conf.txt").unwrap(),
+            kind: ConflictKind::BothModified,
+            left: None,
+            right: None,
+        }],
+        issues: vec![issue, subtree_issue],
+        safety_violations: vec![SafetyViolation::PossibleUnmountedRoot {
+            empty_side: Side::Right,
+            baseline_count: 150,
+        }],
+        unchanged_count: 42_000,
+        decisions: vec![PathDecision {
+            path,
+            reason: DecisionReason::ReplacedEntryKind,
+            action_indices: vec![0, 1],
+            conflict: None,
+            issue_indices: Vec::new(),
+        }],
+    };
+    let plan_rt: DiffPlan = serde_json::from_str(&serde_json::to_string(&plan).unwrap()).unwrap();
+    assert_eq!(plan_rt, plan);
+}
+
+#[test]
+fn delta_baseline_and_event_contracts_roundtrip_json() {
+    let hash = ContentHash::new(HashAlgorithm::Blake3, "0".repeat(64)).unwrap();
+
+    let baseline = BaselineEntry {
+        path: RelPath::new("link").unwrap(),
+        kind: EntryKind::Symlink,
+        size: 0,
+        left_file_id: Some("ino:1".to_owned()),
+        right_file_id: Some("ino:2".to_owned()),
+        left_mtime_ms: 100,
+        right_mtime_ms: 100,
+        left_etag: None,
+        right_etag: None,
+        left_ctag: None,
+        right_ctag: None,
+        hash: None,
+        symlink_target: Some("docs/readme.md".to_owned()),
+        synced_at_ms: 200,
+    };
+    let baseline_rt: BaselineEntry =
+        serde_json::from_str(&serde_json::to_string(&baseline).unwrap()).unwrap();
+    assert_eq!(baseline_rt, baseline);
+
+    let delta = DeltaBatch {
+        items: vec![DeltaItem {
+            item_id: "item-1".to_owned(),
+            parent_id: Some("root".to_owned()),
+            name: "spec.md".to_owned(),
+            deleted: false,
+            metadata: Some(RemoteItemMetadata {
+                kind: EntryKind::File,
+                size: 512,
+                mtime_ms: 1_700_000_000_000,
+                file_id: Some("item-1".to_owned()),
+                etag: Some("etag-1".to_owned()),
+                ctag: None,
+                hash: Some(hash),
+                symlink_target: None,
+                unix_mode: None,
+            }),
+        }],
+        issues: Vec::new(),
+        new_cursor: "https://graph.microsoft.com/v1.0/delta?token=abc".to_owned(),
+        is_full_reset: true,
+    };
+    let delta_rt: DeltaBatch =
+        serde_json::from_str(&serde_json::to_string(&delta).unwrap()).unwrap();
+    assert_eq!(delta_rt, delta);
+
+    let snap = EndpointSnapshot {
+        entries: BTreeMap::new(),
+        issues: vec![ScanIssue::NormalizationCollision {
+            normalized_path: RelPath::new("Caf\u{00e9}").unwrap(),
+            raw_names: vec!["Caf\u{00e9}".to_owned(), "Cafe\u{0301}".to_owned()],
+        }],
+    };
+    let snap_rt: EndpointSnapshot =
+        serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
+    assert_eq!(snap_rt, snap);
+
+    let ev = ExecutionEvent::LockAcquired {
+        job_id: "job-1".to_owned(),
+        fencing_token: 7,
+    };
+    let ev_rt: ExecutionEvent = serde_json::from_str(&serde_json::to_string(&ev).unwrap()).unwrap();
+    assert_eq!(ev_rt, ev);
 
     assert_eq!(
-        serde_json::to_string(&JournalStatus::ReconcileRequired).unwrap(),
-        "\"reconcile_required\""
+        serde_json::to_string(&CompareOutcome::UnknownHashUnavailable).unwrap(),
+        "\"unknown_hash_unavailable\""
+    );
+    assert_eq!(
+        serde_json::to_string(&JournalStatus::Superseded).unwrap(),
+        "\"superseded\""
     );
     assert_eq!(
         serde_json::to_string(&AuditOutcome::Blocked).unwrap(),
         "\"blocked\""
+    );
+    assert_eq!(
+        serde_json::to_string(&DecisionReason::ExcludedBySizeBoundaryMismatch).unwrap(),
+        "\"excluded_by_size_boundary_mismatch\""
     );
 }

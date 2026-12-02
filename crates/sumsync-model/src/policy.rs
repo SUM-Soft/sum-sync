@@ -10,7 +10,8 @@ use crate::types::EntryKind;
 /// Default versioned trash folder name excluded by system rules.
 pub const DEFAULT_VERSIONS_FOLDER: &str = ".sumsync-versions";
 
-/// Temporary file prefixes reserved exclusively for SumSync atomic operations.
+/// Temporary file prefixes reserved exclusively for SumSync atomic operations
+/// (matches both plain and job-scoped `.sumsync.tmp.<job8>.<op_id>` variants).
 pub const SYSTEM_TEMP_PREFIXES: &[&str] = &[".sumsync.tmp.", ".sumsync.case.", ".sumsync.swap."];
 
 /// Synchronization direction and deletion semantics.
@@ -20,7 +21,7 @@ pub enum SyncMode {
     /// Propagate changes & deletes both ways using the SQLite baseline.
     #[default]
     TwoWay,
-    /// Left -> Right exact mirror (creates, updates, and deletes extraneous entries on Right).
+    /// Left -> Right exact mirror (requires explicit creation confirmation).
     Mirror,
     /// Left -> Right additive only (creates & newer updates; never deletes on Right).
     Update,
@@ -30,12 +31,12 @@ pub enum SyncMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CompareMethod {
-    /// Fast default respecting `max(left.mtime_granularity_ms, right.mtime_granularity_ms)`.
-    #[default]
+    /// Fast opt-in metadata heuristic (in-place edits preserving both size and `mtime_ms` may go undetected).
     TimeAndSize,
-    /// Prefer common content hash; never silently fall back on mismatched hash algorithms.
+    /// Balanced default: prefer common content hash; never silently fall back on mismatched hash algorithms.
+    #[default]
     HashIfAvailable,
-    /// Always require matching-algorithm content hash (never falls back to `TimeAndSize`).
+    /// Strict: always require matching-algorithm content hash (never falls back to `TimeAndSize`).
     ContentHashAlways,
 }
 
@@ -50,7 +51,7 @@ pub enum ConflictPolicy {
     KeepBothRename,
     PreferLeft,
     PreferRight,
-    /// Higher `mtime_ms` wins; ties within tolerance fall back to `MarkForReview`.
+    /// Higher `mtime_ms` wins; ties within tolerance and `ModifyDelete` fall back to `MarkForReview`.
     PreferNewerMtime,
 }
 
@@ -61,9 +62,9 @@ pub enum SymlinkPolicy {
     /// Default: ignore symlinks safely and record `SymlinkSkippedByPolicy`.
     #[default]
     Skip,
-    /// Dereference symlinks strictly inside the canonical sync root (cycle-guarded).
+    /// Endpoint dereferences symlinks during scan (root-contained, cycle-guarded) into `File`/`Directory`.
     Follow,
-    /// Preserve symlinks when both endpoints support them; emit `UnsupportedSymlink` otherwise.
+    /// Preserve symlinks via `create_symlink` when both endpoints support them; emit `UnsupportedSymlink` otherwise.
     PreserveIfSupported,
 }
 
@@ -71,10 +72,10 @@ pub enum SymlinkPolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerifyPolicy {
-    /// Default: compute streaming hash during copy + verify byte count and remote hash if returned.
+    /// Default: streaming BLAKE3 (local/integrity) or QuickXor (OneDrive provider check) + byte count check.
     #[default]
     StreamHash,
-    /// Paranoid mode: re-read target temp file / remote hash before commit.
+    /// Paranoid mode: re-read target temp file BEFORE atomic rename (BLAKE3) or re-verify target hash.
     VerifyReadBack,
     /// Explicit opt-in only: verify transferred byte count without content hash.
     SizeOnly,
@@ -134,17 +135,19 @@ impl VersioningPolicy {
     }
 }
 
-/// Circuit breakers and guardrails protecting against accidental mass deletion.
+/// Circuit breakers and guardrails protecting against accidental mass deletion or unsafe overwrites.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SafetyPolicy {
     /// Maximum number of deletes allowed in a single run without explicit override.
     pub max_delete_count: Option<usize>,
-    /// Maximum percentage of baseline entries deleted when baseline has >= 20 entries.
+    /// Maximum percentage of baseline entries deleted when baseline has >= 20 entries (`0.0..=100.0`).
     pub max_delete_percent: Option<f32>,
     /// Block execution if baseline is non-empty and an endpoint reports 0 entries.
     pub block_if_root_empty: bool,
     /// Unattended/daemon runs block deletes unless explicitly opted in.
     pub allow_unattended_deletes: bool,
+    /// Block overwriting existing files on non-atomic endpoints unless versioning is active or opted in.
+    pub allow_non_atomic_overwrite: bool,
 }
 
 impl Default for SafetyPolicy {
@@ -154,6 +157,7 @@ impl Default for SafetyPolicy {
             max_delete_percent: Some(25.0),
             block_if_root_empty: true,
             allow_unattended_deletes: false,
+            allow_non_atomic_overwrite: false,
         }
     }
 }
@@ -161,7 +165,7 @@ impl Default for SafetyPolicy {
 impl SafetyPolicy {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if let Some(pct) = self.max_delete_percent {
-            if !pct.is_finite() || pct <= 0.0 || pct > 100.0 {
+            if !pct.is_finite() || !(0.0..=100.0).contains(&pct) {
                 return Err(ConfigError::InvalidDeletePercent(pct));
             }
         }
@@ -260,12 +264,9 @@ impl CompiledFilterRules {
         })
     }
 
-    /// Evaluates system exclusions, user exclude/include globs, and file size filters.
-    ///
-    /// Size bounds and `include_globs` apply to files (and symlinks) only; directories are kept
-    /// unless explicitly matched by `exclude_globs` or system rules so nested included files stay
-    /// reachable.
-    pub fn evaluate(&self, path: &RelPath, kind: EntryKind, size: Option<u64>) -> FilterDecision {
+    /// Evaluates path-based rules only (system exclusions and include/exclude globs),
+    /// ignoring `min_size` / `max_size` so `sumsync-engine` can perform cross-side size boundary checks.
+    pub fn evaluate_path(&self, path: &RelPath, kind: EntryKind) -> FilterDecision {
         if self.is_system_excluded(path) {
             return FilterDecision::ExcludedBySystemRule;
         }
@@ -274,14 +275,35 @@ impl CompiledFilterRules {
             return FilterDecision::ExcludedByUserFilter;
         }
 
+        if kind != EntryKind::Directory
+            && self.has_includes
+            && !self.include_set.is_match(path.as_str())
+        {
+            return FilterDecision::ExcludedByUserFilter;
+        }
+
+        FilterDecision::Included
+    }
+
+    /// Returns `true` when `size` satisfies the configured `min_size` and `max_size` bounds.
+    pub fn matches_size(&self, size: u64) -> bool {
+        self.min_size.is_none_or(|min| size >= min) && self.max_size.is_none_or(|max| size <= max)
+    }
+
+    /// Evaluates system exclusions, user exclude/include globs, and file size filters for a single entry.
+    ///
+    /// Size bounds and `include_globs` apply to non-directory entries only; directories are kept
+    /// unless explicitly matched by `exclude_globs` or system rules so nested included files stay
+    /// reachable.
+    pub fn evaluate(&self, path: &RelPath, kind: EntryKind, size: Option<u64>) -> FilterDecision {
+        let path_decision = self.evaluate_path(path, kind);
+        if path_decision != FilterDecision::Included {
+            return path_decision;
+        }
+
         if kind != EntryKind::Directory {
-            if self.has_includes && !self.include_set.is_match(path.as_str()) {
-                return FilterDecision::ExcludedByUserFilter;
-            }
             if let Some(sz) = size {
-                if self.min_size.is_some_and(|min| sz < min)
-                    || self.max_size.is_some_and(|max| sz > max)
-                {
+                if !self.matches_size(sz) {
                     return FilterDecision::ExcludedByUserFilter;
                 }
             }

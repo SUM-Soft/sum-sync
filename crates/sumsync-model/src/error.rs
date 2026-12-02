@@ -56,7 +56,7 @@ pub enum ConfigError {
     #[error("versioning retention_days must be at least 1")]
     InvalidRetentionDays,
 
-    #[error("safety max_delete_percent ({0}) must be finite and within (0.0, 100.0]")]
+    #[error("safety max_delete_percent ({0}) must be finite and within [0.0, 100.0]")]
     InvalidDeletePercent(f32),
 
     #[error(transparent)]

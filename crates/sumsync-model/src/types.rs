@@ -35,14 +35,35 @@ pub enum EntryKind {
     Symlink,
 }
 
+/// Integrity classification of a [`HashAlgorithm`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HashStrength {
+    /// Cryptographically collision-resistant integrity hash (BLAKE3, SHA-256).
+    CryptographicIntegrity,
+    /// Non-cryptographic backend checksum used for fast cloud comparison (OneDrive QuickXorHash).
+    ProviderChecksum,
+}
+
 /// Supported content-hash algorithms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum HashAlgorithm {
     Blake3,
-    /// Canonical cross-OneDrive 160-bit hash (Personal + Business + SharePoint).
+    /// Canonical cross-OneDrive 160-bit provider checksum (Personal + Business + SharePoint).
     QuickXor,
     Sha256,
+}
+
+impl HashAlgorithm {
+    /// Classifies whether this algorithm provides cryptographic integrity or a provider checksum.
+    #[must_use]
+    pub const fn strength(self) -> HashStrength {
+        match self {
+            Self::Blake3 | Self::Sha256 => HashStrength::CryptographicIntegrity,
+            Self::QuickXor => HashStrength::ProviderChecksum,
+        }
+    }
 }
 
 /// Typed content digest paired with its algorithm.
@@ -122,17 +143,17 @@ pub struct FileEntry {
     pub size: u64,
     /// Unix epoch milliseconds UTC.
     pub mtime_ms: i64,
-    /// Stable backend ID (OneDrive `item_id`, Linux `dev:ino`, Windows `FileId`).
+    /// Stable backend ID (OneDrive `item_id`, mount-scoped POSIX `ino`, Windows NTFS `FileId`; `None` on FAT32/exFAT).
     pub file_id: Option<String>,
     /// Metadata + content revision tag (OneDrive `eTag`, S3/WebDAV `ETag`; used for `If-Match`).
     pub etag: Option<String>,
-    /// Content-only change tag (OneDrive `cTag`; never conflated with `etag`).
+    /// Optional content-only change tag (OneDrive `cTag`; may be omitted on folders or Business delta).
     pub ctag: Option<String>,
     /// Content hash if returned cheaply by the endpoint or computed on demand.
     pub hash: Option<ContentHash>,
     /// Populated only when `kind == EntryKind::Symlink`.
     pub symlink_target: Option<String>,
-    /// Optional POSIX mode bits (e.g., executable bit).
+    /// Informational/diagnostic POSIX mode bits ONLY in `v0.1`-`v0.5` (not part of diff equality).
     pub unix_mode: Option<u32>,
 }
 
@@ -153,6 +174,8 @@ pub struct BaselineEntry {
     pub left_ctag: Option<String>,
     pub right_ctag: Option<String>,
     pub hash: Option<ContentHash>,
+    /// Persisted when `kind == EntryKind::Symlink` so `PreserveIfSupported` is stateful.
+    pub symlink_target: Option<String>,
     pub synced_at_ms: i64,
 }
 
@@ -182,6 +205,52 @@ impl BaselineEntry {
         match side {
             Side::Left => self.left_ctag.as_deref(),
             Side::Right => self.right_ctag.as_deref(),
+        }
+    }
+}
+
+/// Target or source precondition passed to conditional `StorageEndpoint` mutation methods.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpectedEntryState {
+    pub exists: bool,
+    pub kind: Option<EntryKind>,
+    pub size: Option<u64>,
+    pub mtime_ms: Option<i64>,
+    pub file_id: Option<String>,
+    pub etag: Option<String>,
+    pub ctag: Option<String>,
+}
+
+impl ExpectedEntryState {
+    /// Precondition asserting that no entry exists at the path (no-clobber create/move).
+    #[must_use]
+    pub const fn absent() -> Self {
+        Self {
+            exists: false,
+            kind: None,
+            size: None,
+            mtime_ms: None,
+            file_id: None,
+            etag: None,
+            ctag: None,
+        }
+    }
+
+    /// Builds a precondition snapshot from a scanned [`FileEntry`].
+    ///
+    /// For [`EntryKind::Directory`], `size` and `mtime_ms` are intentionally left `None`
+    /// because creating or deleting children mutates parent directory timestamps.
+    #[must_use]
+    pub fn from_entry(entry: &FileEntry) -> Self {
+        let is_dir = entry.kind == EntryKind::Directory;
+        Self {
+            exists: true,
+            kind: Some(entry.kind),
+            size: if is_dir { None } else { Some(entry.size) },
+            mtime_ms: if is_dir { None } else { Some(entry.mtime_ms) },
+            file_id: entry.file_id.clone(),
+            etag: entry.etag.clone(),
+            ctag: entry.ctag.clone(),
         }
     }
 }
@@ -223,9 +292,41 @@ pub struct RootInfo {
     pub root_id: Option<String>,
 }
 
-/// Deletion tombstone emitted by incremental delta scans.
+/// Pathless remote item metadata returned by delta-capable endpoints before `sumsync-runner`
+/// reconstructs [`RelPath`] from `remote_item_index`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DeletedItem {
-    ByPath(RelPath),
-    ByFileId(String),
+pub struct RemoteItemMetadata {
+    pub kind: EntryKind,
+    pub size: u64,
+    pub mtime_ms: i64,
+    pub file_id: Option<String>,
+    pub etag: Option<String>,
+    pub ctag: Option<String>,
+    pub hash: Option<ContentHash>,
+    pub symlink_target: Option<String>,
+    pub unix_mode: Option<u32>,
+}
+
+/// Raw delta item returned by delta-capable endpoints (`sumsync-onedrive`) without depending
+/// on `sumsync-state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeltaItem {
+    pub item_id: String,
+    pub parent_id: Option<String>,
+    pub name: String,
+    pub deleted: bool,
+    /// Present when `!deleted`; `RelPath` is reconstructed by `sumsync-runner` from `remote_item_index`.
+    pub metadata: Option<RemoteItemMetadata>,
+}
+
+/// Paginated, deduplicated delta feed returned by `StorageEndpoint::scan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeltaBatch {
+    /// Deduplicated per `item_id`, keeping the LAST state returned across all `@odata.nextLink` pages.
+    pub items: Vec<DeltaItem>,
+    pub issues: Vec<ScanIssue>,
+    pub new_cursor: String,
+    /// `true` when produced by an initial full scan (`cursor == None`) or `HTTP 410` reset,
+    /// seeding `remote_item_index` through the same pipeline as incremental `/delta` scans.
+    pub is_full_reset: bool,
 }

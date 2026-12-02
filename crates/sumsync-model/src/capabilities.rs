@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::path::RelPath;
 use crate::types::HashAlgorithm;
 
 /// Declarative capability profile of a storage endpoint.
@@ -25,12 +26,16 @@ pub struct EndpointCapabilities {
     pub preferred_hash: Option<HashAlgorithm>,
     /// Algorithms this endpoint can compute via `compute_hash`.
     pub supported_hashes: Vec<HashAlgorithm>,
+    /// Full decoded drive-relative path length limit (UTF-16 code units; e.g., `Some(400)` for OneDrive).
     pub max_path_len: Option<usize>,
+    /// UTF-16 length of the sync root prefix inside the remote drive (for accurate `max_path_len` checks).
+    pub root_prefix_len: usize,
     pub max_component_len: Option<usize>,
     pub disallowed_chars: String,
+    pub forbids_leading_space: bool,
     pub forbids_trailing_space_or_dot: bool,
     pub forbids_windows_reserved_names: bool,
-    /// OneDrive/SharePoint extra reserved names (`.lock`, `desktop.ini`, `_vti_`).
+    /// OneDrive/SharePoint extra reserved names (`.lock`, `desktop.ini`, `_vti_`, `~$` prefix, SharePoint root `forms`).
     pub forbids_onedrive_reserved_names: bool,
 }
 
@@ -54,8 +59,10 @@ impl EndpointCapabilities {
                 HashAlgorithm::Sha256,
             ],
             max_path_len: None,
+            root_prefix_len: 0,
             max_component_len: Some(255),
             disallowed_chars: String::new(),
+            forbids_leading_space: false,
             forbids_trailing_space_or_dot: false,
             forbids_windows_reserved_names: false,
             forbids_onedrive_reserved_names: false,
@@ -81,8 +88,10 @@ impl EndpointCapabilities {
                 HashAlgorithm::Sha256,
             ],
             max_path_len: Some(32_767),
+            root_prefix_len: 0,
             max_component_len: Some(255),
             disallowed_chars: "\"*:<>?/\\|".to_owned(),
+            forbids_leading_space: false,
             forbids_trailing_space_or_dot: true,
             forbids_windows_reserved_names: true,
             forbids_onedrive_reserved_names: false,
@@ -108,8 +117,10 @@ impl EndpointCapabilities {
                 HashAlgorithm::Sha256,
             ],
             max_path_len: Some(260),
+            root_prefix_len: 0,
             max_component_len: Some(255),
             disallowed_chars: "\"*:<>?/\\|".to_owned(),
+            forbids_leading_space: false,
             forbids_trailing_space_or_dot: true,
             forbids_windows_reserved_names: true,
             forbids_onedrive_reserved_names: false,
@@ -131,8 +142,10 @@ impl EndpointCapabilities {
             preferred_hash: Some(HashAlgorithm::QuickXor),
             supported_hashes: vec![HashAlgorithm::QuickXor],
             max_path_len: Some(400),
+            root_prefix_len: 0,
             max_component_len: Some(255),
             disallowed_chars: "\"*:<>?/\\|".to_owned(),
+            forbids_leading_space: true,
             forbids_trailing_space_or_dot: true,
             forbids_windows_reserved_names: true,
             forbids_onedrive_reserved_names: true,
@@ -154,8 +167,10 @@ impl EndpointCapabilities {
             preferred_hash: None,
             supported_hashes: Vec::new(),
             max_path_len: Some(4_096),
+            root_prefix_len: 0,
             max_component_len: Some(255),
             disallowed_chars: "\"*:<>?/\\|".to_owned(),
+            forbids_leading_space: false,
             forbids_trailing_space_or_dot: true,
             forbids_windows_reserved_names: true,
             forbids_onedrive_reserved_names: false,
@@ -177,11 +192,24 @@ impl EndpointCapabilities {
             preferred_hash: None,
             supported_hashes: Vec::new(),
             max_path_len: Some(1_024),
+            root_prefix_len: 0,
             max_component_len: Some(255),
             disallowed_chars: String::new(),
+            forbids_leading_space: false,
             forbids_trailing_space_or_dot: false,
             forbids_windows_reserved_names: false,
             forbids_onedrive_reserved_names: false,
+        }
+    }
+
+    /// Computes the decoded UTF-16 path length relative to the remote drive root, avoiding an
+    /// off-by-one separator when `root_prefix_len == 0`.
+    pub fn full_remote_utf16_len(&self, path: &RelPath) -> usize {
+        let rel_len = path.as_str().encode_utf16().count();
+        if self.root_prefix_len == 0 {
+            rel_len
+        } else {
+            self.root_prefix_len + 1 + rel_len
         }
     }
 

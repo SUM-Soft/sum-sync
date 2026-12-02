@@ -5,9 +5,9 @@ Thank you for your interest in contributing to **SumSync**! Because SumSync is a
 ## Architectural Rules
 
 ### 1. Strict Crate Dependency DAG
-- `sumsync-model` MUST remain pure and zero-I/O: only `serde`, `thiserror`, `unicode-normalization`, and `globset` (no `tokio`, no `std::fs`, no network, no SQLite).
+- `sumsync-model` MUST remain pure and zero-I/O: only `serde`, `thiserror`, `unicode-normalization`, `icu_casemap`, and `globset` (no `tokio`, no `std::fs`, no network, no SQLite).
 - `sumsync-engine` MUST depend **only** on `sumsync-model` (zero I/O, deterministic pure functions only).
-- Storage implementations (`sumsync-storage`, `sumsync-onedrive`, `sumsync-remote`) and state persistence (`sumsync-state`) stay strictly decoupled from planning logic.
+- Storage backends (`sumsync-storage`, `sumsync-onedrive`, `sumsync-remote`) MUST NOT depend on `sumsync-state`.
 
 ### 2. Safety Invariants Are Non-Negotiable
 - Never weaken or disable any property-based invariant test (**I1–I12** in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)) to make failing code pass — fix the engine, state layer, or runner instead.
@@ -19,12 +19,14 @@ Thank you for your interest in contributing to **SumSync**! Because SumSync is a
 
 ## Verification Checklist
 
-Before submitting a pull request, all checks must pass cleanly with zero warnings:
+Before submitting a pull request, all checks must pass cleanly with zero warnings (and preserve MSRV **1.85**):
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
+cargo test --workspace --locked
+bash .github/scripts/check-dag.sh
 ```
 
 ## License

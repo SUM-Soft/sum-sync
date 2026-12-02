@@ -10,5 +10,9 @@ doc-valid-idents = [
     "EntraID",
     "OpenDAL",
     "SQLite",
+    "ICU4X",
+    "MoveFileExW",
+    "LockFileEx",
+    "LoadCredential",
     "..",
 ]

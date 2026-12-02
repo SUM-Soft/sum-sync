@@ -1,5 +1,5 @@
-//! Planning comparison outcomes, conflicts, pre-flight issues, safety violations,
-//! transfer journal states, and structured audit reasons.
+//! Planning comparison outcomes, conflicts, structured pre-flight issues, safety violations,
+//! transfer journal states, execution events, and structured audit reasons.
 
 use serde::{Deserialize, Serialize};
 
@@ -39,10 +39,36 @@ pub enum ConflictKind {
     },
 }
 
-/// Pre-flight or scan issue blocking mutation of one or more specific paths.
+/// Severity of a [`PlanIssue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueSeverity {
+    Warning,
+    Error,
+}
+
+/// Blast-radius scope blocked by a [`PlanIssue`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueScope {
+    Path,
+    Subtree,
+    EntireRun,
+}
+
+/// Explicit rule describing whether and how a [`PlanIssue`] may be overridden.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum PlanIssue {
+pub enum OverrideRequirement {
+    NotOverridable,
+    InteractiveFlag { flag: String },
+    ExplicitPolicyConfig { field: String },
+}
+
+/// Specific category of a pre-flight or scan [`PlanIssue`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanIssueKind {
     CaseCollision {
         target_side: Side,
         case_folded_key: String,
@@ -87,9 +113,68 @@ pub enum PlanIssue {
         raw_path: String,
         reason: String,
     },
+    SizeFilterBoundaryConflict {
+        path: RelPath,
+        left_size: Option<u64>,
+        right_size: Option<u64>,
+    },
+    NonAtomicOverwriteBlocked {
+        target_side: Side,
+        path: RelPath,
+    },
 }
 
-/// Run-level safety guardrail violation that aborts automated execution unless overridden.
+/// Standardized pre-flight issue descriptor with explicit blocking and override semantics.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanIssue {
+    pub kind: PlanIssueKind,
+    pub severity: IssueSeverity,
+    pub scope: IssueScope,
+    pub can_be_overridden: bool,
+    pub override_requirement: OverrideRequirement,
+}
+
+impl PlanIssue {
+    /// Non-overridable error blocking a single path.
+    #[must_use]
+    pub const fn blocking_path(kind: PlanIssueKind) -> Self {
+        Self {
+            kind,
+            severity: IssueSeverity::Error,
+            scope: IssueScope::Path,
+            can_be_overridden: false,
+            override_requirement: OverrideRequirement::NotOverridable,
+        }
+    }
+
+    /// Non-overridable error blocking an entire directory subtree (e.g., unreadable directory barrier).
+    #[must_use]
+    pub const fn blocking_subtree(kind: PlanIssueKind) -> Self {
+        Self {
+            kind,
+            severity: IssueSeverity::Error,
+            scope: IssueScope::Subtree,
+            can_be_overridden: false,
+            override_requirement: OverrideRequirement::NotOverridable,
+        }
+    }
+
+    /// Path-scoped error that can only be lifted by explicitly setting a policy configuration field.
+    #[must_use]
+    pub fn overridable_by_policy(kind: PlanIssueKind, field: impl Into<String>) -> Self {
+        Self {
+            kind,
+            severity: IssueSeverity::Error,
+            scope: IssueScope::Path,
+            can_be_overridden: true,
+            override_requirement: OverrideRequirement::ExplicitPolicyConfig {
+                field: field.into(),
+            },
+        }
+    }
+}
+
+/// Run-level safety guardrail violation that aborts automated execution unless explicitly overridden.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SafetyViolation {
@@ -131,6 +216,7 @@ pub enum DecisionReason {
     ReplacedEntryKind,
     ExcludedBySystemRule,
     ExcludedByUserFilter,
+    ExcludedBySizeBoundaryMismatch,
     SymlinkSkippedByPolicy,
     NeedsHashComparison,
     BlockedByUnreadableAncestor,
@@ -139,7 +225,7 @@ pub enum DecisionReason {
     BlockedByPlanIssue,
 }
 
-/// Canonical 8-state lifecycle for `transfer_journal` entries in `sumsync-state`.
+/// Canonical 9-state lifecycle for `transfer_journal` entries in `sumsync-state`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JournalStatus {
@@ -147,6 +233,7 @@ pub enum JournalStatus {
     InProgress,
     ReconcileRequired,
     Resumable,
+    Superseded,
     Reconciled,
     Done,
     Failed,
@@ -163,4 +250,75 @@ pub enum AuditOutcome {
     Conflict,
     Blocked,
     Failed,
+}
+
+/// Structured execution event stream shared across `sumsync-runner`, `sumsync-cli`, and UI clients.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionEvent {
+    LockAcquired {
+        job_id: String,
+        fencing_token: i64,
+    },
+    LeaseLost {
+        job_id: String,
+        fencing_token: i64,
+    },
+    ReconciliationStarted {
+        interrupted_run_id: String,
+        pending_ops: usize,
+    },
+    ReconciliationCompleted {
+        reconciled: usize,
+        resumable: usize,
+        aborted: usize,
+        failed: usize,
+    },
+    ScanProgress {
+        side: Side,
+        entries_scanned: usize,
+    },
+    PlanReady {
+        actions: usize,
+        conflicts: usize,
+        issues: usize,
+        safety_violations: usize,
+    },
+    ActionStarted {
+        op_index: usize,
+        op_id: String,
+        path: RelPath,
+    },
+    TransferProgress {
+        op_id: String,
+        path: RelPath,
+        bytes_transferred: u64,
+        total_bytes: u64,
+    },
+    ActionCompleted {
+        op_index: usize,
+        op_id: String,
+        path: RelPath,
+    },
+    SkippedConcurrentModification {
+        op_id: String,
+        side: Side,
+        path: RelPath,
+    },
+    VerificationFailed {
+        op_id: String,
+        path: RelPath,
+        reason: String,
+    },
+    SafetyBlocked {
+        violations: Vec<SafetyViolation>,
+    },
+    RunFinished {
+        run_id: String,
+        status: String,
+        files_copied: usize,
+        files_moved: usize,
+        files_deleted: usize,
+        conflicts: usize,
+    },
 }

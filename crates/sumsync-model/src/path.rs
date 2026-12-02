@@ -4,6 +4,7 @@ use std::borrow::Borrow;
 use std::fmt;
 use std::str::FromStr;
 
+use icu_casemap::CaseMapper;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use unicode_normalization::UnicodeNormalization;
 
@@ -198,37 +199,11 @@ impl RelPath {
         Self(combined)
     }
 
-    /// Returns a Unicode case-folded key (NFC-normalized) for case-collision checks and
-    /// case-only rename detection.
-    ///
-    /// Applies full Unicode `C+F` case-folding rules on top of `char::to_lowercase()`
-    /// (covering e.g. `ß`/`ẞ` -> `ss`, final sigma `ς` -> `σ`, long s `ſ` -> `s`,
-    /// micro sign `µ` -> `μ`, kelvin `K` -> `k`, Turkish `İ` -> `i\u{0307}`, and
-    /// Latin typographic ligatures `ﬀ`..`ﬆ`) and normalizes the result to NFC.
+    /// Returns a locale-independent full Unicode case-folded key (`CaseFolding.txt` `C+F`,
+    /// NFC-normalized) powered by ICU4X (`icu_casemap`), used exclusively for case-collision
+    /// detection and case-only rename detection.
     pub fn case_folded(&self) -> String {
-        let mut folded = String::with_capacity(self.0.len());
-        for ch in self.0.chars() {
-            match ch {
-                '\u{00DF}' | '\u{1E9E}' => folded.push_str("ss"), // ß, ẞ
-                '\u{03C2}' => folded.push('\u{03C3}'),            // final sigma ς -> σ
-                '\u{017F}' => folded.push('s'),                   // long s ſ -> s
-                '\u{00B5}' => folded.push('\u{03BC}'),            // micro sign µ -> μ
-                '\u{212A}' => folded.push('k'),                   // Kelvin sign K -> k
-                '\u{0130}' => folded.push_str("i\u{0307}"),       // Turkish İ -> i + combining dot
-                '\u{FB00}' => folded.push_str("ff"),              // ﬀ
-                '\u{FB01}' => folded.push_str("fi"),              // ﬁ
-                '\u{FB02}' => folded.push_str("fl"),              // ﬂ
-                '\u{FB03}' => folded.push_str("ffi"),             // ﬃ
-                '\u{FB04}' => folded.push_str("ffl"),             // ﬄ
-                '\u{FB05}' | '\u{FB06}' => folded.push_str("st"), // ﬅ, ﬆ
-                other => {
-                    for lower in other.to_lowercase() {
-                        folded.push(lower);
-                    }
-                }
-            }
-        }
-        folded.nfc().collect()
+        CaseMapper::new().fold_string(&self.0).nfc().collect()
     }
 
     /// Returns `true` when `self` and `other` differ only in character casing.
