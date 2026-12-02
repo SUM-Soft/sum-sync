@@ -160,10 +160,10 @@ impl Default for SafetyPolicy {
 
 impl SafetyPolicy {
     pub fn validate(&self) -> Result<(), ConfigError> {
-        if let Some(pct) = self.max_delete_percent
-            && (!pct.is_finite() || pct <= 0.0 || pct > 100.0)
-        {
-            return Err(ConfigError::InvalidDeletePercent(pct));
+        if let Some(pct) = self.max_delete_percent {
+            if !pct.is_finite() || pct <= 0.0 || pct > 100.0 {
+                return Err(ConfigError::InvalidDeletePercent(pct));
+            }
         }
         Ok(())
     }
@@ -184,23 +184,23 @@ impl FilterRules {
         &self,
         extra_trash_folder: Option<&str>,
     ) -> Result<CompiledFilterRules, FilterError> {
-        if let (Some(min), Some(max)) = (self.min_size, self.max_size)
-            && min > max
-        {
-            return Err(FilterError::InvalidSizeRange {
-                min_size: min,
-                max_size: max,
-            });
+        if let (Some(min), Some(max)) = (self.min_size, self.max_size) {
+            if min > max {
+                return Err(FilterError::InvalidSizeRange {
+                    min_size: min,
+                    max_size: max,
+                });
+            }
         }
 
         let include_set = build_glob_set(&self.include_globs)?;
         let exclude_set = build_glob_set(&self.exclude_globs)?;
 
         let mut reserved_folders = vec![DEFAULT_VERSIONS_FOLDER.to_owned()];
-        if let Some(custom) = extra_trash_folder
-            && custom != DEFAULT_VERSIONS_FOLDER
-        {
-            reserved_folders.push(custom.to_owned());
+        if let Some(custom) = extra_trash_folder {
+            if custom != DEFAULT_VERSIONS_FOLDER {
+                reserved_folders.push(custom.to_owned());
+            }
         }
 
         Ok(CompiledFilterRules {
