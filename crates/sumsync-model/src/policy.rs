@@ -1,0 +1,315 @@
+//! Job configuration, sync policies, and pure in-memory filter compilation.
+
+use globset::{Glob, GlobSet, GlobSetBuilder};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{ConfigError, FilterError};
+use crate::path::RelPath;
+use crate::types::EntryKind;
+
+/// Default versioned trash folder name excluded by system rules.
+pub const DEFAULT_VERSIONS_FOLDER: &str = ".sumsync-versions";
+
+/// Temporary file prefixes reserved exclusively for SumSync atomic operations.
+pub const SYSTEM_TEMP_PREFIXES: &[&str] = &[".sumsync.tmp.", ".sumsync.case.", ".sumsync.swap."];
+
+/// Synchronization direction and deletion semantics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncMode {
+    /// Propagate changes & deletes both ways using the SQLite baseline.
+    #[default]
+    TwoWay,
+    /// Left -> Right exact mirror (creates, updates, and deletes extraneous entries on Right).
+    Mirror,
+    /// Left -> Right additive only (creates & newer updates; never deletes on Right).
+    Update,
+}
+
+/// File equality comparison strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompareMethod {
+    /// Fast default respecting `max(left.mtime_granularity_ms, right.mtime_granularity_ms)`.
+    #[default]
+    TimeAndSize,
+    /// Prefer common content hash; never silently fall back on mismatched hash algorithms.
+    HashIfAvailable,
+    /// Always require matching-algorithm content hash (never falls back to `TimeAndSize`).
+    ContentHashAlways,
+}
+
+/// Strategy for resolving concurrent conflicts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictPolicy {
+    /// Default: do not mutate conflicted entries until the user chooses.
+    #[default]
+    MarkForReview,
+    /// Rename loser to `stem (conflict YYYY-MM-DD HH-MM-SS <side>).ext` and keep both.
+    KeepBothRename,
+    PreferLeft,
+    PreferRight,
+    /// Higher `mtime_ms` wins; ties within tolerance fall back to `MarkForReview`.
+    PreferNewerMtime,
+}
+
+/// Policy controlling how symbolic links are treated during planning and execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SymlinkPolicy {
+    /// Default: ignore symlinks safely and record `SymlinkSkippedByPolicy`.
+    #[default]
+    Skip,
+    /// Dereference symlinks strictly inside the canonical sync root (cycle-guarded).
+    Follow,
+    /// Preserve symlinks when both endpoints support them; emit `UnsupportedSymlink` otherwise.
+    PreserveIfSupported,
+}
+
+/// Post-copy content verification strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyPolicy {
+    /// Default: compute streaming hash during copy + verify byte count and remote hash if returned.
+    #[default]
+    StreamHash,
+    /// Paranoid mode: re-read target temp file / remote hash before commit.
+    VerifyReadBack,
+    /// Explicit opt-in only: verify transferred byte count without content hash.
+    SizeOnly,
+}
+
+/// Backup versioning policy applied before overwrites and deletes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VersioningPolicy {
+    PermanentDelete,
+    MoveToTrashFolder {
+        folder_name: String,
+        retention_days: u32,
+    },
+    /// Local endpoints only; automatically falls back to `MoveToTrashFolder` on remotes.
+    OsRecycleBin,
+}
+
+impl Default for VersioningPolicy {
+    fn default() -> Self {
+        Self::MoveToTrashFolder {
+            folder_name: DEFAULT_VERSIONS_FOLDER.to_owned(),
+            retention_days: 30,
+        }
+    }
+}
+
+impl VersioningPolicy {
+    /// Returns the configured trash folder name when `MoveToTrashFolder` is selected.
+    pub fn trash_folder_name(&self) -> Option<&str> {
+        match self {
+            Self::MoveToTrashFolder { folder_name, .. } => Some(folder_name.as_str()),
+            Self::PermanentDelete | Self::OsRecycleBin => None,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Self::MoveToTrashFolder {
+            folder_name,
+            retention_days,
+        } = self
+        {
+            if folder_name.is_empty()
+                || folder_name == "."
+                || folder_name == ".."
+                || folder_name.contains('/')
+                || folder_name.contains('\\')
+                || folder_name.contains('\0')
+            {
+                return Err(ConfigError::InvalidTrashFolderName(folder_name.clone()));
+            }
+            if *retention_days == 0 {
+                return Err(ConfigError::InvalidRetentionDays);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Circuit breakers and guardrails protecting against accidental mass deletion.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SafetyPolicy {
+    /// Maximum number of deletes allowed in a single run without explicit override.
+    pub max_delete_count: Option<usize>,
+    /// Maximum percentage of baseline entries deleted when baseline has >= 20 entries.
+    pub max_delete_percent: Option<f32>,
+    /// Block execution if baseline is non-empty and an endpoint reports 0 entries.
+    pub block_if_root_empty: bool,
+    /// Unattended/daemon runs block deletes unless explicitly opted in.
+    pub allow_unattended_deletes: bool,
+}
+
+impl Default for SafetyPolicy {
+    fn default() -> Self {
+        Self {
+            max_delete_count: Some(500),
+            max_delete_percent: Some(25.0),
+            block_if_root_empty: true,
+            allow_unattended_deletes: false,
+        }
+    }
+}
+
+impl SafetyPolicy {
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(pct) = self.max_delete_percent
+            && (!pct.is_finite() || pct <= 0.0 || pct > 100.0)
+        {
+            return Err(ConfigError::InvalidDeletePercent(pct));
+        }
+        Ok(())
+    }
+}
+
+/// Declarative include/exclude glob and size filter configuration.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilterRules {
+    pub include_globs: Vec<String>,
+    pub exclude_globs: Vec<String>,
+    pub min_size: Option<u64>,
+    pub max_size: Option<u64>,
+}
+
+impl FilterRules {
+    /// Compiles glob patterns and validates size bounds into a reusable [`CompiledFilterRules`].
+    pub fn compile(
+        &self,
+        extra_trash_folder: Option<&str>,
+    ) -> Result<CompiledFilterRules, FilterError> {
+        if let (Some(min), Some(max)) = (self.min_size, self.max_size)
+            && min > max
+        {
+            return Err(FilterError::InvalidSizeRange {
+                min_size: min,
+                max_size: max,
+            });
+        }
+
+        let include_set = build_glob_set(&self.include_globs)?;
+        let exclude_set = build_glob_set(&self.exclude_globs)?;
+
+        let mut reserved_folders = vec![DEFAULT_VERSIONS_FOLDER.to_owned()];
+        if let Some(custom) = extra_trash_folder
+            && custom != DEFAULT_VERSIONS_FOLDER
+        {
+            reserved_folders.push(custom.to_owned());
+        }
+
+        Ok(CompiledFilterRules {
+            include_set,
+            has_includes: !self.include_globs.is_empty(),
+            exclude_set,
+            min_size: self.min_size,
+            max_size: self.max_size,
+            reserved_folders,
+        })
+    }
+}
+
+fn build_glob_set(patterns: &[String]) -> Result<GlobSet, FilterError> {
+    let mut builder = GlobSetBuilder::new();
+    for pattern in patterns {
+        let glob = Glob::new(pattern).map_err(|source| FilterError::InvalidGlob {
+            pattern: pattern.clone(),
+            source,
+        })?;
+        builder.add(glob);
+    }
+    builder.build().map_err(|source| FilterError::InvalidGlob {
+        pattern: patterns.join(", "),
+        source,
+    })
+}
+
+/// Outcome of evaluating system and user filter rules against a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterDecision {
+    Included,
+    ExcludedBySystemRule,
+    ExcludedByUserFilter,
+}
+
+/// Pure, compiled filter evaluator used by `sumsync-engine` prior to 3-way classification.
+#[derive(Debug, Clone)]
+pub struct CompiledFilterRules {
+    include_set: GlobSet,
+    has_includes: bool,
+    exclude_set: GlobSet,
+    min_size: Option<u64>,
+    max_size: Option<u64>,
+    reserved_folders: Vec<String>,
+}
+
+impl CompiledFilterRules {
+    /// Returns `true` if any path segment matches a non-overridable SumSync system exclusion
+    /// (version trash folders or `.sumsync.tmp.*` / `.sumsync.case.*` / `.sumsync.swap.*`).
+    pub fn is_system_excluded(&self, path: &RelPath) -> bool {
+        path.segments().any(|seg| {
+            self.reserved_folders.iter().any(|folder| seg == folder)
+                || SYSTEM_TEMP_PREFIXES
+                    .iter()
+                    .any(|prefix| seg.starts_with(prefix))
+        })
+    }
+
+    /// Evaluates system exclusions, user exclude/include globs, and file size filters.
+    ///
+    /// Size bounds and `include_globs` apply to files (and symlinks) only; directories are kept
+    /// unless explicitly matched by `exclude_globs` or system rules so nested included files stay
+    /// reachable.
+    pub fn evaluate(&self, path: &RelPath, kind: EntryKind, size: Option<u64>) -> FilterDecision {
+        if self.is_system_excluded(path) {
+            return FilterDecision::ExcludedBySystemRule;
+        }
+
+        if self.exclude_set.is_match(path.as_str()) {
+            return FilterDecision::ExcludedByUserFilter;
+        }
+
+        if kind != EntryKind::Directory {
+            if self.has_includes && !self.include_set.is_match(path.as_str()) {
+                return FilterDecision::ExcludedByUserFilter;
+            }
+            if let Some(sz) = size {
+                if self.min_size.is_some_and(|min| sz < min)
+                    || self.max_size.is_some_and(|max| sz > max)
+                {
+                    return FilterDecision::ExcludedByUserFilter;
+                }
+            }
+        }
+
+        FilterDecision::Included
+    }
+}
+
+/// Complete pure job policy bundle passed into `sumsync-engine`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct JobConfig {
+    pub mode: SyncMode,
+    pub compare_method: CompareMethod,
+    pub conflict_policy: ConflictPolicy,
+    pub symlink_policy: SymlinkPolicy,
+    pub verify_policy: VerifyPolicy,
+    pub versioning: VersioningPolicy,
+    pub safety: SafetyPolicy,
+    pub filters: FilterRules,
+}
+
+impl JobConfig {
+    /// Validates all nested policy invariants and ensures filter globs compile cleanly.
+    pub fn validate(&self) -> Result<CompiledFilterRules, ConfigError> {
+        self.versioning.validate()?;
+        self.safety.validate()?;
+        let compiled = self.filters.compile(self.versioning.trash_folder_name())?;
+        Ok(compiled)
+    }
+}

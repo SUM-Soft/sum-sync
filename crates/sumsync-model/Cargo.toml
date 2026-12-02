@@ -1,0 +1,22 @@
+[package]
+name = "sumsync-model"
+description = "Pure, zero-I/O domain model, NFC-normalized relative paths, policies, capabilities, and audit types for SumSync"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+globset.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+unicode-normalization.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

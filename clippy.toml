@@ -1,0 +1,14 @@
+doc-valid-idents = [
+    "SumSync",
+    "OneDrive",
+    "SharePoint",
+    "WebDAV",
+    "exFAT",
+    "QuickXor",
+    "QuickXorHash",
+    "GitHub",
+    "EntraID",
+    "OpenDAL",
+    "SQLite",
+    "..",
+]
