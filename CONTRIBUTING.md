@@ -37,7 +37,17 @@ Examples:
 
 ## Verification Checklist
 
-Before submitting a pull request, all checks must pass cleanly with zero warnings (and preserve MSRV **1.85**):
+Before submitting a pull request, all checks must pass cleanly with zero warnings (and preserve MSRV **1.85**). Run the full CI-parity suite with a single command:
+
+```bash
+# Linux / macOS / Git Bash
+bash scripts/verify.sh
+
+# Windows (PowerShell)
+powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
+```
+
+Or run each step individually:
 
 ```bash
 cargo fmt --all -- --check
