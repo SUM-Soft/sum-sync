@@ -194,11 +194,17 @@ pub(crate) fn run_prefilter(state: &mut PlannerState<'_>) -> Vec<RelPath> {
         let right_entry = state.entry_on(Side::Right, &path);
         let base_entry = state.baseline_entry(&path);
 
-        // 3. User FilterRules (globs + cross-side size boundary protection).
+        // 3. User FilterRules (globs), Symlink Pre-Handling, and cross-side size boundary protection.
+        // Run symlink policy handling before size-boundary evaluation so skipped/unsupported
+        // symlinks receive consistent symlink decisions rather than `SizeFilterBoundaryConflict`.
         if is_excluded_by_path_globs(&path, left_entry, right_entry, base_entry, state) {
             let mut rec = PathRecord::new(path.clone(), DecisionReason::ExcludedByUserFilter);
             rec.excluded_by_user_or_policy = true;
             state.records.insert(path, rec);
+            continue;
+        }
+
+        if handle_symlink_prefilter(&path, left_entry, right_entry, base_entry, state) {
             continue;
         }
 
@@ -233,11 +239,6 @@ pub(crate) fn run_prefilter(state: &mut PlannerState<'_>) -> Vec<RelPath> {
                     continue;
                 }
             }
-        }
-
-        // 4. Symlink Pre-Handling.
-        if handle_symlink_prefilter(&path, left_entry, right_entry, base_entry, state) {
-            continue;
         }
 
         eligible.push(path);

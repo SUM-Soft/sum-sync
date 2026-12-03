@@ -295,6 +295,20 @@ fn topo_sort_stage2(state: &PlannerState<'_>, side: Side, op_ids: &[OpId]) -> Ve
                     if let Some(&u) = dir_move_to_by_path.get(&anc) {
                         add_edge(u, idx);
                     }
+                    // Any Move evacuating an implicit ancestor path (or its case-folded
+                    // equivalent on case-insensitive targets) must precede creating children.
+                    if let Some(movers) = move_from_by_path.get(&anc) {
+                        for &u in movers {
+                            add_edge(u, idx);
+                        }
+                    }
+                    if case_insensitive {
+                        if let Some(movers) = move_from_by_fold.get(&caps.case_fold(&anc)) {
+                            for &u in movers {
+                                add_edge(u, idx);
+                            }
+                        }
+                    }
                 }
                 // Any Move evacuating `path` (or its case-folded equivalent) must run first.
                 if let Some(movers) = move_from_by_path.get(path) {
@@ -317,6 +331,18 @@ fn topo_sort_stage2(state: &PlannerState<'_>, side: Side, op_ids: &[OpId]) -> Ve
                     }
                     if let Some(&u) = dir_move_to_by_path.get(&anc) {
                         add_edge(u, idx);
+                    }
+                    if let Some(movers) = move_from_by_path.get(&anc) {
+                        for &u in movers {
+                            add_edge(u, idx);
+                        }
+                    }
+                    if case_insensitive {
+                        if let Some(movers) = move_from_by_fold.get(&caps.case_fold(&anc)) {
+                            for &u in movers {
+                                add_edge(u, idx);
+                            }
+                        }
                     }
                 }
                 // Moving a child out of a directory must precede moving that parent directory.

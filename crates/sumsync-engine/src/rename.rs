@@ -21,9 +21,11 @@ pub(crate) fn run_rename_pass(state: &mut PlannerState<'_>) {
         if state.caps(target_side).supports_dir_move
             && detect_directory_moves(state, source_side, target_side)
         {
+            crate::subtree::prune_orphaned_synthesized_dirs(state);
             crate::subtree::preserve_non_empty_ancestors(state, false);
         }
         if detect_file_and_symlink_moves(state, source_side, target_side) {
+            crate::subtree::prune_orphaned_synthesized_dirs(state);
             crate::subtree::preserve_non_empty_ancestors(state, false);
         }
     }
@@ -650,10 +652,13 @@ fn evaluate_directory_move_safety(
         // case-only directory renames so `docs/` -> `Docs/` never triggers a false CaseCollision).
         if state.config.mode == SyncMode::Mirror {
             if let Some(base) = base_entry {
-                if compare_with_baseline(target_side, t_entry, base, &state.compare_ctx)
-                    != CompareOutcome::Equal
-                {
-                    return DirMoveEvaluation::Veto;
+                match compare_with_baseline(target_side, t_entry, base, &state.compare_ctx) {
+                    CompareOutcome::Equal => {}
+                    CompareOutcome::NeedsCommonHash { target_alg } if case_only => {
+                        pending_hashes.push((target_side, d.clone(), target_alg));
+                        continue;
+                    }
+                    _ => return DirMoveEvaluation::Veto,
                 }
             } else if !case_only {
                 // Extraneous file on Right that did not exist in baseline.
@@ -743,7 +748,24 @@ fn evaluate_directory_move_safety(
                     return DirMoveEvaluation::Veto;
                 }
 
-                // Case-only parent directory move (`docs -> Docs`) with a leaf child also renamed
+                // Inside a case-only parent directory move (`docs -> Docs`), restrict
+                // `RewriteLeafMove` strictly to child renames that are themselves case-only on
+                // `target_side` (so no sibling in `old_dir` can already occupy `target_p` on a
+                // case-insensitive endpoint). For non-case-only child moves (e.g. `docs/a.txt ->
+                // Docs/b.txt` where `docs/b.txt` may also exist), emit `RewriteDelete` on `mapped`
+                // so Stage 3/4 handle the destination safely without `PreconditionFailed`.
+                if !state
+                    .caps(target_side)
+                    .is_case_only_rename(&mapped, target_p)
+                {
+                    desc_plans.push(DescendantMovePlan::RewriteDelete {
+                        old_path: d.clone(),
+                        new_path: mapped,
+                    });
+                    continue;
+                }
+
+                // Case-only parent directory move (`docs -> Docs`) with a case-only child rename
                 // inside `new_dir` (e.g. `docs/old.txt -> Docs/OLD.txt`): promote a follow-up Stage 2
                 // leaf Move (`Docs/old.txt -> Docs/OLD.txt`) after the parent directory Move.
                 let Some(s_target) = state.entry_on(source_side, target_p) else {
@@ -774,23 +796,13 @@ fn evaluate_directory_move_safety(
                         });
                     }
                     MoveEquality::Different => {
-                        if state
-                            .caps(target_side)
-                            .is_case_only_rename(&mapped, target_p)
-                        {
-                            desc_plans.push(DescendantMovePlan::RewriteLeafMove {
-                                old_path: d.clone(),
-                                remapped_from: mapped,
-                                new_path: target_p.clone(),
-                                old_target_entry: Box::new(t_entry.clone()),
-                                overwrite_source: Some(Box::new(s_target.clone())),
-                            });
-                        } else {
-                            desc_plans.push(DescendantMovePlan::RewriteDelete {
-                                old_path: d.clone(),
-                                new_path: mapped,
-                            });
-                        }
+                        desc_plans.push(DescendantMovePlan::RewriteLeafMove {
+                            old_path: d.clone(),
+                            remapped_from: mapped,
+                            new_path: target_p.clone(),
+                            old_target_entry: Box::new(t_entry.clone()),
+                            overwrite_source: Some(Box::new(s_target.clone())),
+                        });
                     }
                     MoveEquality::NeedsHashes(reqs) => {
                         pending_hashes.extend(reqs);
@@ -1359,11 +1371,16 @@ fn check_moved_entry_equality(
 
             // When a baseline record exists and `target_side` is verified unchanged vs baseline,
             // compare `s_entry` against `baseline` first so local `mv` fast-paths cleanly without
-            // re-hashing both sides.
+            // re-hashing both sides — EXCEPT when `baseline.hash` is absent while either live
+            // entry already carries a pre-fetched hash (fall through to `compare_entries` so
+            // differing hashes or mismatched hash algorithms never silently report `Equal`).
             if let Some(base) = state.baseline_entry(old_path) {
-                let target_unchanged = state.config.mode == SyncMode::TwoWay
-                    || compare_with_baseline(target_side, t_entry, base, &state.compare_ctx)
-                        == CompareOutcome::Equal;
+                let live_hash_bypasses_empty_base =
+                    base.hash.is_none() && (s_entry.hash.is_some() || t_entry.hash.is_some());
+                let target_unchanged = !live_hash_bypasses_empty_base
+                    && (state.config.mode == SyncMode::TwoWay
+                        || compare_with_baseline(target_side, t_entry, base, &state.compare_ctx)
+                            == CompareOutcome::Equal);
                 if target_unchanged {
                     match compare_with_baseline(source_side, s_entry, base, &state.compare_ctx) {
                         CompareOutcome::Equal => return MoveEquality::Equal,

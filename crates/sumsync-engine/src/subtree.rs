@@ -3,7 +3,7 @@
 //! parent directory/kind consistency, and non-empty ancestor preservation (`docs/SPEC.md` §6.4).
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use sumsync_model::{
     Action, Conflict, ConflictKind, ConflictPolicy, DecisionReason, EntryKind, ExpectedEntryState,
@@ -21,6 +21,7 @@ pub(crate) fn run_subtree_pass(state: &mut PlannerState<'_>) {
     finalize_replace_subtrees(state);
     preserve_non_empty_ancestors(state, true);
     if enforce_parent_consistency(state) {
+        prune_orphaned_synthesized_dirs(state);
         preserve_non_empty_ancestors(state, false);
     }
 }
@@ -805,6 +806,10 @@ pub(crate) fn compute_surviving_paths_on_side(
 /// If a preserved directory on `source_side` has a descendant being written onto `target_side`
 /// (e.g., `Left` deleted `dir/` while `Right` created `dir/new.txt`), emit `CreateDir` for
 /// `dir` on `target_side` so Stage 2 creates the directory before Stage 3 copies the child.
+///
+/// Only synthesizes ancestors for a `written_path` when its ENTIRE ancestor chain is unblocked
+/// on `target_side`, and records every synthesized `OpId` in `state.synthesized_ancestor_dirs`
+/// so later cancellations in Step 2 or Step 4 can prune any unneeded `CreateDir`.
 fn ensure_ancestors_for_writes(state: &mut PlannerState<'_>) {
     for target_side in [Side::Left, Side::Right] {
         let source_side = target_side.other();
@@ -828,15 +833,28 @@ fn ensure_ancestors_for_writes(state: &mut PlannerState<'_>) {
             let Some(written_path) = write_target_path_on_side(action, target_side) else {
                 continue;
             };
+
+            let mut missing_for_write: Vec<RelPath> = Vec::new();
+            let mut chain_blocked = false;
+
             for anc in written_path.ancestors() {
-                if state.entry_on(target_side, &anc).is_some()
-                    || existing_creates.contains(&anc)
-                    || needed_dirs.contains(&anc)
-                {
+                if existing_creates.contains(&anc) || needed_dirs.contains(&anc) {
                     continue;
                 }
-                // Only synthesize `CreateDir` when `anc` exists as a Directory on `source_side`
-                // and is not blocked/conflicted/excluded/pending-hash.
+                if let Some(target_entry) = state.entry_on(target_side, &anc) {
+                    if target_entry.kind == EntryKind::Directory
+                        && !state.is_inside_accepted_replace(target_side, &anc)
+                    {
+                        continue;
+                    }
+                    // Non-directory (or directory being replaced by a File/Symlink) on
+                    // `target_side` with no replacement CreateDir -> blocked!
+                    chain_blocked = true;
+                    break;
+                }
+
+                // Absent on `target_side` with no existing CreateDir/dir-Move:
+                // check whether `anc` is a valid, unblocked Directory on `source_side`.
                 let is_source_dir = state
                     .entry_on(source_side, &anc)
                     .is_some_and(|e| e.kind == EntryKind::Directory);
@@ -849,8 +867,18 @@ fn ensure_ancestors_for_writes(state: &mut PlannerState<'_>) {
                         || !r.issue_indices.is_empty()
                 });
                 if is_source_dir && !is_blocked_or_excluded {
-                    needed_dirs.insert(anc);
+                    missing_for_write.push(anc);
+                } else if state.records.contains_key(&anc) {
+                    // Explicitly tracked ancestor that cannot become a directory on `target_side`
+                    // (e.g., conflicted `ModifyDelete`, excluded, or pending hash): do not
+                    // synthesize outer `CreateDir` ops for this blocked write!
+                    chain_blocked = true;
+                    break;
                 }
+            }
+
+            if !chain_blocked {
+                needed_dirs.extend(missing_for_write);
             }
         }
 
@@ -860,12 +888,58 @@ fn ensure_ancestors_for_writes(state: &mut PlannerState<'_>) {
                 path: dir_path.clone(),
                 action_group_id: None,
             });
+            state.synthesized_ancestor_dirs.insert(op_id);
             state.records.entry(dir_path.clone()).or_insert_with(|| {
                 PathRecord::new(dir_path.clone(), DecisionReason::PreservedNonEmptyAncestor)
             });
             state.attach_op(&dir_path, op_id);
         }
     }
+}
+
+/// Removes any Step-2 synthesized ancestor `CreateDir` op that no longer has any surviving
+/// non-synthesized descendant write op on its target side (e.g., after Step 2 parent checks
+/// or Step 4 filename/overwrite/case-collision cancellations removed all child writes).
+pub(crate) fn prune_orphaned_synthesized_dirs(state: &mut PlannerState<'_>) -> bool {
+    if state.synthesized_ancestor_dirs.is_empty() {
+        return false;
+    }
+
+    let mut needed_ancestors: [HashSet<RelPath>; 2] = [HashSet::new(), HashSet::new()];
+    for (&op_id, action) in &state.ops {
+        if state.synthesized_ancestor_dirs.contains(&op_id) {
+            continue;
+        }
+        for side in [Side::Left, Side::Right] {
+            if let Some(written) = write_target_path_on_side(action, side) {
+                let slot = &mut needed_ancestors[crate::state::side_index(side)];
+                for anc in written.ancestors() {
+                    slot.insert(anc);
+                }
+            }
+        }
+    }
+
+    let obsolete: Vec<OpId> = state
+        .synthesized_ancestor_dirs
+        .iter()
+        .copied()
+        .filter(|op_id| match state.ops.get(op_id) {
+            Some(Action::CreateDir { side, path, .. }) => {
+                !needed_ancestors[crate::state::side_index(*side)].contains(path)
+            }
+            _ => true,
+        })
+        .collect();
+
+    if obsolete.is_empty() {
+        return false;
+    }
+
+    for op_id in obsolete {
+        state.remove_op(op_id);
+    }
+    true
 }
 
 fn cancel_ops_for_path(state: &mut PlannerState<'_>, path: &RelPath) {

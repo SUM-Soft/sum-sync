@@ -147,8 +147,11 @@ pub(crate) struct PlannerState<'a> {
     next_op_id: OpId,
     next_group_seq: usize,
     op_to_paths: HashMap<OpId, Vec<RelPath>>,
-    group_to_ops: HashMap<String, Vec<OpId>>,
+    group_to_ops: HashMap<String, BTreeSet<OpId>>,
     dependent_ops: HashMap<OpId, Vec<OpId>>,
+    /// `CreateDir` ops synthesized by Step 2 `ensure_ancestors_for_writes` so they can be
+    /// pruned cleanly if all motivating descendant writes are cancelled in Step 2 or Step 4.
+    pub synthesized_ancestor_dirs: HashSet<OpId>,
 
     pub records: BTreeMap<RelPath, PathRecord>,
     pub issues: Vec<PlanIssue>,
@@ -192,6 +195,7 @@ impl<'a> PlannerState<'a> {
             op_to_paths: HashMap::new(),
             group_to_ops: HashMap::new(),
             dependent_ops: HashMap::new(),
+            synthesized_ancestor_dirs: HashSet::new(),
             records: BTreeMap::new(),
             issues: Vec::new(),
             hash_requests: BTreeSet::new(),
@@ -263,7 +267,7 @@ impl<'a> PlannerState<'a> {
             self.group_to_ops
                 .entry(gid.to_owned())
                 .or_default()
-                .push(id);
+                .insert(id);
         }
         self.ops.insert(id, action);
         id
@@ -303,12 +307,13 @@ impl<'a> PlannerState<'a> {
         }
     }
 
-    /// Removes `op_id` from `self.ops` and from every referencing [`PathRecord`] in `O(1)` amortized time.
+    /// Removes `op_id` from `self.ops` and from every referencing [`PathRecord`] in `O(log K)` time.
     pub(crate) fn remove_op(&mut self, op_id: OpId) -> Option<Action> {
         let removed = self.ops.remove(&op_id)?;
+        self.synthesized_ancestor_dirs.remove(&op_id);
         if let Some(gid) = removed.action_group_id() {
             if let Some(members) = self.group_to_ops.get_mut(gid) {
-                members.retain(|&id| id != op_id);
+                members.remove(&op_id);
                 if members.is_empty() {
                     self.group_to_ops.remove(gid);
                 }
@@ -378,9 +383,13 @@ impl<'a> PlannerState<'a> {
         affected.into_iter().collect()
     }
 
-    /// Cancels every remaining action that belongs to `group_id` (and any dependent ops) in `O(k)` time.
+    /// Cancels every remaining action that belongs to `group_id` (and any dependent ops) in `O(K log K)` time.
     pub(crate) fn cancel_action_group(&mut self, group_id: &str) {
-        let members: Vec<OpId> = self.group_to_ops.get(group_id).cloned().unwrap_or_default();
+        let members: Vec<OpId> = self
+            .group_to_ops
+            .get(group_id)
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default();
         for op_id in members {
             self.cancel_op_or_group_collecting_paths(op_id);
         }

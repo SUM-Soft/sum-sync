@@ -13,6 +13,7 @@ use sumsync_model::{
 use crate::state::{OpId, PlannerState, descendants_in_map, side_ord};
 use crate::subtree::{
     compute_surviving_paths_on_side, enforce_parent_consistency, preserve_non_empty_ancestors,
+    prune_orphaned_synthesized_dirs,
 };
 
 /// Validates a target [`RelPath`] against `caps`, returning `Some(reason)` if invalid
@@ -200,29 +201,33 @@ pub(crate) fn run_validation_and_safety(state: &mut PlannerState<'_>) {
         pre_case_cancelled = true;
     }
     if pre_case_cancelled {
-        // Re-check parent consistency and re-preserve resurrected ancestors (e.g. from a
-        // cancelled Move or CreateDir) BEFORE case-delete promotion and collision checks.
+        // Re-check parent consistency, prune any orphaned synthesized ancestor `CreateDir`s,
+        // and re-preserve resurrected ancestors BEFORE case-delete and collision checks.
         enforce_parent_consistency(state);
+        prune_orphaned_synthesized_dirs(state);
         preserve_non_empty_ancestors(state, false);
     }
 
     let (case_del_cancelled, promoted_deletes) = resolve_unpromoted_case_delete_ordering(state);
     if case_del_cancelled {
         enforce_parent_consistency(state);
+        prune_orphaned_synthesized_dirs(state);
         preserve_non_empty_ancestors(state, false);
     }
 
     // Iterate post-plan case collision checks and parent-kind consistency to a fixed point so
     // cancelling any CreateDir/Move group can never leave orphan writes targeting a File/absent
-    // ancestor or expose a cascading cross-side collision.
+    // ancestor, stray synthesized `CreateDir` ops, or cascading cross-side collisions.
     loop {
         let mut changed = false;
         if validate_post_plan_case_collisions(state) {
             changed = true;
+            prune_orphaned_synthesized_dirs(state);
             preserve_non_empty_ancestors(state, false);
         }
         if enforce_parent_consistency(state) {
             changed = true;
+            prune_orphaned_synthesized_dirs(state);
             preserve_non_empty_ancestors(state, false);
         }
         if !changed {
@@ -544,6 +549,7 @@ fn validate_post_plan_case_collisions(state: &mut PlannerState<'_>) -> bool {
                 .collect();
             collisions.sort_by(|a, b| a.0.cmp(&b.0));
 
+            let mut colliding_path_to_issue: HashMap<RelPath, usize> = HashMap::new();
             for (case_folded_key, paths) in collisions {
                 reported.insert((side_ord(side), case_folded_key.clone(), paths.clone()));
                 let idx =
@@ -553,64 +559,88 @@ fn validate_post_plan_case_collisions(state: &mut PlannerState<'_>) -> bool {
                         paths: paths.clone(),
                     }));
 
-                let colliding_set: BTreeSet<RelPath> = paths.iter().cloned().collect();
-
-                // Cancel EVERY write/move/baseline-update touching any colliding path (or descendant)
-                // on EITHER side so no `BlockedByPlanIssue` path keeps a contradictory opposite-side
-                // action or advances `baseline_entries` while blocked.
-                let doomed_ops: Vec<OpId> = state
-                    .ops
-                    .iter()
-                    .filter_map(|(&op_id, action)| {
-                        let touches = match action {
-                            Action::CreateDir { path, .. }
-                            | Action::CreateSymlink { path, .. }
-                            | Action::Copy { path, .. }
-                            | Action::RecordBaselineOnly { path }
-                            | Action::RefreshFileIdOnly { path } => {
-                                path_hits_set(path, &colliding_set)
-                            }
-                            Action::Move { from, to, .. } => {
-                                path_hits_set(to, &colliding_set)
-                                    || path_hits_set(from, &colliding_set)
-                            }
-                            _ => false,
-                        };
-                        if touches { Some(op_id) } else { None }
-                    })
-                    .collect();
-
-                for op_id in doomed_ops {
-                    if !state.ops.contains_key(&op_id) {
-                        continue;
-                    }
-                    cancel_op_or_group_with_issue(state, op_id, idx);
-                    cancelled_this_round = true;
-                    any_cancelled = true;
-                }
-
-                // Flag all colliding paths in `decisions` for complete audit visibility.
+                // Flag all colliding paths in `decisions` for complete audit visibility and
+                // index them into one O(1)-lookup map for a single O(|ops| * depth) cancellation pass.
                 for p in paths {
+                    colliding_path_to_issue.entry(p.clone()).or_insert(idx);
                     let rec = state.record_mut(&p);
                     rec.reason = DecisionReason::BlockedByPlanIssue;
                     rec.add_issue_idx(idx);
                 }
+            }
+
+            if colliding_path_to_issue.is_empty() {
+                continue;
+            }
+
+            // Cancel EVERY write/move/baseline-update touching any colliding path (or descendant)
+            // on EITHER side in a single O(|ops| * depth) scan across `state.ops`.
+            let doomed_ops: Vec<(OpId, Vec<usize>)> = state
+                .ops
+                .iter()
+                .filter_map(|(&op_id, action)| {
+                    let mut hit_issues: Vec<usize> = Vec::new();
+                    let mut collect_hits = |path: &RelPath| {
+                        if let Some(&idx) = colliding_path_to_issue.get(path) {
+                            if !hit_issues.contains(&idx) {
+                                hit_issues.push(idx);
+                            }
+                        }
+                        for anc in path.ancestors() {
+                            if let Some(&idx) = colliding_path_to_issue.get(&anc) {
+                                if !hit_issues.contains(&idx) {
+                                    hit_issues.push(idx);
+                                }
+                            }
+                        }
+                    };
+                    match action {
+                        Action::CreateDir { path, .. }
+                        | Action::CreateSymlink { path, .. }
+                        | Action::Copy { path, .. }
+                        | Action::RecordBaselineOnly { path }
+                        | Action::RefreshFileIdOnly { path } => collect_hits(path),
+                        Action::Move { from, to, .. } => {
+                            collect_hits(to);
+                            collect_hits(from);
+                        }
+                        _ => {}
+                    }
+                    if hit_issues.is_empty() {
+                        None
+                    } else {
+                        Some((op_id, hit_issues))
+                    }
+                })
+                .collect();
+
+            for (op_id, hit_issues) in doomed_ops {
+                if !state.ops.contains_key(&op_id) {
+                    continue;
+                }
+                let affected_paths = state.cancel_op_or_group_collecting_paths(op_id);
+                for p in affected_paths {
+                    let rec = state.record_mut(&p);
+                    rec.reason = DecisionReason::BlockedByPlanIssue;
+                    for &idx in &hit_issues {
+                        rec.add_issue_idx(idx);
+                    }
+                }
+                cancelled_this_round = true;
+                any_cancelled = true;
             }
         }
 
         if !cancelled_this_round {
             break;
         }
-        // Re-run ancestor preservation before the next collision pass so any resurrected
-        // directory whose `Delete` gets cancelled is also checked for cascading collisions.
+        // Prune orphaned synthesized ancestor `CreateDir`s and re-run ancestor preservation
+        // before the next collision pass so any resurrected directory is checked cleanly.
+        prune_orphaned_synthesized_dirs(state);
         preserve_non_empty_ancestors(state, false);
     }
 
     any_cancelled
-}
-
-fn path_hits_set(path: &RelPath, set: &BTreeSet<RelPath>) -> bool {
-    set.contains(path) || path.ancestors().iter().any(|anc| set.contains(anc))
 }
 
 /// Cancels `op_id` (and every op sharing its `action_group_id`) and updates ALL affected

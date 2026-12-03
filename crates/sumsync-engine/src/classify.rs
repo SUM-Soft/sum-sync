@@ -597,6 +597,12 @@ fn fast_path_matches_both_sides(
     let Some(base) = base_entry else {
         return false;
     };
+    // Never bypass live hash comparison when `baseline.hash` is missing but either side
+    // carries a pre-fetched content hash (prevents skipping differing content or mismatched
+    // hash algorithms under Invariants I2 & I7).
+    if base.hash.is_none() && (left.hash.is_some() || right.hash.is_some()) {
+        return false;
+    }
     matches_baseline_fast_path(Side::Left, left, base, &state.compare_ctx)
         && matches_baseline_fast_path(Side::Right, right, base, &state.compare_ctx)
 }

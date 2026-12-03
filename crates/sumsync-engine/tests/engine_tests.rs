@@ -3353,16 +3353,22 @@ proptest! {
     fn proptest_two_way_idempotency_i1_no_data_loss_i2_and_valid_ordering(
         left_muts in prop::collection::vec(arb_mutation(), 1..=5),
         right_muts in prop::collection::vec(arb_mutation(), 1..=5),
-        policy_idx in 0usize..4,
+        policy_idx in 0usize..5,
+        use_ntfs in any::<bool>(),
     ) {
         let policies = [
             ConflictPolicy::MarkForReview,
             ConflictPolicy::KeepBothRename,
             ConflictPolicy::PreferLeft,
             ConflictPolicy::PreferRight,
+            ConflictPolicy::PreferNewerMtime,
         ];
         let policy = policies[policy_idx];
-        let caps = EndpointCapabilities::linux_ext4();
+        let caps = if use_ntfs {
+            EndpointCapabilities::windows_ntfs()
+        } else {
+            EndpointCapabilities::linux_ext4()
+        };
         let cfg = JobConfig {
             mode: SyncMode::TwoWay,
             conflict_policy: policy,
@@ -5718,4 +5724,421 @@ fn regression_cycle3_symlink_policy_follow_and_mirror_inode_kind_check() {
         Action::Delete { side: Side::Right, path, kind: EntryKind::Directory, .. }
             if path.as_str() == "foo"
     )));
+}
+
+#[test]
+fn regression_cycle4_baseline_without_hash_never_bypasses_live_hashes_i2_i7() {
+    let linux = EndpointCapabilities::linux_ext4();
+    let onedrive = EndpointCapabilities::onedrive_business();
+
+    let base_no_hash = base_map(vec![base_file(
+        "a.txt",
+        10,
+        1000,
+        Some("L1"),
+        Some("R1"),
+        None,
+    )]);
+
+    // (a) Mirror mode: baseline.hash == None, Left & Right have SAME size/mtime/file_id
+    //     but DIFFERING pre-fetched Blake3 hashes -> MUST emit Copy(Left -> Right), NOT no-op!
+    let left_diff = snap(vec![file_entry("a.txt", 10, 1000, Some("L1"), Some(b3(1)))]);
+    let right_diff = snap(vec![file_entry("a.txt", 10, 1000, Some("R1"), Some(b3(2)))]);
+    let mirror_cfg = JobConfig {
+        mode: SyncMode::Mirror,
+        ..JobConfig::default()
+    };
+    let res_mirror = run_plan(
+        &left_diff,
+        &right_diff,
+        &base_no_hash,
+        &linux,
+        &linux,
+        &mirror_cfg,
+    );
+    assert!(matches!(
+        res_mirror.actions.as_slice(),
+        [Action::Copy { from: Side::Left, to: Side::Right, path, .. }] if path.as_str() == "a.txt"
+    ));
+
+    // (b) Mirror mode with mismatched hash algorithms (Blake3 vs QuickXorHash) when baseline.hash == None:
+    //     MUST request common QuickXorHash (Invariant I7), NEVER silently report UnchangedBothSides!
+    let right_qx = snap(vec![file_entry(
+        "a.txt",
+        10,
+        1000,
+        Some("R1"),
+        Some(qx('A')),
+    )]);
+    let res_i7 = run_plan(
+        &left_diff,
+        &right_qx,
+        &base_no_hash,
+        &linux,
+        &onedrive,
+        &mirror_cfg,
+    );
+    assert_empty(&res_i7.actions);
+    assert_eq!(
+        res_i7.hash_requests,
+        vec![(Side::Left, rp("a.txt"), HashAlgorithm::QuickXor)]
+    );
+
+    // (c) Update mode when both sides have matching hashes and baseline.hash == None:
+    //     MUST emit RecordBaselineOnly (consistent with baseline_matches_converged_pair)!
+    let right_same = snap(vec![file_entry("a.txt", 10, 1000, Some("R1"), Some(b3(1)))]);
+    let update_cfg = JobConfig {
+        mode: SyncMode::Update,
+        ..JobConfig::default()
+    };
+    let res_upd = run_plan(
+        &left_diff,
+        &right_same,
+        &base_no_hash,
+        &linux,
+        &linux,
+        &update_cfg,
+    );
+    assert!(matches!(
+        res_upd.actions.as_slice(),
+        [Action::RecordBaselineOnly { path }] if path.as_str() == "a.txt"
+    ));
+
+    // (d) TwoWay rename+edit preserving size & mtime when baseline.hash == None:
+    //     Left renamed `old.txt -> new.txt` and edited bytes (`b3(2)` vs Right's `b3(1)`).
+    //     MUST NOT promote to standalone Move (which would silently lose Left's edit, Invariant I2)!
+    let base_mv = base_map(vec![base_file(
+        "old.txt",
+        10,
+        1000,
+        Some("L1"),
+        Some("R1"),
+        None,
+    )]);
+    let left_mv = snap(vec![file_entry(
+        "new.txt",
+        10,
+        1000,
+        Some("L1"),
+        Some(b3(2)),
+    )]);
+    let right_mv = snap(vec![file_entry(
+        "old.txt",
+        10,
+        1000,
+        Some("R1"),
+        Some(b3(1)),
+    )]);
+    let res_mv = run_plan(
+        &left_mv,
+        &right_mv,
+        &base_mv,
+        &linux,
+        &linux,
+        &JobConfig::default(),
+    );
+    assert!(
+        !res_mv
+            .actions
+            .iter()
+            .any(|a| matches!(a, Action::Move { .. })),
+        "rename+edit with differing live hashes must degrade to Copy + Delete, got {:?}",
+        res_mv.actions
+    );
+    assert!(res_mv.actions.iter().any(|a| matches!(
+        a,
+        Action::Copy { from: Side::Left, to: Side::Right, path, .. } if path.as_str() == "new.txt"
+    )));
+    assert!(res_mv.actions.iter().any(|a| matches!(
+        a,
+        Action::Delete { side: Side::Right, path, .. } if path.as_str() == "old.txt"
+    )));
+}
+
+#[test]
+fn regression_cycle4_case_only_dir_move_with_sibling_overwrite_never_emits_colliding_leaf_move() {
+    let linux = EndpointCapabilities::linux_ext4();
+    let ntfs = EndpointCapabilities::windows_ntfs();
+    let cfg = JobConfig::default();
+
+    // Variant A (differing content): Left case-only renamed `docs -> Docs`, deleted `docs/b.txt`,
+    // and renamed `docs/a.txt` (L2, b3(1)) onto `Docs/b.txt`.
+    // MUST emit Move("docs" -> "Docs") + Copy("Docs/b.txt", exists: true) + Delete("Docs/a.txt"),
+    // NEVER Move("Docs/a.txt" -> "Docs/b.txt", expected_target: absent)!
+    let base_diff = base_map(vec![
+        base_dir("docs", 1000, Some("L1"), Some("R1")),
+        base_file("docs/a.txt", 10, 1000, Some("L2"), Some("R2"), Some(b3(1))),
+        base_file("docs/b.txt", 20, 1000, Some("L3"), Some("R3"), Some(b3(2))),
+    ]);
+    let left_diff = snap(vec![
+        dir_entry("Docs", 1000, Some("L1")),
+        file_entry("Docs/b.txt", 10, 1000, Some("L2"), Some(b3(1))),
+    ]);
+    let right_diff = snap(vec![
+        dir_entry("docs", 1000, Some("R1")),
+        file_entry("docs/a.txt", 10, 1000, Some("R2"), Some(b3(1))),
+        file_entry("docs/b.txt", 20, 1000, Some("R3"), Some(b3(2))),
+    ]);
+    let res_diff = run_plan(&left_diff, &right_diff, &base_diff, &linux, &ntfs, &cfg);
+    assert_empty(&res_diff.issues);
+    assert_empty(&res_diff.conflicts);
+    assert!(matches!(
+        &res_diff.actions[0],
+        Action::Move { side: Side::Right, from, to, kind: EntryKind::Directory, case_only: true, .. }
+            if from.as_str() == "docs" && to.as_str() == "Docs"
+    ));
+    assert!(
+        !res_diff.actions.iter().any(|a| matches!(
+            a,
+            Action::Move {
+                kind: EntryKind::File,
+                ..
+            }
+        )),
+        "must not emit colliding leaf Move onto occupied sibling Docs/b.txt: {:?}",
+        res_diff.actions
+    );
+    assert!(res_diff.actions.iter().any(|a| matches!(
+        a,
+        Action::Copy { from: Side::Left, to: Side::Right, path, expected_target: ExpectedEntryState { exists: true, .. }, .. }
+            if path.as_str() == "Docs/b.txt"
+    )));
+    assert!(res_diff.actions.iter().any(|a| matches!(
+        a,
+        Action::Delete { side: Side::Right, path, kind: EntryKind::File, .. }
+            if path.as_str() == "Docs/a.txt"
+    )));
+
+    // Variant B (identical content `b3(1)` on both `a.txt` and `b.txt`):
+    // MUST still delete `Docs/a.txt` rather than leaving it orphaned on Right!
+    let base_eq = base_map(vec![
+        base_dir("docs", 1000, Some("L1"), Some("R1")),
+        base_file("docs/a.txt", 10, 1000, Some("L2"), Some("R2"), Some(b3(1))),
+        base_file("docs/b.txt", 10, 1000, Some("L3"), Some("R3"), Some(b3(1))),
+    ]);
+    let right_eq = snap(vec![
+        dir_entry("docs", 1000, Some("R1")),
+        file_entry("docs/a.txt", 10, 1000, Some("R2"), Some(b3(1))),
+        file_entry("docs/b.txt", 10, 1000, Some("R3"), Some(b3(1))),
+    ]);
+    let res_eq = run_plan(&left_diff, &right_eq, &base_eq, &linux, &ntfs, &cfg);
+    assert_empty(&res_eq.issues);
+    assert_empty(&res_eq.conflicts);
+    assert!(res_eq.actions.iter().any(|a| matches!(
+        a,
+        Action::Move { side: Side::Right, from, to, kind: EntryKind::Directory, case_only: true, .. }
+            if from.as_str() == "docs" && to.as_str() == "Docs"
+    )));
+    assert!(res_eq.actions.iter().any(|a| matches!(
+        a,
+        Action::Delete { side: Side::Right, path, kind: EntryKind::File, .. }
+            if path.as_str() == "Docs/a.txt"
+    )));
+}
+
+#[test]
+fn regression_cycle4_no_stray_synthesized_createdir_after_step2_or_step4_cancellation() {
+    let linux = EndpointCapabilities::linux_ext4();
+    let onedrive = EndpointCapabilities::onedrive_business();
+
+    // (a) Step 2 MarkForReview: Baseline has Dir("outer") + File("outer/inner");
+    //     Left deleted `outer/`; Right replaced `outer/inner` with Dir + `outer/inner/child.txt`.
+    //     MUST NOT leave a stray `CreateDir(Left, "outer")`!
+    let base_a = base_map(vec![
+        base_dir("outer", 1000, Some("L1"), Some("R1")),
+        base_file("outer/inner", 10, 1000, Some("L2"), Some("R2"), Some(b3(1))),
+    ]);
+    let right_a = snap(vec![
+        dir_entry("outer", 1000, Some("R1")),
+        dir_entry("outer/inner", 2000, Some("R2d")),
+        file_entry("outer/inner/child.txt", 15, 2000, Some("R3"), Some(b3(2))),
+    ]);
+    let cfg_a = JobConfig {
+        safety: SafetyPolicy {
+            block_if_root_empty: false,
+            ..SafetyPolicy::default()
+        },
+        ..JobConfig::default()
+    };
+    let res_a = run_plan(
+        &EndpointSnapshot::default(),
+        &right_a,
+        &base_a,
+        &linux,
+        &linux,
+        &cfg_a,
+    );
+    assert_empty(&res_a.actions);
+    assert!(
+        res_a
+            .conflicts
+            .iter()
+            .any(|c| c.path.as_str() == "outer/inner")
+    );
+
+    // (b) Step 4 pruning before CaseCollision: Left (OneDrive) deleted `outer/` + `outer/a.txt`
+    //     and created `File("OUTER")`; Right (Linux) kept `outer/` + `outer/a.txt` and added
+    //     `outer/bad:name.txt` (invalid on OneDrive).
+    //     After `validate_target_filenames` cancels `Copy("outer/bad:name.txt")`, synthesized
+    //     `CreateDir(Left, "outer")` MUST be pruned so `Copy(Left -> Right, "OUTER")` succeeds
+    //     with ZERO spurious `CaseCollision("outer")`!
+    let base_b = base_map(vec![
+        base_dir("outer", 1000, Some("L1"), Some("R1")),
+        base_file("outer/a.txt", 10, 1000, Some("L2"), Some("R2"), Some(b3(1))),
+    ]);
+    let left_b = snap(vec![file_entry("OUTER", 25, 2000, Some("Lo"), Some(b3(9)))]);
+    let right_b = snap(vec![
+        dir_entry("outer", 1000, Some("R1")),
+        file_entry("outer/a.txt", 10, 1000, Some("R2"), None),
+        file_entry("outer/bad:name.txt", 30, 2000, Some("R3"), Some(b3(3))),
+    ]);
+    let res_b = run_plan(
+        &left_b,
+        &right_b,
+        &base_b,
+        &onedrive,
+        &linux,
+        &JobConfig::default(),
+    );
+    assert!(
+        !res_b
+            .issues
+            .iter()
+            .any(|i| matches!(i.kind, PlanIssueKind::CaseCollision { .. }))
+    );
+    assert!(res_b.issues.iter().any(|i| matches!(
+        &i.kind,
+        PlanIssueKind::InvalidRemoteName { target_side: Side::Left, path, .. }
+            if path.as_str() == "outer/bad:name.txt"
+    )));
+    assert!(!res_b.actions.iter().any(|a| matches!(
+        a,
+        Action::CreateDir { side: Side::Left, path, .. } if path.as_str() == "outer"
+    )));
+    assert!(res_b.actions.iter().any(|a| matches!(
+        a,
+        Action::Copy { from: Side::Left, to: Side::Right, path, .. } if path.as_str() == "OUTER"
+    )));
+}
+
+#[test]
+fn regression_cycle4_stage2_ancestor_evacuation_for_implicit_parent_dirs() {
+    let linux = EndpointCapabilities::linux_ext4();
+    let ntfs = EndpointCapabilities::windows_ntfs();
+    let cfg = JobConfig::default();
+
+    // Baseline has `File("foo")`. Left renamed `foo -> bar` AND created `Dir("FOO/sub")`
+    // (without explicit `Dir("FOO")`) and moved `x.txt -> FOO/x.txt` (with `foo -> z/y/bar`).
+    // On NTFS, `Move(Right, "foo" -> "z/y/bar")` MUST precede BOTH `CreateDir("FOO/sub")`
+    // and `Move("x.txt" -> "FOO/x.txt")`!
+    let base = base_map(vec![
+        base_file("foo", 10, 1000, Some("L1"), Some("R1"), Some(b3(1))),
+        base_file("x.txt", 20, 1000, Some("L2"), Some("R2"), Some(b3(2))),
+    ]);
+    let left = snap(vec![
+        dir_entry("z", 2000, Some("Lz1")),
+        dir_entry("z/y", 2000, Some("Lz2")),
+        file_entry("z/y/bar", 10, 1000, Some("L1"), None),
+        dir_entry("FOO/sub", 2000, Some("Ls")),
+        file_entry("FOO/x.txt", 20, 1000, Some("L2"), None),
+    ]);
+    let right = snap(vec![
+        file_entry("foo", 10, 1000, Some("R1"), None),
+        file_entry("x.txt", 20, 1000, Some("R2"), None),
+    ]);
+    let res = run_plan(&left, &right, &base, &linux, &ntfs, &cfg);
+    assert_empty(&res.issues);
+
+    let pos_evac = res
+        .actions
+        .iter()
+        .position(|a| matches!(a, Action::Move { from, to, .. } if from.as_str() == "foo" && to.as_str() == "z/y/bar"))
+        .expect("Move(foo -> z/y/bar) expected");
+    let pos_sub = res
+        .actions
+        .iter()
+        .position(|a| matches!(a, Action::CreateDir { path, .. } if path.as_str() == "FOO/sub"))
+        .expect("CreateDir(FOO/sub) expected");
+    let pos_mv_x = res
+        .actions
+        .iter()
+        .position(|a| matches!(a, Action::Move { from, to, .. } if from.as_str() == "x.txt" && to.as_str() == "FOO/x.txt"))
+        .expect("Move(x.txt -> FOO/x.txt) expected");
+
+    assert!(
+        pos_evac < pos_sub && pos_evac < pos_mv_x,
+        "ancestor evacuation Move ({pos_evac}) MUST precede CreateDir(FOO/sub) ({pos_sub}) and Move(FOO/x.txt) ({pos_mv_x})"
+    );
+}
+
+#[test]
+fn regression_cycle4_symlink_skip_before_size_boundary_and_mirror_case_dir_hash_defer() {
+    let linux = EndpointCapabilities::linux_ext4();
+    let ntfs = EndpointCapabilities::windows_ntfs();
+
+    // (a) NIT-2: SymlinkPolicy::Skip + max_size: Left = Symlink("x"), Right = File("x", size: 5000)
+    //     -> SymlinkSkippedByPolicy (NOT SizeFilterBoundaryConflict)!
+    let sym_sz_cfg = JobConfig {
+        symlink_policy: SymlinkPolicy::Skip,
+        filters: FilterRules {
+            max_size: Some(1_000),
+            ..FilterRules::default()
+        },
+        ..JobConfig::default()
+    };
+    let left_sym = snap(vec![symlink_entry("x", "target", 1000, Some("L1"))]);
+    let right_big = snap(vec![file_entry("x", 5_000, 1000, Some("R1"), Some(b3(1)))]);
+    let res_sym = run_plan(
+        &left_sym,
+        &right_big,
+        &BaselineMap::new(),
+        &linux,
+        &linux,
+        &sym_sz_cfg,
+    );
+    assert_empty(&res_sym.actions);
+    assert_empty(&res_sym.issues);
+    assert_eq!(
+        decision_for(&res_sym, "x").reason,
+        DecisionReason::SymlinkSkippedByPolicy
+    );
+
+    // (b) NIT-3: Mirror mode case-only dir rename `docs -> Docs` targeting NTFS when Right's
+    //     `docs/a.txt` had its mtime touched (hash: None, content unchanged):
+    //     Pass 1 MUST defer for hash (zero false CaseCollision); Pass 2 promotes cleanly!
+    let mirror_cfg = JobConfig {
+        mode: SyncMode::Mirror,
+        ..JobConfig::default()
+    };
+    let base_m = base_map(vec![
+        base_dir("docs", 1000, Some("Ld"), Some("Rd")),
+        base_file("docs/a.txt", 10, 1000, Some("Lf"), Some("Rf"), Some(b3(1))),
+    ]);
+    let left_m = snap(vec![
+        dir_entry("Docs", 1000, Some("Ld")),
+        file_entry("Docs/a.txt", 10, 1000, Some("Lf"), Some(b3(1))),
+    ]);
+    let right_m_p1 = snap(vec![
+        dir_entry("docs", 1000, Some("Rd")),
+        file_entry("docs/a.txt", 10, 5000, Some("Rf"), None),
+    ]);
+    let res_m_p1 = run_plan(&left_m, &right_m_p1, &base_m, &linux, &ntfs, &mirror_cfg);
+    assert_empty(&res_m_p1.issues);
+    assert_empty(&res_m_p1.actions);
+    assert_eq!(
+        res_m_p1.hash_requests,
+        vec![(Side::Right, rp("docs/a.txt"), HashAlgorithm::Blake3)]
+    );
+
+    let right_m_p2 = snap(vec![
+        dir_entry("docs", 1000, Some("Rd")),
+        file_entry("docs/a.txt", 10, 5000, Some("Rf"), Some(b3(1))),
+    ]);
+    let res_m_p2 = run_plan(&left_m, &right_m_p2, &base_m, &linux, &ntfs, &mirror_cfg);
+    assert_empty(&res_m_p2.issues);
+    assert!(matches!(
+        res_m_p2.actions.as_slice(),
+        [Action::Move { side: Side::Right, from, to, kind: EntryKind::Directory, case_only: true, .. }]
+            if from.as_str() == "docs" && to.as_str() == "Docs"
+    ));
 }
