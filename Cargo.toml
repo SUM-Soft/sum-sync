@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/sumsync-model",
+    "crates/sumsync-engine",
 ]
 
 [workspace.package]
