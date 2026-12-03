@@ -10,7 +10,7 @@ Thank you for your interest in contributing to **SumSync**! Because SumSync is a
 - Storage backends (`sumsync-storage`, `sumsync-onedrive`, `sumsync-remote`) MUST NOT depend on `sumsync-state`.
 
 ### 2. Safety Invariants Are Non-Negotiable
-- Never weaken or disable any property-based invariant test (**I1–I12** in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)) to make failing code pass — fix the engine, state layer, or runner instead.
+- Never weaken or disable any property-based invariant test (**I1–I12** in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/SPEC.md](docs/SPEC.md)) to make failing code pass — fix the engine, state layer, or runner instead.
 - All new diff rules or edge cases must include deterministic unit tests in `sumsync-engine` and chaos simulation tests using `MemoryEndpoint`.
 
 ### 3. Security & Secret Hygiene
