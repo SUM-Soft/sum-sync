@@ -478,6 +478,37 @@ fn step0_cross_side_size_boundary_protection() {
 }
 
 #[test]
+fn step0_size_fails_on_all_file_sides_with_non_file_entry_is_plain_user_filter() {
+    // §6.1.3: a file failing `min_size`/`max_size` on EVERY side where it is present as a
+    // `File` is a benign `ExcludedByUserFilter` — a `Directory` occupying the path on the
+    // other side must NOT force a blocking `SizeFilterBoundaryConflict` PlanIssue.
+    let left = snap(vec![file_entry(
+        "big.bin",
+        5_000,
+        1000,
+        Some("L1"),
+        Some(b3(1)),
+    )]);
+    let right = snap(vec![dir_entry("big.bin", 1000, Some("R1"))]);
+    let caps = EndpointCapabilities::linux_ext4();
+    let cfg = JobConfig {
+        filters: FilterRules {
+            max_size: Some(1_000),
+            ..FilterRules::default()
+        },
+        ..JobConfig::default()
+    };
+
+    let res = run_plan(&left, &right, &base_map(vec![]), &caps, &caps, &cfg);
+    assert_empty(&res.actions);
+    assert_empty(&res.issues);
+    assert_eq!(
+        decision_for(&res, "big.bin").reason,
+        DecisionReason::ExcludedByUserFilter
+    );
+}
+
+#[test]
 fn step0_unreadable_directory_subtree_barrier_blocks_all_descendants_i10() {
     let mut left = snap(vec![
         dir_entry("Public", 1000, Some("Lpub")),
@@ -4991,28 +5022,196 @@ fn regression_cycle2_stage2_swap_cycle_precedes_downstream_createdir() {
 
     let res = run_plan(&left, &right, &base, &linux, &ntfs, &cfg);
     assert_empty(&res.issues);
-    assert_eq!(res.actions.len(), 3);
+    // The swap cycle `a -> B` / `b -> A` on a case-insensitive target MUST be evacuated
+    // through unique `.sumsync.swap.*` temps (§6.7.2): 2 evacuation legs + 2 completion
+    // legs (each pair sharing one `action_group_id`) + `CreateDir("B/sub")`.
+    assert_eq!(res.actions.len(), 5);
 
-    let pos_mv_a = res
-        .actions
-        .iter()
-        .position(|a| matches!(a, Action::Move { from, to, .. } if from.as_str() == "a" && to.as_str() == "B"))
-        .expect("Move(a -> B) expected");
-    let pos_mv_b = res
-        .actions
-        .iter()
-        .position(|a| matches!(a, Action::Move { from, to, .. } if from.as_str() == "b" && to.as_str() == "A"))
-        .expect("Move(b -> A) expected");
     let pos_sub = res
         .actions
         .iter()
         .position(|a| matches!(a, Action::CreateDir { path, .. } if path.as_str() == "B/sub"))
         .expect("CreateDir(B/sub) expected");
 
+    let group_of = |a: &Action| match a {
+        Action::Move {
+            action_group_id, ..
+        } => action_group_id.clone(),
+        _ => None,
+    };
+    let find_leg = |pred: &dyn Fn(&Action) -> bool| {
+        res.actions
+            .iter()
+            .position(pred)
+            .expect("swap evacuation leg expected")
+    };
+
+    let pos_evac_a = find_leg(&|a| {
+        matches!(a, Action::Move { from, to, .. }
+            if from.as_str() == "a" && to.as_str().starts_with(".sumsync.swap."))
+    });
+    let pos_evac_b = find_leg(&|a| {
+        matches!(a, Action::Move { from, to, .. }
+            if from.as_str() == "b" && to.as_str().starts_with(".sumsync.swap."))
+    });
+    let pos_done_a = find_leg(&|a| {
+        matches!(a, Action::Move { from, to, .. }
+            if from.as_str().starts_with(".sumsync.swap.") && to.as_str() == "A")
+    });
+    let pos_done_b = find_leg(&|a| {
+        matches!(a, Action::Move { from, to, .. }
+            if from.as_str().starts_with(".sumsync.swap.") && to.as_str() == "B")
+    });
+
+    // Each evacuation leg is atomically grouped with its completion leg, and the group
+    // pairing is correct (`a`-group completes into `B`, `b`-group into `A`).
+    let group_a = group_of(&res.actions[pos_evac_a]);
+    let group_b = group_of(&res.actions[pos_evac_b]);
     assert!(
-        pos_mv_a < pos_sub && pos_mv_b < pos_sub,
-        "CreateDir(B/sub) at {pos_sub} MUST follow swap-cycle Moves ({pos_mv_a}, {pos_mv_b})"
+        group_a.is_some() && group_b.is_some(),
+        "swap legs share action_group_id"
     );
+    assert_ne!(group_a, group_b, "the two swap groups are distinct");
+    assert_eq!(
+        group_of(&res.actions[pos_done_b]),
+        group_a,
+        "evacuation of `a` completes into `B` under one group"
+    );
+    assert_eq!(
+        group_of(&res.actions[pos_done_a]),
+        group_b,
+        "evacuation of `b` completes into `A` under one group"
+    );
+
+    // Execution order: both sources evacuated first, then both completions (each
+    // completion needs the other move's source vacated), then `CreateDir("B/sub")`.
+    assert!(
+        pos_evac_a < pos_done_a
+            && pos_evac_b < pos_done_b
+            && pos_evac_a < pos_done_b
+            && pos_evac_b < pos_done_a
+            && pos_done_a < pos_sub
+            && pos_done_b < pos_sub,
+        "CreateDir(B/sub) at {pos_sub} MUST follow the evacuated swap legs \
+         (evacuate {pos_evac_a}/{pos_evac_b}, complete {pos_done_a}/{pos_done_b})"
+    );
+}
+
+#[test]
+fn step2_swap_cycle_moves_evacuate_via_sumsync_swap_temp_i11() {
+    // Case-insensitive target (NTFS) holding `a` and `b`; case-sensitive source (ext4)
+    // swapped the names: `a -> B`, `b -> A`. Each Move destination case-fold-collides
+    // with the other Move's still-present source, so §6.7.2 mandates evacuation through
+    // `.sumsync.swap.<scope>.<op>` — a plain topological order cannot execute the cycle.
+    let linux = EndpointCapabilities::linux_ext4();
+    let ntfs = EndpointCapabilities::windows_ntfs();
+    let cfg = JobConfig::default();
+    let base = base_map(vec![
+        base_file("a", 5, 1000, Some("La"), Some("Ra"), Some(b3(1))),
+        base_file("b", 6, 1000, Some("Lb"), Some("Rb"), Some(b3(2))),
+    ]);
+    let left = snap(vec![
+        file_entry("B", 5, 1000, Some("La"), Some(b3(1))),
+        file_entry("A", 6, 1000, Some("Lb"), Some(b3(2))),
+    ]);
+    let right = snap(vec![
+        file_entry("a", 5, 1000, Some("Ra"), Some(b3(1))),
+        file_entry("b", 6, 1000, Some("Rb"), Some(b3(2))),
+    ]);
+
+    let res = run_plan(&left, &right, &base, &linux, &ntfs, &cfg);
+    assert_empty(&res.issues);
+    assert_eq!(
+        res.actions.len(),
+        4,
+        "2 evacuation legs + 2 completion legs"
+    );
+
+    let moves: Vec<(usize, &Action)> = res
+        .actions
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| matches!(a, Action::Move { .. }))
+        .collect();
+    assert_eq!(moves.len(), 4);
+
+    let evac: Vec<(usize, &str, &str, Option<&String>, bool)> = moves
+        .iter()
+        .filter_map(|(idx, a)| match a {
+            Action::Move {
+                from,
+                to,
+                case_only,
+                action_group_id,
+                ..
+            } if to.as_str().starts_with(".sumsync.swap.") => Some((
+                *idx,
+                from.as_str(),
+                to.as_str(),
+                action_group_id.as_ref(),
+                *case_only,
+            )),
+            _ => None,
+        })
+        .collect();
+    let done: Vec<(usize, &str, &str, Option<&String>)> = moves
+        .iter()
+        .filter_map(|(idx, a)| match a {
+            Action::Move {
+                from,
+                to,
+                action_group_id,
+                ..
+            } if from.as_str().starts_with(".sumsync.swap.") => {
+                Some((*idx, from.as_str(), to.as_str(), action_group_id.as_ref()))
+            }
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        evac.len(),
+        2,
+        "two evacuation legs into .sumsync.swap.* temps"
+    );
+    assert_eq!(
+        done.len(),
+        2,
+        "two completion legs out of .sumsync.swap.* temps"
+    );
+    assert!(
+        evac.iter().all(|(_, _, _, _, case_only)| !case_only),
+        "evacuation legs are ordinary renames, never case-only two-steps"
+    );
+    let swap_temps: BTreeSet<&str> = evac.iter().map(|(_, _, to, _, _)| *to).collect();
+    assert_eq!(
+        swap_temps.len(),
+        2,
+        "each evacuation leg uses a UNIQUE swap temp path: {swap_temps:?}"
+    );
+
+    // Group pairing: `a`-evacuation completes into `B`, `b`-evacuation into `A`.
+    for (evac_from, done_to) in [("a", "B"), ("b", "A")] {
+        let (_, _, _, evac_gid, _) = evac
+            .iter()
+            .find(|(_, from, _, _, _)| *from == evac_from)
+            .unwrap_or_else(|| panic!("evacuation leg from `{evac_from}` expected"));
+        let (done_idx, _, _, done_gid) = done
+            .iter()
+            .find(|(_, _, to, _)| *to == done_to)
+            .unwrap_or_else(|| panic!("completion leg into `{done_to}` expected"));
+        assert_eq!(
+            evac_gid, done_gid,
+            "evacuation of `{evac_from}` and completion into `{done_to}` share one group"
+        );
+        // Every completion leg must execute only after BOTH sources were evacuated.
+        for (evac_idx, _, _, _, _) in &evac {
+            assert!(
+                evac_idx < done_idx,
+                "completion leg at {done_idx} must follow every evacuation leg"
+            );
+        }
+    }
 }
 
 #[test]

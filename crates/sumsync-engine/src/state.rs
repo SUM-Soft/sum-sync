@@ -273,6 +273,34 @@ impl<'a> PlannerState<'a> {
         id
     }
 
+    /// Registers an already-inserted op under `group_id` (used when a previously
+    /// group-less op is retroactively assigned an `action_group_id`).
+    pub(crate) fn register_group_member(&mut self, group_id: &str, op_id: OpId) {
+        self.group_to_ops
+            .entry(group_id.to_owned())
+            .or_default()
+            .insert(op_id);
+    }
+
+    /// Copies every path registration (and [`PathRecord`] attachment) from `src_op_id`
+    /// to `dst_op_id` so a rewritten op's replacement shares its audit trail.
+    pub(crate) fn clone_op_registrations(&mut self, src_op_id: OpId, dst_op_id: OpId) {
+        if src_op_id == dst_op_id {
+            return;
+        }
+        for path in self
+            .op_to_paths
+            .get(&src_op_id)
+            .cloned()
+            .unwrap_or_default()
+        {
+            self.register_op_path(dst_op_id, &path);
+            if let Some(rec) = self.records.get_mut(&path) {
+                rec.add_op_id_local(dst_op_id);
+            }
+        }
+    }
+
     /// Inserts `rec` into `self.records` and registers all of its `op_ids` in `op_to_paths`.
     pub(crate) fn insert_record(&mut self, rec: PathRecord) {
         let path = rec.path.clone();

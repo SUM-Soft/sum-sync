@@ -298,17 +298,17 @@ fn evaluate_cross_side_size(
 ) -> SizeCheckOutcome {
     let mut any_file_pass = false;
     let mut any_file_fail = false;
-    let mut any_non_file = false;
 
     let mut check_entry = |kind: EntryKind, size: u64| {
+        // Only sides holding an actual `File` participate in the cross-side size rule
+        // (`docs/SPEC.md` §6.1.3): a `Directory`/`Symlink` occupying the path on some side
+        // is NOT a "present file", so it must neither pass nor force a boundary conflict.
         if kind == EntryKind::File {
             if state.compiled_filters.matches_size(size) {
                 any_file_pass = true;
             } else {
                 any_file_fail = true;
             }
-        } else {
-            any_non_file = true;
         }
     };
 
@@ -324,7 +324,9 @@ fn evaluate_cross_side_size(
 
     if !any_file_fail {
         SizeCheckOutcome::Included
-    } else if !any_file_pass && !any_non_file {
+    } else if !any_file_pass {
+        // The file fails the bounds on EVERY side where it is present as a file ->
+        // benign user-filter exclusion (`NoOp(ExcludedByUserFilter)`), never a conflict.
         SizeCheckOutcome::ExcludedAll
     } else {
         SizeCheckOutcome::BoundaryConflict {
