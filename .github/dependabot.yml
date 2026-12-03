@@ -29,6 +29,10 @@ updates:
       time: "03:00"
       timezone: "Europe/Berlin"
     open-pull-requests-limit: 3
+    ignore:
+      # dtolnay/rust-toolchain uses refs to select Rust compiler versions rather
+      # than action releases; keep MSRV pinned explicitly in ci.yml.
+      - dependency-name: "dtolnay/rust-toolchain"
     groups:
       github-actions:
         patterns:
