@@ -7,6 +7,7 @@ This repository (`sum-sync`) follows **Spec-Driven Development (SDD)** for the M
 1. Read [docs/SPEC.md](docs/SPEC.md) (normative engineering specification) for the exact contracts, decision tables, error types, and invariants (**I1–I12**) covering your task.
 2. Read [CONTRIBUTING.md](CONTRIBUTING.md) and the target GitHub issue (`gh issue view <N>`) for milestone scope and acceptance criteria.
 3. Work **one crate/milestone at a time** in strict dependency order ([docs/SPEC.md](docs/SPEC.md) §12.2).
+4. **Codebase Search:** Use the `air-context` MCP server (`code_search`) when exploring the codebase, locating existing implementations, APIs, dependencies, tests, or project conventions before falling back to manual file/grep searches. Note that `air-context` only indexes `master` (not feature branches or local uncommitted changes); fall back to local file/grep searches when working on unmerged branch changes.
 
 ## 2. Spec-First Change Rule (No Silent Drift)
 
