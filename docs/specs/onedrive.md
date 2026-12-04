@@ -1,0 +1,56 @@
+# SumSync Spec — OneDrive Graph API Backend (`sumsync-onedrive`)
+
+> **Parent Index:** [docs/SPEC.md](../SPEC.md) (SPEC.md v0.3.3, §5)  
+> **Scope & Context:** Depends on `sumsync-model`, `sumsync-storage` (never `sumsync-state`); see [`storage.md`](storage.md) & [`security.md`](security.md)
+
+---
+
+## 5. OneDrive Graph API Backend (`sumsync-onedrive`)
+
+Designed for **Personal OneDrive** (`v0.3`), **OneDrive for Business (M365)**, and **SharePoint Document Libraries** (`v0.4`). Strictly depends on `sumsync-model` and `sumsync-storage` (NEVER `sumsync-state`).
+
+### 5.1 Authentication, Least-Privilege Scopes & Enterprise Diagnostics
+- **OAuth 2.0 Flows:**
+  1. **Authorization Code + PKCE** (`http://127.0.0.1:<ephemeral_port>/callback` on desktop; custom URI scheme on mobile).
+  2. **Device Code Flow** (`POST /oauth2/v2.0/devicecode`) for headless Linux servers/SSH CLI.
+- **Tenant & Client Flexibility:** Default SUMsoft verified multi-tenant App ID (`common` / `consumers` / `organizations`); user-overridable `--client-id` + `--tenant` (BYO Entra ID app).
+- **Least-Privilege Delegated Scopes:**
+  - Personal AND single-user Work/School OneDrive: `offline_access`, **`Files.ReadWrite`** (least-privilege Graph delegated scope — do NOT request `.All` by default!).
+  - SharePoint Document Libraries / cross-drive access (explicit opt-in): `Files.ReadWrite.All` and/or `Sites.ReadWrite.All` as required by the chosen site API.
+- **Actionable Enterprise Auth Diagnostics (Distinguished Accurately):**
+  - **`AADSTS65001` / `consent_required`:** Missing user or tenant administrator consent -> instruct user to request tenant admin approval or use BYO `--client-id` / `--tenant`.
+  - **`AADSTS50105`:** User is not assigned to the enterprise application (when *Assignment required* is enabled in Entra ID) -> instruct user to ask their IT admin to assign their user/group to the application.
+
+### 5.2 Graph API Mechanics, Verified Preconditions & Delta Separation
+- **Base URL:** `https://graph.microsoft.com/v1.0`
+- **Documented `If-Match` Precondition Matrix (Microsoft Graph v1.0):**
+
+| Graph Operation | Documented `If-Match` Support | SumSync Policy |
+|---|---|---|
+| `POST .../createUploadSession` | **Yes** (`412 Precondition Failed`) | Always pass `If-Match: <eTag>` when overwriting an existing non-empty item, and set `item.fileSystemInfo.lastModifiedDateTime` directly in the session payload. |
+| `PATCH /items/{id}` | **Yes** (`412 Precondition Failed`) | Always pass `If-Match: <eTag>` when patching `lastModifiedDateTime` or moving/renaming. |
+| `DELETE /items/{id}` | **Yes** (`412 Precondition Failed`) | Always pass `If-Match: <eTag>` when deleting an existing item. |
+| Simple `PUT .../content` (`<= 4 MiB` / `0 B`) | **Not documented as guaranteed conditional** | **0-byte carve-out:** Microsoft Graph rejects 0-byte `createUploadSession` (`400 Bad Request`), so 0-byte files MUST use `PUT .../content` (`Content-Length: 0`, verifying empty `QuickXorHash == "AAAAAAAAAAAAAAAAAAAAAAAAAAA="`) followed by `PATCH /items/{id}` for `lastModifiedDateTime` (capturing the refreshed `eTag`). For non-empty overwrites, use `createUploadSession` with `If-Match`. |
+
+- **`eTag` vs. `cTag` Reality:**
+  - **`eTag`:** Changes on *any* metadata or content update. Used strictly for documented `If-Match` preconditions; **NEVER** treated as a content hash.
+  - **`cTag` is optional metadata:** Not returned for folders, and **OneDrive for Business `/delta` feeds may omit `cTag`** for created/modified items. Missing `cTag` MUST NEVER be interpreted as "unchanged"; if `cTag` is required, fetch fresh metadata via `stat()`.
+- **DAG-Clean `/delta` Responsibility Split:**
+  1. **`sumsync-onedrive::scan(cursor)`** uses `/drive/root/delta` on Personal OneDrive (or drive/folder delta on Business/SharePoint), fetches all `@odata.nextLink` pages up to `@odata.deltaLink`, deduplicates repeated `item_id` entries keeping the **last** occurrence in the feed, and returns `ScanResult::Delta(DeltaBatch)` with `is_full_reset: cursor.is_none()` (zero SQLite calls!).
+  2. **`sumsync-runner`** loads current `remote_item_index` from `sumsync-state` (wiping it first when `batch.is_full_reset`), merges `DeltaBatch` in memory (tracking out-of-scope ancestor chains so folder moves into/out of a subfolder sync root are detected accurately without long-lived SQLite write transactions during HTTP I/O), reconstructs `RelPath` top-down from `root_item_id`, treats items whose parent chain no longer reaches `root_item_id` as deleted from scope, and calls `endpoint.enumerate_subtree_by_id(item_id)` for any newly moved-in folder whose children were omitted by Graph `/delta`.
+  3. **`sumsync-runner`** commits the updated `remote_item_index` and `endpoint_cursors.delta_cursor` in **one short SQLite transaction**.
+  4. On `HTTP 410 Gone` (`resyncRequired`): `sumsync-onedrive` returns `StorageError::CursorExpired`; runner clears the cursor and calls `scan(None)` (`is_full_reset = true`), rebuilding `remote_item_index`.
+- **Uploads, Source Guard, Expiry Refresh & Verification:**
+  - Chunk size MUST be a multiple of **320 KiB** (default `32 * 320 KiB = 10 MiB`; adaptive down to `4 * 320 KiB = 1.28 MiB`).
+  - **Refresh `session_expires_ms` on EVERY chunk checkpoint:** Microsoft Graph extends upload session expiration after each accepted fragment and returns an updated `expirationDateTime`; persist the refreshed `session_expires_ms` in `transfer_journal` on every checkpoint callback!
+  - **Closing the Final-Chunk Source Mutation Window:** Compute streaming `QuickXorHash` across chunks. Buffer the **final chunk** in memory FIRST, then invoke `before_commit` (which re-checks `source.stat(&path)` on `size`, `mtime_ms`, `etag`) BEFORE transmitting the final chunk. If source mutated at any point up to EOF: do NOT transmit the final chunk; call `DELETE uploadUrl` and emit `SkippedConcurrentModification`.
+  - **Post-Upload Verification & SharePoint `v0.4` Caveat:** Assert Graph's returned `file.hashes.quickXorHash` equals the computed `QuickXorHash` (**Provider Checksum** — non-cryptographic; never presented as cryptographic integrity proof). On mismatch, return `StorageError::VerificationMismatch` and do NOT advance baseline. *(Note for `v0.4` SharePoint Document Libraries: SharePoint Office property promotion can rewrite `.docx`/`.xlsx`/`.pptx` bytes server-side immediately after upload; `v0.4` will record the post-promotion server metadata/hash explicitly rather than false-failing `VerificationMismatch`.)*
+- **Native `QuickXorHash` in Pure Rust:** 160-bit pure-Rust implementation verified against Microsoft's official test vectors (Invariant **I9**).
+- **Throttling & Compliance:** `User-Agent: ISV|SUMsoft|SumSync/<version>`; strictly honor `429`/`503` `Retry-After` + jitter; default max 4 concurrent Graph requests per endpoint.
+- **Complete OneDrive Filename & Path Validation Rules:**
+  - Forbidden chars: `" * : < > ? / \ |` and control chars `0x00..0x1F`.
+  - Forbidden leading/trailing whitespace, trailing `.`, prefix `~$` (Office temp lock files).
+  - Forbidden reserved names (exact or stem before first `.`): `CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9`, `LPT0`–`LPT9`, `.lock`, `desktop.ini` (plus root-level `forms` folder on SharePoint).
+  - Forbidden substring **`_vti_`** anywhere in any path component.
+  - **400-Character Full Decoded Path Limit (UTF-16 Code Units):** Validated without off-by-one when `root_prefix_len == 0`:
+    `let full_len = if caps.root_prefix_len == 0 { utf16_len(rel_path) } else { caps.root_prefix_len + 1 + utf16_len(rel_path) }; full_len <= 400`.

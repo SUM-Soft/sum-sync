@@ -4,16 +4,16 @@ This repository (`sum-sync`) follows **Spec-Driven Development (SDD)** for the M
 
 ## 1. Required Context Before Writing Code
 
-1. Read [docs/SPEC.md](docs/SPEC.md) (normative engineering specification) for the exact contracts, decision tables, error types, and invariants (**I1–I12**) covering your task.
+1. Read [docs/SPEC.md](docs/SPEC.md) (specification index, strict DAG, global invariants **I1–I12**, and roadmap) and **only the relevant subsystem spec(s)** under `docs/specs/` (e.g., [docs/specs/storage.md](docs/specs/storage.md) for `sumsync-storage`) for the exact contracts, decision tables, and error types covering your task.
 2. Read [CONTRIBUTING.md](CONTRIBUTING.md) and the target GitHub issue (`gh issue view <N>`) for milestone scope and acceptance criteria.
 3. Work **one crate/milestone at a time** in strict dependency order ([docs/SPEC.md](docs/SPEC.md) §12.2).
 4. **Codebase Search:** Use the `air-context` MCP server (`code_search`) when exploring the codebase, locating existing implementations, APIs, dependencies, tests, or project conventions before falling back to manual file/grep searches. Note that `air-context` only indexes `master` (not feature branches or local uncommitted changes); fall back to local file/grep searches when working on unmerged branch changes.
 
 ## 2. Spec-First Change Rule (No Silent Drift)
 
-- Treat [docs/SPEC.md](docs/SPEC.md) as the source of truth.
+- Treat [docs/SPEC.md](docs/SPEC.md) and `docs/specs/*.md` as the source of truth.
 - Never silently diverge from the spec to work around an edge case or compiler issue.
-- If implementation uncovers a real spec ambiguity or necessary contract change, update [docs/SPEC.md](docs/SPEC.md) (and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) if high-level architecture changes) **in the same PR/commit** and document the rationale clearly.
+- If implementation uncovers a real spec ambiguity or necessary contract change, update the relevant spec file(s) in `docs/specs/` and/or [docs/SPEC.md](docs/SPEC.md) (and [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) if high-level architecture changes) **in the same PR/commit** and document the rationale clearly.
 
 ## 3. Non-Negotiable Guardrails
 

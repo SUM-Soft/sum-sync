@@ -29,7 +29,7 @@
    (OS Lock + Recovery)            (Async I/O)           (Zero I/O, Pure Rust)       (Circuit Breakers + UI)      (Atomic + Verified)
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for a concise overview of the workspace dependency DAG, crash-recovery protocol, and mandatory verification invariants (**I1–I12**), and [docs/SPEC.md](docs/SPEC.md) for the full technical specification.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for a concise overview of the workspace dependency DAG, crash-recovery protocol, and mandatory verification invariants (**I1–I12**), and [docs/SPEC.md](docs/SPEC.md) (plus the modular crate specs in `docs/specs/`) for the full technical specification.
 
 ## Roadmap
 

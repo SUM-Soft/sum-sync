@@ -1,0 +1,57 @@
+# SumSync Spec — Execution Safety, Atomicity & Verification (`sumsync-runner`)
+
+> **Parent Index:** [docs/SPEC.md](../SPEC.md) (SPEC.md v0.3.3, §8)  
+> **Scope & Context:** Orchestrates `model`, `engine`, `state`, `storage`; see [`state.md`](state.md) & [`storage.md`](storage.md)
+
+---
+
+## 8. Execution Safety, Atomicity & Verification (`sumsync-runner`)
+
+### 8.1 Backend Atomicity Matrix
+
+| Backend | Atomic Write Mechanism | Capability Flag | Failure / Non-Atomic Fallback |
+|---|---|---|---|
+| **Local (POSIX)** | Write `.sumsync.tmp.<job8>.<op_id>` -> `sync_all` -> `set_mtime` -> `sync_all` -> `rename` -> `fsync(parent)` | `supports_atomic_rename = true` | Orphan `.sumsync.tmp.*` cleaned on startup |
+| **Local (Windows)** | Write `.sumsync.tmp.<job8>.<op_id>` -> `sync_all` -> `set_mtime` -> `sync_all` -> `MoveFileExW` | `supports_atomic_rename = true` | Sharing violation leaves target untouched; returns retryable `TargetLocked` |
+| **OneDrive** | Upload session atomic on final chunk (`If-Match` on `createUploadSession`) | `supports_atomic_rename = true` | Expired session restarts cleanly; `QuickXorHash` verified post-upload |
+| **S3** | `PutObject` / Multipart `CompleteMultipartUpload` natively atomic | `supports_atomic_rename = true` | Abort incomplete multipart uploads on failure |
+| **SMB2/3** | Write `.sumsync.tmp.<job8>.<op_id>` -> `FileRenameInformation(ReplaceIfExists)` | `supports_atomic_rename = true` | Falls back to versioning-before-overwrite if server rejects atomic replace |
+| **SFTP** | Write `.sumsync.tmp.<job8>.<op_id>` -> `posix-rename@openssh.com` when advertised | Dynamic (probed) | If unsupported: `supports_atomic_rename = false`; requires versioning or explicit `allow_non_atomic_overwrite` + Case C recovery |
+| **WebDAV** | `PUT` temp + `MOVE Overwrite: T` when supported | Dynamic (probed) | Same non-atomic guard + Case C recovery |
+
+### 8.2 Two-Sided Optimistic Concurrency (TOCTOU Guards)
+1. **Source Stability Guard:** Snapshot source before `read_stream`; compute streaming hash while reading; immediately after EOF (and before target rename or sending OneDrive's buffered final chunk), `before_commit` re-stats Source (`size`, `mtime_ms`, `etag`). If mutated mid-read -> abort commit, clean temp / `DELETE uploadUrl`, emit `ExecutionEvent::SkippedConcurrentModification`.
+2. **Target Conditional Guard:** Pass `ExpectedEntryState` into `write_stream`, `move_entry_if_unchanged`, `delete_entry_if_unchanged`, and `create_symlink`. Cloud endpoints pass documented `If-Match`; local endpoints perform pre-check + versioning-before-destructive-ops.
+
+### 8.3 Post-Copy Content Verification (`VerifyPolicy`)
+- **`StreamHash` (default):** Compute streaming `Blake3` (integrity hash on local/streaming copies) or `QuickXor` (provider checksum for OneDrive), assert `bytes_written == expected_size`, verify target hash when returned by endpoint, and record verified hash in baseline.
+- **`VerifyReadBack`:** For local/temp-based endpoints, `write_stream` re-reads `.sumsync.tmp.<job8>.<op_id>` from disk and verifies `Blake3` hash against the exact source hash returned by `before_commit` **BEFORE** atomic rename! For remote endpoints, calls `compute_hash` on target before committing baseline.
+
+### 8.4 Collision-Free Versioning Before Destructive Operations
+- When `VersioningPolicy::MoveToTrashFolder` is active, `Delete`, overwriting `Copy`, `PreReplaceDelete`, and `ReplaceSubtree` FIRST move the existing victim (file or entire directory subtree) to:
+  ```text
+  <version_root>/<YYYY-MM-DD_HH-MM-SS>_<run_id>/<op_id>/<rel_path>
+  ```
+- Retention cleanup runs ONLY after a sync finishes with status `'completed'` and zero errors.
+
+### 8.5 Formal Execution Event Stream (`ExecutionEvent`)
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionEvent {
+    LockAcquired { job_id: String, fencing_token: i64 },
+    LeaseLost { job_id: String, fencing_token: i64 },
+    ReconciliationStarted { interrupted_run_id: String, pending_ops: usize },
+    ReconciliationCompleted { reconciled: usize, resumable: usize, aborted: usize, failed: usize },
+    ScanProgress { side: Side, entries_scanned: usize },
+    PlanReady { actions: usize, conflicts: usize, issues: usize, safety_violations: usize },
+    ActionStarted { op_index: usize, op_id: String, path: RelPath },
+    TransferProgress { op_id: String, path: RelPath, bytes_transferred: u64, total_bytes: u64 },
+    ActionCompleted { op_index: usize, op_id: String, path: RelPath },
+    SkippedConcurrentModification { op_id: String, side: Side, path: RelPath },
+    VerificationFailed { op_id: String, path: RelPath, reason: String },
+    SafetyBlocked { violations: Vec<SafetyViolation> },
+    RunFinished { run_id: String, status: String, files_copied: usize, files_moved: usize, files_deleted: usize, conflicts: usize },
+}
+```
