@@ -1,0 +1,274 @@
+# SumSync Spec — Storage Abstraction (`sumsync-storage`)
+
+> **Parent Index:** [docs/SPEC.md](../SPEC.md) (SPEC.md v0.3.3, §4)  
+> **Scope & Context:** Depends on `sumsync-model` (never `sumsync-state`); see [`model.md`](model.md)
+
+---
+
+## 4. Storage Abstraction (`sumsync-storage`)
+
+```rust
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaseFoldingMode {
+    None,          // Case-sensitive (ext4, case-sensitive APFS, or remote verified case-sensitive via probe_root)
+    UnicodeSimple, // 1-to-1 C+S (known 1:1 endpoints: Windows NTFS $UpCase approximation, FAT32/exFAT, OneDrive/SharePoint; avoids false ß/ss collisions)
+    UnicodeFull,   // Multi-char C+F (conservative safe default for macOS APFS and server-dependent remote endpoints: SMB NAS, SFTP, WebDAV)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndpointCapabilities {
+    /// Single source of truth for case sensitivity (`is_case_sensitive()` == `matches!(case_folding, None)`).
+    pub case_folding: CaseFoldingMode,
+    pub supports_server_side_move: bool,
+    pub supports_dir_move: bool,
+    pub supports_case_only_rename: bool,
+    pub supports_delta_scan: bool,
+    pub preserves_mtime: bool,
+    pub mtime_granularity_ms: u64,            // 2000 for FAT32/exFAT, 1000 for SFTP/OneDrive, 1 for ext4/NTFS
+    pub supports_atomic_rename: bool,
+    pub supports_symlinks: bool,
+    pub preferred_hash: Option<HashAlgorithm>,
+    pub supported_hashes: Vec<HashAlgorithm>,
+    pub max_path_len: Option<usize>,          // Decoded drive-relative char limit (e.g. Some(400) for OneDrive)
+    pub root_prefix_len: usize,               // Length of sync root prefix within remote drive (for accurate max_path_len checks)
+    pub max_component_len: Option<usize>,     // e.g., Some(255)
+    pub disallowed_chars: String,
+    pub forbids_leading_space: bool,
+    pub forbids_trailing_space_or_dot: bool,
+    pub forbids_windows_reserved_names: bool,
+    pub forbids_onedrive_reserved_names: bool, // Includes SharePoint root-level `forms` folder restriction
+}
+
+/// Pathless remote item metadata returned by delta-capable endpoints before `sumsync-runner`
+/// reconstructs `RelPath` from `remote_item_index`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteItemMetadata {
+    pub kind: EntryKind,
+    pub size: u64,
+    pub mtime_ms: i64,
+    pub file_id: Option<String>,
+    pub etag: Option<String>,
+    pub ctag: Option<String>,
+    pub hash: Option<ContentHash>,
+    pub symlink_target: Option<String>,
+    pub unix_mode: Option<u32>,
+}
+
+/// Raw delta item returned by `sumsync-onedrive` without depending on `sumsync-state`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeltaItem {
+    pub item_id: String,
+    pub parent_id: Option<String>,
+    pub name: String,
+    pub deleted: bool,
+    pub metadata: Option<RemoteItemMetadata>, // Present when !deleted; `RelPath` is reconstructed by runner from `remote_item_index`
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeltaBatch {
+    /// Deduplicated per `item_id`, keeping the LAST state returned across all `@odata.nextLink` pages.
+    pub items: Vec<DeltaItem>,
+    pub issues: Vec<ScanIssue>,
+    pub new_cursor: String,
+    /// `true` when produced by an initial full scan (`cursor == None`) or `HTTP 410` reset,
+    /// seeding `remote_item_index` through the same pipeline as incremental `/delta` scans.
+    pub is_full_reset: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum ScanResult {
+    Full {
+        snapshot: EndpointSnapshot,
+        new_cursor: Option<String>,
+    },
+    Delta(DeltaBatch),
+}
+
+/// In-memory resumable upload context. Never derives `Serialize`/`Deserialize` or plain `Debug`.
+pub struct ResumeContext {
+    pub upload_session_url: secrecy::SecretString,
+    pub bytes_transferred: u64,
+    pub session_expires_ms: i64,
+}
+
+impl std::fmt::Debug for ResumeContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResumeContext")
+            .field("upload_session_url", &"<redacted>")
+            .field("bytes_transferred", &self.bytes_transferred)
+            .field("session_expires_ms", &self.session_expires_ms)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteReceipt {
+    pub entry: FileEntry,
+    pub bytes_written: u64,
+    pub verified_hash: Option<ContentHash>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StorageError {
+    #[error("root not found or unmounted: {0}")]
+    RootUnavailable(String),
+    #[error("delta cursor expired (HTTP 410); full rescan required")]
+    CursorExpired,
+    #[error("precondition failed / concurrent target modification on '{path}': {reason}")]
+    PreconditionFailed { path: RelPath, reason: String },
+    #[error("target file is locked by another process: {0}")]
+    TargetLocked(RelPath),
+    #[error("post-write verification mismatch on '{path}': expected {expected}, got {actual}")]
+    VerificationMismatch { path: RelPath, expected: String, actual: String },
+    #[error("unsupported operation on endpoint '{endpoint}': {op}")]
+    Unsupported { endpoint: String, op: String },
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+    #[error("throttled by remote server; retry after {retry_after_secs}s")]
+    Throttled { retry_after_secs: u64 },
+    #[error("transient network/IO error: {0}")]
+    Transient(String),
+    #[error("permanent storage error: {0}")]
+    Permanent(String),
+}
+
+#[async_trait]
+pub trait StorageEndpoint: Send + Sync {
+    fn id(&self) -> &str;
+    fn capabilities(&self) -> EndpointCapabilities;
+
+    /// Probes root availability, computes root fingerprint, and (for remote/APFS endpoints with
+    /// server- or volume-dependent case rules) dynamically probes case sensitivity when writable
+    /// using two temporary case-differing probe names — falling back conservatively to
+    /// `CaseFoldingMode::UnicodeFull` whenever probing is unavailable or read-only.
+    async fn probe_root(&self) -> Result<RootInfo, StorageError>;
+
+    /// Full scan or incremental `DeltaBatch` scan when `cursor` is provided and supported.
+    /// Must return `StorageError::CursorExpired` on HTTP 410 so runner retries with `cursor = None`.
+    async fn scan(&self, cursor: Option<&str>) -> Result<ScanResult, StorageError>;
+
+    /// Recursively enumerates a remote subtree by backend `item_id` (used by `sumsync-runner`
+    /// when a folder moves INTO the sync root during `/delta` without listing its children).
+    async fn enumerate_subtree_by_id(&self, _item_id: &str) -> Result<Vec<DeltaItem>, StorageError> {
+        Err(StorageError::Unsupported {
+            endpoint: self.id().to_owned(),
+            op: "enumerate_subtree_by_id".to_owned(),
+        })
+    }
+
+    async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError>;
+
+    async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError>;
+
+    /// Atomic/resumable conditional write.
+    /// - Writes to job-scoped deterministic `.sumsync.tmp.<job8>.<op_id>` + rename when supported.
+    /// - Invokes `before_commit: PreCommitHook` after streaming source EOF and strictly BEFORE target
+    ///   atomic rename (or sending OneDrive's buffered final chunk). `before_commit` runs the
+    ///   `source.stat()` stability guard and returns the computed source `ContentHash` so
+    ///   `VerifyReadBack` can verify `.sumsync.tmp.<job8>.<op_id>` against the exact source hash *before* renaming.
+    /// - Checks `expected_target` (using server `If-Match` where documented, or pre-check on local FS).
+    /// - For `EntryKind::Directory` preconditions (`ExpectedEntryState`), `size` and `mtime_ms` MUST NOT
+    ///   be compared because creating/deleting children mutates parent directory `mtime_ms`.
+    async fn write_stream(
+        &self,
+        op_id: &str,
+        path: &RelPath,
+        total_size: u64,
+        mtime_ms: i64,
+        stream: BoxAsyncRead,
+        expected_target: Option<&ExpectedEntryState>,
+        verify: VerifyPolicy,
+        resume_ctx: Option<ResumeContext>,
+        on_checkpoint: CheckpointCallback,
+        before_commit: PreCommitHook,
+    ) -> Result<WriteReceipt, StorageError>;
+
+    async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError>;
+
+    async fn create_symlink(
+        &self,
+        path: &RelPath,
+        target: &str,
+        expected_target: &ExpectedEntryState,
+    ) -> Result<FileEntry, StorageError>;
+
+    /// Moves/renames an entry conditionally.
+    /// Enforces `expected_source` AND `expected_target` (no-clobber via `renameat2(RENAME_NOREPLACE)`
+    /// on Linux / `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` on Windows when `expected_target.exists == false`).
+    async fn move_entry_if_unchanged(
+        &self,
+        from: &RelPath,
+        to: &RelPath,
+        expected_source: &ExpectedEntryState,
+        expected_target: &ExpectedEntryState,
+    ) -> Result<FileEntry, StorageError>;
+
+    async fn delete_entry_if_unchanged(
+        &self,
+        path: &RelPath,
+        expected: &ExpectedEntryState,
+    ) -> Result<(), StorageError>;
+
+    /// Deletes ONLY `.sumsync.tmp.<job8>.*` partial temp files (never `.sumsync.swap.*` or `.sumsync.case.*`,
+    /// which are handled exclusively by Startup Reconciliation).
+    async fn cleanup_temp_files(&self, op_id_filter: Option<&str>) -> Result<usize, StorageError>;
+
+    async fn compute_hash(&self, path: &RelPath, alg: HashAlgorithm) -> Result<ContentHash, StorageError>;
+
+    /// Computes hash of an uncommitted `.sumsync.tmp.<job8>.<op_id>` file prior to rename or during diagnostics.
+    async fn compute_temp_hash(
+        &self,
+        op_id: &str,
+        path: &RelPath,
+        alg: HashAlgorithm,
+    ) -> Result<ContentHash, StorageError>;
+}
+
+/// Shared credential store abstraction (implemented once in `sumsync-storage` for OS keyring
+/// + headless Argon2id/keyfile vault) used by `sumsync-onedrive`, `sumsync-remote`, and `sumsync-runner`.
+#[async_trait]
+pub trait SecretStore: Send + Sync {
+    async fn get_secret(&self, key: &str) -> Result<Option<secrecy::SecretString>, StorageError>;
+    async fn set_secret(&self, key: &str, value: secrecy::SecretString) -> Result<(), StorageError>;
+    async fn delete_secret(&self, key: &str) -> Result<(), StorageError>;
+}
+```
+
+### 4.1 `LocalEndpoint` Platform Correctness Requirements
+1. **Windows Long Paths:** Prefix absolute paths with `\\?\` (or `\\?\UNC\`) on Windows so paths > 260 characters never fail with `ERROR_PATH_NOT_FOUND`.
+2. **NFC Collision Detection & Raw OS Path Resolution (POSIX, Windows & macOS, `v0.1` Gate):**
+   - **Collision Detection:** Because neither POSIX `ext4` nor Windows `NTFS` NFC-normalizes filenames (e.g., NFC `Café.txt` vs NFD `Cafe\u{0301}.txt`, or Kelvin `K.txt` vs `K.txt`), track `RelPath` (NFC) alongside raw OS filenames during directory traversal on **all** local platforms. If two sibling entries normalize to the same `RelPath`, record `ScanIssue::NormalizationCollision` and omit BOTH colliding entries from `entries`.
+   - **Reverse Resolution (`RelPath` NFC → Raw On-Disk `PathBuf`):** Because `RelPath` is always NFC while existing files and parent directories on `ext4`/`NTFS` may have non-NFC raw names (e.g., NFD names synced from macOS), opening by NFC string directly fails with `NotFound` or leaves duplicate NFC+NFD siblings on overwrite. `LocalEndpoint` MUST resolve `RelPath` to its real on-disk `PathBuf` via a sparse hybrid mechanism:
+     1. **Sparse exception map (`RwLock<HashMap<RelPath, OsString>>` storing ONLY `raw != NFC` nodes):** Do NOT duplicate 500k NFC paths in memory. Store only nodes (files/dirs/symlinks) whose own raw on-disk basename differs from NFC; for all absent entries, the NFC segment *is* the raw name. Walking `RelPath` segments substitutes only mapped non-NFC prefixes/basenames, keeping memory and mutation invalidation near zero. Newly created entries use canonical NFC inside their parent's resolved raw directory path.
+     2. **Case-insensitive FS exact-name verification (anti-aliasing guard):** On case-insensitive filesystems (`!capabilities.is_case_sensitive()`, e.g., Windows NTFS and default APFS), a direct `symlink_metadata("Café.txt")` fast-path can return metadata for a *different* `RelPath` such as `CAFÉ.txt`. Whenever `!capabilities.is_case_sensitive()`, NEVER trust a direct fast-path hit without verifying the exact on-disk basename (via `FindFirstFileW` / `GetFinalPathNameByHandleW` or parent `read_dir()` exact entry match against NFC case-sensitively) — a case-only alias is NOT a match for the requested `RelPath`.
+     3. **Parent-directory NFC-equivalent fallback (cold/pre-scan & stale-cache recovery):** Required for Startup Reconciliation (which runs before `scan()`) and stale exception-map entries. Walks segments from root scanning parent `read_dir()` for entries whose NFC form equals the segment (case-sensitively): `0` matches -> `NotFound`, `1` match -> cache if `raw != NFC` & use raw `OsString`, `>1` matches -> fail closed with normalization-collision error (never guessing between colliding siblings).
+     4. **Fail-closed on `expected_target.exists == false`:** If a mutation expects the target slot to be vacant (`expected_target.exists == false`) and the resolver finds an existing NFC-equivalent (e.g., NFD) or case-colliding sibling on disk, MUST fail closed with `StorageError::PreconditionFailed` rather than overwriting or creating a duplicate NFC+NFD sibling.
+     5. **Post-resolve `file_id` verification against `ExpectedEntryState`:** After resolving the raw `PathBuf`, every conditional mutation (`write_stream`, `move_entry_if_unchanged`, `delete_entry_if_unchanged`, `create_symlink`) MUST re-verify `ExpectedEntryState` (including `file_id`, `kind`, and for files `size`/`mtime_ms`) against the resolved on-disk entry so a stale exception-map entry after an external rename returns `StorageError::PreconditionFailed` instead of mutating the wrong file.
+     6. **No-duplicate-sibling overwrite:** On in-place overwriting `write_stream` (when target exists in NFD without prior versioning move), replace the resolved existing raw `PathBuf` atomically so an overwrite NEVER leaves an NFD original alongside a new NFC file.
+   - **Mandatory `v0.1` Real-FS Tests (Linux `ext4`, Windows `NTFS`, and `macos-latest` APFS):**
+     - `ScanIssue::NormalizationCollision` detection on both Linux `ext4` and Windows `NTFS`, PLUS **fail-closed operations (`>1` NFC-equivalent siblings)** confirming direct `stat`/`read_stream`/`write_stream`/`move_entry_if_unchanged`/`delete_entry_if_unchanged` refuse to guess when both NFC and NFD siblings exist.
+     - Full NFD file + nested NFD directory lifecycle (`scan`, `stat`, `read_stream`, `compute_hash`, copy/overwrite without duplicate siblings, `move_entry_if_unchanged`, `delete_entry_if_unchanged`) both warm-cache and cold/pre-scan, plus `expected_target.exists == false` returning `PreconditionFailed` when an NFD sibling exists.
+     - **Windows NTFS case-alias test:** `CAFÉ.txt` on disk must NOT satisfy `stat`/`read_stream`/`delete` for `Café.txt`.
+     - **External rename race test:** external rename between `scan()` and operation fails cleanly with `StorageError::PreconditionFailed` via `file_id` check.
+     - **`macos-latest` APFS test:** verify NFD/NFC preservation and resolution on real APFS (where NFC lookup succeeds while raw creation form is preserved on disk).
+3. **Unreadable Directory Barrier:** If `read_dir` on a directory fails with `PermissionDenied`, emit `ScanIssue::PermissionDenied { path, is_directory: true, .. }` and continue scanning sibling subtrees.
+4. **Symlink Containment, `O_NOFOLLOW` & `Follow` Semantics:** Canonicalize sync root once on open.
+   - `SymlinkPolicy::Skip`: omit symlink from `entries` (or emit `EntryKind::Symlink` for planner audit skip); open files with `O_NOFOLLOW` on POSIX to defeat post-scan symlink swaps.
+   - `SymlinkPolicy::Follow`: dereference symlink during scan, verify resolved target stays strictly inside canonical root (re-verifying containment on open), track visited `(dev, ino)` to guard cycles, and emit the resolved `EntryKind::File` or `Directory` inside `EndpointSnapshot`.
+   - `SymlinkPolicy::PreserveIfSupported`: emit `EntryKind::Symlink` with `symlink_target` populated; create via `create_symlink`; open non-symlink regular files with `O_NOFOLLOW` on POSIX.
+5. **Filesystem-Specific `file_id` Stability:**
+   - On Windows `FAT32`/`exFAT` volumes (where Windows synthesizes volatile file IDs), emit `file_id: None`.
+   - On POSIX, emit `ino` scoped to the sync root mount (verifying `st_dev == root_dev`) rather than raw `dev:ino` so USB/FUSE `st_dev` renumbering across reboots does not trigger false `file_id` churn.
+6. **Atomic Local Writes, Job-Scoped Temps & Directory Durability:**
+   - Use job-scoped temp names (8-char `job_id` prefix): `.sumsync.tmp.<job8>.<op_id>`, `.sumsync.swap.<job8>.<op_id>`, `.sumsync.case.<job8>.<op_id>` so overlapping job roots never delete or collide with each other's in-flight temp files. `cleanup_temp_files` removes ONLY `.sumsync.tmp.*` and NEVER `.sumsync.swap.*` or `.sumsync.case.*`.
+   - Write to `<parent>/.sumsync.tmp.<job8>.<op_id>` (opened on POSIX with `O_CREAT | O_EXCL | O_NOFOLLOW`) -> `flush()` + `sync_all()` -> `set_mtime()` -> **`sync_all()` again** (persisting metadata) -> run `before_commit` source stability & hash hook -> if `VerifyReadBack`, re-read and hash temp file against expected source hash -> atomically replace target (`rename()` on POSIX; `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` on Windows, noting `ReplaceFileW` fails when destination does not yet exist, with bounded retry backoff on `ERROR_SHARING_VIOLATION` / Defender locks before returning `StorageError::TargetLocked`).
+   - On POSIX, call `fsync()` on the affected parent directory after `rename()`, `move_entry_if_unchanged()`, and `delete_entry_if_unchanged()`.
+   - **Honest Local TOCTOU Limit:** Local POSIX/Windows filesystems do not provide atomic version-CAS across `stat + rename/unlink`. `LocalEndpoint` enforces pre-op `ExpectedEntryState` check (and no-clobber `Move` via `RENAME_NOREPLACE` / `MoveFileExW` without replace flag when `expected_target.exists == false`) and relies on **versioning before destructive ops** and crash recovery to prevent data loss from microsecond concurrent races.
+7. **Dynamic Case-Sensitivity Probing in `probe_root` (macOS APFS):** Start macOS roots on conservative `CaseFoldingMode::UnicodeFull` (`EndpointCapabilities::macos_apfs()`). When writable, `LocalEndpoint::probe_root` probes volume case sensitivity using two temporary case-differing probe files (narrowing to `CaseFoldingMode::None` on case-sensitive APFS volumes so legitimate `Readme.md`/`readme.md` pairs are not blocked, and falling back conservatively to `CaseFoldingMode::UnicodeFull` if read-only or probing fails).
+
+### 4.2 `MemoryEndpoint` (Chaos Test Harness)
+Located in `sumsync-storage::memory`. Implements `StorageEndpoint` in-memory with:
+- **Raw-name storage:** Stores entries by their raw (non-normalized) segment names rather than pre-normalized `RelPath` keys, applying the exact same NFC normalization-collision detection, sparse `RelPath -> raw` resolution, case-alias checks, and `file_id` preconditions as `LocalEndpoint` so `proptest` and chaos invariants (**I3, I5, I11**) exercise real raw-name resolution and races.
+- Capability presets: `linux_ext4()`, `windows_ntfs()`, `macos_apfs()`, `fat32_usb()`, `onedrive_business()`, `smb_nas()`, `non_atomic_webdav()`.
+- Fault hooks: `fail_after_bytes(n)`, `fail_on_op_index(k)`, `crash_after_write_before_ack(op_index)`, `inject_clock_skew_ms(delta)`, `mutate_target_during_execution(path, bytes)`, `mutate_source_during_read(path, after_bytes, bytes)`, `simulate_unmounted_root()`, `simulate_permission_denied_dir(path)`, `simulate_normalization_collision(parent, nfc_name, nfd_name)`.

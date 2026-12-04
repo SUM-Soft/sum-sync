@@ -2,7 +2,7 @@
 
 This document provides a concise overview of the engineering architecture, crate boundaries, crash-recovery design, and mandatory verification invariants of **SumSync**.
 
-For the full normative specification (domain types, 3-way diff matrices, `StorageEndpoint` contract, OneDrive Graph rules, SQLite schema, and acceptance criteria), see [SPEC.md](SPEC.md).
+For the full normative specification (domain types, 3-way diff matrices, `StorageEndpoint` contract, OneDrive Graph rules, SQLite schema, and acceptance criteria), start at the specification index [SPEC.md](SPEC.md) and its modular subsystem specs under [`docs/specs/`](specs/).
 
 ---
 
