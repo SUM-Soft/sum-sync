@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/sumsync-model",
     "crates/sumsync-engine",
+    "crates/sumsync-storage",
 ]
 
 [workspace.package]
@@ -15,12 +16,17 @@ homepage = "https://sumsoftsolutions.com/"
 authors = ["SUMsoft Solutions"]
 
 [workspace.dependencies]
+async-trait = "0.1"
+blake3 = "1"
+bytes = "1"
 globset = "0.4"
 icu_casemap = "2"
 proptest = "1"
+secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+tokio = { version = "1", features = ["io-util", "sync"] }
 unicode-normalization = "0.1"
 
 [workspace.lints.rust]
