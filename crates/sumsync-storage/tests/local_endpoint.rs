@@ -1733,3 +1733,1136 @@ async fn regression_verify_readback_noop_hook_enotdir_stat_and_move_replace_dir(
     assert_eq!(moved_dir.file_id, dir_a.file_id);
     assert!(ep.stat(&rel("folder_b/sub")).await.unwrap().is_some());
 }
+
+// ============================================================================
+// 11. Step 3c: Real-FS NFC/NFD Lifecycle, Sparse Cache, & No-Duplicate Overwrite
+// ============================================================================
+
+fn raw_dir_basenames(dir: &Path) -> Vec<std::ffi::OsString> {
+    let mut names: Vec<std::ffi::OsString> = fs::read_dir(LocalEndpoint::to_extended_path(dir))
+        .expect("read_dir raw basenames")
+        .map(|e| e.expect("dir entry").file_name())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn real_fs_nfd_file_and_nested_dir_lifecycle_cold_and_warm() {
+    use std::ffi::OsStr;
+
+    let dir = TempDir::new("nfc_nfd_lifecycle");
+    let nfd_dir = "Re\u{0301}sume\u{0301}";
+    let nfd_file = "Cafe\u{0301}.txt";
+    let nfd_target = "Nai\u{0308}ve.txt";
+    let nfc_unicode = "Éclair.txt";
+
+    // Create real raw NFD directory + NFD files + plain NFC & NFC-Unicode files directly on disk.
+    let nfd_dir_disk = dir.path().join(nfd_dir);
+    fs::create_dir_all(&nfd_dir_disk).expect("create NFD dir");
+    fs::write(nfd_dir_disk.join(nfd_file), b"v1-nfd-payload").expect("create NFD file");
+    fs::write(nfd_dir_disk.join(nfd_target), b"old-naive").expect("create NFD target");
+    fs::write(dir.path().join("plain.txt"), b"plain-ascii").expect("create ASCII file");
+    fs::write(dir.path().join(nfc_unicode), b"nfc-unicode").expect("create NFC unicode file");
+
+    let nfc_dir_rel = rel("Résumé");
+    let nfc_file_rel = rel("Résumé/Café.txt");
+    let nfc_target_rel = rel("Résumé/Naïve.txt");
+
+    // --- 1. Cold / pre-scan resolution (Startup Reconciliation path) ---
+    let cold_ep = LocalEndpoint::new("cold", dir.path())
+        .expect("open cold endpoint")
+        .with_job_id("nfcjob01");
+    assert!(
+        cold_ep.raw_name_exceptions_snapshot().is_empty(),
+        "cold endpoint must start with an empty sparse exception map"
+    );
+
+    let cold_stat = cold_ep
+        .stat(&nfc_file_rel)
+        .await
+        .expect("cold stat succeeds")
+        .expect("NFD file must resolve via NFC RelPath");
+    assert_eq!(cold_stat.size, b"v1-nfd-payload".len() as u64);
+    assert!(cold_stat.file_id.is_some());
+
+    // Sparse exception map stores ONLY `raw != NFC` nodes (never plain NFC entries).
+    let cold_exc = cold_ep.raw_name_exceptions_snapshot();
+    assert_eq!(
+        cold_exc
+            .get(&nfc_dir_rel)
+            .map(std::ffi::OsString::as_os_str),
+        Some(OsStr::new(nfd_dir))
+    );
+    assert_eq!(
+        cold_exc
+            .get(&nfc_file_rel)
+            .map(std::ffi::OsString::as_os_str),
+        Some(OsStr::new(nfd_file))
+    );
+    assert!(!cold_exc.contains_key(&rel("plain.txt")));
+    assert!(!cold_exc.contains_key(&rel(nfc_unicode)));
+
+    // Fresh cold endpoint for read_stream, compute_hash, and absent() precondition guard.
+    let cold_ep2 = LocalEndpoint::new("cold2", dir.path())
+        .unwrap()
+        .with_job_id("nfcjob02");
+    {
+        let mut reader = cold_ep2
+            .read_stream(&nfc_file_rel, 0)
+            .await
+            .expect("cold read_stream resolves NFD");
+        let mut got = Vec::new();
+        reader.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"v1-nfd-payload");
+
+        let mut reader_off = cold_ep2
+            .read_stream(&nfc_file_rel, 3)
+            .await
+            .expect("cold read_stream offset resolves NFD");
+        let mut tail = Vec::new();
+        reader_off.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, b"nfd-payload");
+    }
+
+    assert_eq!(
+        cold_ep2
+            .compute_hash(&nfc_file_rel, HashAlgorithm::Blake3)
+            .await
+            .expect("cold compute_hash resolves NFD"),
+        compute_bytes_hash(b"v1-nfd-payload", HashAlgorithm::Blake3)
+    );
+
+    // `expected_target.exists == false` MUST fail closed with PreconditionFailed on existing NFD sibling.
+    let absent_write_err = cold_ep2
+        .write_stream(
+            "op-absent-nfd",
+            &nfc_file_rel,
+            3,
+            1_700_000_010_000,
+            stream_of(b"dup"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(absent_write_err, StorageError::PreconditionFailed { .. }),
+        "expected PreconditionFailed on absent() with existing NFD sibling, got {absent_write_err:?}"
+    );
+    assert_eq!(
+        fs::read(nfd_dir_disk.join(nfd_file)).unwrap(),
+        b"v1-nfd-payload"
+    );
+
+    // Cold in-place overwrite on NFD file (pre-scan) replaces existing raw NFD path with zero duplicates.
+    let cold_v1b = b"v1b-cold-overwrite";
+    let cold_overwritten = cold_ep2
+        .write_stream(
+            "op-cold-overwrite-nfd",
+            &nfc_file_rel,
+            cold_v1b.len() as u64,
+            1_700_000_012_000,
+            stream_of(cold_v1b),
+            Some(&ExpectedEntryState::from_entry(&cold_stat)),
+            VerifyPolicy::VerifyReadBack,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::with_hash(compute_bytes_hash(cold_v1b, HashAlgorithm::Blake3)),
+        )
+        .await
+        .expect("cold in-place overwrite of NFD file succeeds");
+    assert_eq!(fs::read(nfd_dir_disk.join(nfd_file)).unwrap(), cold_v1b);
+    assert_eq!(
+        raw_dir_basenames(&nfd_dir_disk)
+            .iter()
+            .filter(|n| n.to_string_lossy().starts_with("Caf"))
+            .count(),
+        1,
+        "cold overwrite must NOT leave duplicate NFC+NFD siblings"
+    );
+
+    // Cold `move_entry_if_unchanged` on a fresh pre-scan endpoint resolves and moves NFD file cleanly.
+    let cold_move_ep = LocalEndpoint::new("cold_move", dir.path())
+        .unwrap()
+        .with_job_id("nfcjob2b");
+    let cold_moved = cold_move_ep
+        .move_entry_if_unchanged(
+            &nfc_file_rel,
+            &rel("Résumé/temp_moved.txt"),
+            &ExpectedEntryState::from_entry(&cold_overwritten.entry),
+            &ExpectedEntryState::absent(),
+        )
+        .await
+        .expect("cold move of NFD file succeeds");
+    assert_eq!(cold_moved.file_id, cold_overwritten.entry.file_id);
+    // Restore NFD raw filename for the warm-cache lifecycle checks below.
+    fs::rename(
+        nfd_dir_disk.join("temp_moved.txt"),
+        nfd_dir_disk.join(nfd_file),
+    )
+    .unwrap();
+
+    // `create_dir_all` reuses existing NFD parent instead of creating a colliding NFC sibling dir.
+    cold_ep2
+        .create_dir_all(&rel("Résumé/sub"))
+        .await
+        .expect("create_dir_all reuses existing NFD dir");
+    let root_names = raw_dir_basenames(dir.path());
+    assert_eq!(
+        root_names
+            .iter()
+            .filter(|n| n.to_string_lossy().starts_with('R'))
+            .count(),
+        1,
+        "create_dir_all must NOT create duplicate NFC+NFD sibling directories: {root_names:?}"
+    );
+    assert!(nfd_dir_disk.join("sub").is_dir());
+
+    // Newly created file inside NFD dir uses canonical NFC filename inside parent's raw NFD dir.
+    let created_nfc = cold_ep2
+        .write_stream(
+            "op-create-nfc",
+            &rel("Résumé/Créé.txt"),
+            7,
+            1_700_000_015_000,
+            stream_of(b"new-nfc"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::VerifyReadBack,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::with_hash(compute_bytes_hash(b"new-nfc", HashAlgorithm::Blake3)),
+        )
+        .await
+        .expect("create NFC file inside NFD parent dir");
+    assert!(
+        raw_dir_basenames(&nfd_dir_disk)
+            .iter()
+            .any(|n| n.as_os_str() == OsStr::new("Créé.txt")),
+        "new file inside NFD dir must be created with canonical NFC basename"
+    );
+    assert!(
+        !cold_ep2
+            .raw_name_exceptions_snapshot()
+            .contains_key(&rel("Résumé/Créé.txt")),
+        "canonical NFC file must NOT be inserted into sparse raw_name_exceptions"
+    );
+
+    // --- 2. Warm-cache scan, in-place overwrite (no duplicate siblings), move, & delete ---
+    let warm_ep = LocalEndpoint::new("warm", dir.path())
+        .unwrap()
+        .with_job_id("nfcjob03");
+    let ScanResult::Full { snapshot, .. } = warm_ep.scan(None).await.expect("warm scan succeeds")
+    else {
+        panic!("expected Full scan");
+    };
+    assert!(snapshot.issues.is_empty(), "issues: {:?}", snapshot.issues);
+    assert!(snapshot.entries.contains_key(&nfc_dir_rel));
+    assert!(snapshot.entries.contains_key(&nfc_file_rel));
+    assert!(snapshot.entries.contains_key(&nfc_target_rel));
+    assert!(snapshot.entries.contains_key(&rel("Résumé/Créé.txt")));
+    assert!(snapshot.entries.contains_key(&rel("plain.txt")));
+    assert!(snapshot.entries.contains_key(&rel(nfc_unicode)));
+
+    let warm_exc = warm_ep.raw_name_exceptions_snapshot();
+    assert_eq!(
+        warm_exc.len(),
+        3,
+        "sparse cache must contain ONLY the 3 NFD entries (Résumé, Café.txt, Naïve.txt), got {warm_exc:?}"
+    );
+    assert!(!warm_exc.contains_key(&rel("plain.txt")));
+    assert!(!warm_exc.contains_key(&rel(nfc_unicode)));
+    assert!(!warm_exc.contains_key(&rel("Résumé/Créé.txt")));
+
+    // In-place overwrite via write_stream (also testing compute_temp_hash inside NFD dir)
+    // MUST replace the existing raw NFD file atomically without leaving duplicate NFC+NFD siblings.
+    let v2 = b"v2-nfd-overwritten";
+    let v2_hash = compute_bytes_hash(v2, HashAlgorithm::Blake3);
+    let ep_hook = warm_ep.clone();
+    let v2_hash_for_hook = v2_hash.clone();
+    let overwritten = warm_ep
+        .write_stream(
+            "op-overwrite-nfd",
+            &nfc_file_rel,
+            v2.len() as u64,
+            1_700_000_020_000,
+            stream_of(v2),
+            Some(&ExpectedEntryState::from_entry(
+                &snapshot.entries[&nfc_file_rel],
+            )),
+            VerifyPolicy::VerifyReadBack,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::new(move || async move {
+                let tmp_h = ep_hook
+                    .compute_temp_hash(
+                        "op-overwrite-nfd",
+                        &rel("Résumé/Café.txt"),
+                        HashAlgorithm::Blake3,
+                    )
+                    .await
+                    .expect("compute_temp_hash inside NFD directory succeeds");
+                assert_eq!(tmp_h, v2_hash_for_hook);
+                Ok(Some(v2_hash_for_hook))
+            }),
+        )
+        .await
+        .expect("in-place overwrite of NFD file succeeds");
+    assert_eq!(overwritten.verified_hash, Some(v2_hash));
+    assert_eq!(fs::read(nfd_dir_disk.join(nfd_file)).unwrap(), v2);
+
+    let names_after_overwrite = raw_dir_basenames(&nfd_dir_disk);
+    assert_eq!(
+        names_after_overwrite
+            .iter()
+            .filter(|n| n.to_string_lossy().starts_with("Caf"))
+            .count(),
+        1,
+        "overwrite MUST NOT leave duplicate NFC+NFD siblings: {names_after_overwrite:?}"
+    );
+    assert!(
+        names_after_overwrite
+            .iter()
+            .any(|n| n.as_os_str() == OsStr::new(nfd_file)),
+        "in-place overwrite replaces existing raw NFD path: {names_after_overwrite:?}"
+    );
+
+    // Move onto existing NFD target with absent() MUST fail closed with PreconditionFailed.
+    let move_clobber_err = warm_ep
+        .move_entry_if_unchanged(
+            &rel("Résumé/Créé.txt"),
+            &nfc_target_rel,
+            &ExpectedEntryState::from_entry(&created_nfc.entry),
+            &ExpectedEntryState::absent(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        move_clobber_err,
+        StorageError::PreconditionFailed { .. }
+    ));
+
+    // Move replacing existing NFD target replaces it in-place (no duplicate NFC+NFD siblings).
+    let moved_over_nfd = warm_ep
+        .move_entry_if_unchanged(
+            &rel("Résumé/Créé.txt"),
+            &nfc_target_rel,
+            &ExpectedEntryState::from_entry(&created_nfc.entry),
+            &ExpectedEntryState::from_entry(&snapshot.entries[&nfc_target_rel]),
+        )
+        .await
+        .expect("move replacing NFD target succeeds");
+    assert_eq!(moved_over_nfd.file_id, created_nfc.entry.file_id);
+    assert_eq!(fs::read(nfd_dir_disk.join(nfd_target)).unwrap(), b"new-nfc");
+    assert_eq!(
+        raw_dir_basenames(&nfd_dir_disk)
+            .iter()
+            .filter(|n| n.to_string_lossy().starts_with("Na"))
+            .count(),
+        1
+    );
+
+    // Move NFD source file to new canonical NFC name inside NFD dir.
+    let moved = warm_ep
+        .move_entry_if_unchanged(
+            &nfc_file_rel,
+            &rel("Résumé/final.txt"),
+            &ExpectedEntryState::from_entry(&overwritten.entry),
+            &ExpectedEntryState::absent(),
+        )
+        .await
+        .expect("move NFD file succeeds");
+    assert_eq!(moved.file_id, overwritten.entry.file_id);
+    assert!(warm_ep.stat(&nfc_file_rel).await.unwrap().is_none());
+    assert!(
+        !warm_ep
+            .raw_name_exceptions_snapshot()
+            .contains_key(&nfc_file_rel),
+        "moved NFD source must be evicted from sparse cache"
+    );
+
+    // Delete NFD file from a cold (pre-scan) endpoint AND delete remaining entries + NFD dir.
+    let cold_del_ep = LocalEndpoint::new("cold_del", dir.path()).unwrap();
+    cold_del_ep
+        .delete_entry_if_unchanged(
+            &nfc_target_rel,
+            &ExpectedEntryState::from_entry(&moved_over_nfd),
+        )
+        .await
+        .expect("cold delete of NFD file succeeds");
+    assert!(cold_del_ep.stat(&nfc_target_rel).await.unwrap().is_none());
+    assert!(
+        !cold_del_ep
+            .raw_name_exceptions_snapshot()
+            .contains_key(&nfc_target_rel)
+    );
+
+    warm_ep
+        .delete_entry_if_unchanged(
+            &rel("Résumé/final.txt"),
+            &ExpectedEntryState::from_entry(&moved),
+        )
+        .await
+        .unwrap();
+    let sub_entry = warm_ep.stat(&rel("Résumé/sub")).await.unwrap().unwrap();
+    warm_ep
+        .delete_entry_if_unchanged(
+            &rel("Résumé/sub"),
+            &ExpectedEntryState::from_entry(&sub_entry),
+        )
+        .await
+        .unwrap();
+    let dir_entry = warm_ep.stat(&nfc_dir_rel).await.unwrap().unwrap();
+    warm_ep
+        .delete_entry_if_unchanged(&nfc_dir_rel, &ExpectedEntryState::from_entry(&dir_entry))
+        .await
+        .expect("delete empty NFD dir succeeds");
+    assert!(warm_ep.stat(&nfc_dir_rel).await.unwrap().is_none());
+    assert!(warm_ep.raw_name_exceptions_snapshot().is_empty());
+}
+
+// ============================================================================
+// 12. Step 3c: Real-FS >1 NFC-Equivalent Siblings Fail-Closed (ext4 & NTFS)
+// ============================================================================
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn real_fs_nfc_collision_emits_scan_issue_and_fails_closed_on_all_direct_ops() {
+    let dir = TempDir::new("nfc_collision");
+    let sub = dir.path().join("sub");
+    fs::create_dir_all(&sub).unwrap();
+
+    // 1. NFC/NFD pair: Café.txt vs Cafe\u{0301}.txt
+    let composed_cafe = "Café.txt";
+    let decomposed_cafe = "Cafe\u{0301}.txt";
+    fs::write(sub.join(composed_cafe), b"nfc-cafe").unwrap();
+    fs::write(sub.join(decomposed_cafe), b"nfd-cafe").unwrap();
+
+    // 2. Kelvin sign vs ASCII K: K.txt (U+212A) vs K.txt
+    let kelvin = "\u{212A}.txt";
+    let ascii_k = "K.txt";
+    fs::write(dir.path().join(kelvin), b"kelvin").unwrap();
+    fs::write(dir.path().join(ascii_k), b"ascii-k").unwrap();
+
+    // 3. Angstrom sign vs Å: Å.txt (U+212B) vs Å.txt (U+00C5)
+    let angstrom = "\u{212B}.txt";
+    let a_ring = "\u{00C5}.txt";
+    fs::write(dir.path().join(angstrom), b"angstrom").unwrap();
+    fs::write(dir.path().join(a_ring), b"a-ring").unwrap();
+
+    // 4. Colliding parent directories: Dup_é/ vs Dup_e\u{0301}/
+    fs::create_dir_all(dir.path().join("Dup_é")).unwrap();
+    fs::create_dir_all(dir.path().join("Dup_e\u{0301}")).unwrap();
+    fs::write(dir.path().join("Dup_é/child.txt"), b"c1").unwrap();
+    fs::write(dir.path().join("Dup_e\u{0301}/child.txt"), b"c2").unwrap();
+
+    // 5. Healthy non-colliding sibling
+    fs::write(dir.path().join("healthy.txt"), b"ok").unwrap();
+
+    // Confirm real host filesystem actually holds both siblings distinctly (must not silently collapse).
+    assert_eq!(
+        raw_dir_basenames(&sub).len(),
+        2,
+        "host ext4/NTFS must store NFC and NFD Café.txt as 2 distinct siblings"
+    );
+
+    let ep = LocalEndpoint::new("col", dir.path())
+        .unwrap()
+        .with_job_id("coljob01");
+    let ScanResult::Full { snapshot, .. } = ep.scan(None).await.expect("scan succeeds") else {
+        panic!("expected Full scan");
+    };
+
+    // Healthy entry is scanned; ALL colliding entries (and colliding dir children) are omitted.
+    assert!(snapshot.entries.contains_key(&rel("healthy.txt")));
+    assert!(!snapshot.entries.contains_key(&rel("sub/Café.txt")));
+    assert!(!snapshot.entries.contains_key(&rel("K.txt")));
+    assert!(!snapshot.entries.contains_key(&rel("Å.txt")));
+    assert!(!snapshot.entries.contains_key(&rel("Dup_é")));
+    assert!(!snapshot.entries.contains_key(&rel("Dup_é/child.txt")));
+
+    for expected_path in [
+        rel("sub/Café.txt"),
+        rel("K.txt"),
+        rel("Å.txt"),
+        rel("Dup_é"),
+    ] {
+        assert!(
+            snapshot.issues.iter().any(|issue| matches!(
+                issue,
+                ScanIssue::NormalizationCollision { normalized_path, raw_names }
+                    if normalized_path == &expected_path && raw_names.len() == 2
+            )),
+            "expected NormalizationCollision for '{expected_path}', got {:?}",
+            snapshot.issues
+        );
+    }
+
+    // Verify ALL direct operations fail closed on BOTH warm (post-scan) AND cold (pre-scan) endpoints.
+    let cold_ep = LocalEndpoint::new("col_cold", dir.path())
+        .unwrap()
+        .with_job_id("coljob02");
+    let healthy_entry = ep.stat(&rel("healthy.txt")).await.unwrap().unwrap();
+    let healthy_exp = ExpectedEntryState::from_entry(&healthy_entry);
+
+    for target_ep in [&ep, &cold_ep] {
+        for colliding in [
+            rel("sub/Café.txt"),
+            rel("K.txt"),
+            rel("Å.txt"),
+            rel("Dup_é/child.txt"),
+        ] {
+            assert!(
+                matches!(
+                    target_ep.stat(&colliding).await,
+                    Err(StorageError::Permanent(_))
+                ),
+                "stat('{colliding}') must fail closed"
+            );
+            assert!(
+                matches!(
+                    target_ep.read_stream(&colliding, 0).await,
+                    Err(StorageError::Permanent(_))
+                ),
+                "read_stream('{colliding}') must fail closed"
+            );
+            assert!(
+                matches!(
+                    target_ep
+                        .compute_hash(&colliding, HashAlgorithm::Blake3)
+                        .await,
+                    Err(StorageError::Permanent(_))
+                ),
+                "compute_hash('{colliding}') must fail closed"
+            );
+            assert!(
+                matches!(
+                    target_ep
+                        .write_stream(
+                            "op-col-none",
+                            &colliding,
+                            1,
+                            1_700_000_000_000,
+                            stream_of(b"x"),
+                            None,
+                            VerifyPolicy::SizeOnly,
+                            None,
+                            CheckpointCallback::noop(),
+                            PreCommitHook::noop(),
+                        )
+                        .await,
+                    Err(StorageError::Permanent(_))
+                ),
+                "write_stream('{colliding}', None) must fail closed"
+            );
+            assert!(
+                matches!(
+                    target_ep
+                        .write_stream(
+                            "op-col-abs",
+                            &colliding,
+                            1,
+                            1_700_000_000_000,
+                            stream_of(b"x"),
+                            Some(&ExpectedEntryState::absent()),
+                            VerifyPolicy::SizeOnly,
+                            None,
+                            CheckpointCallback::noop(),
+                            PreCommitHook::noop(),
+                        )
+                        .await,
+                    Err(StorageError::Permanent(_))
+                ),
+                "write_stream('{colliding}', absent) must fail closed"
+            );
+            assert!(
+                matches!(
+                    target_ep
+                        .move_entry_if_unchanged(
+                            &colliding,
+                            &rel("moved.txt"),
+                            &ExpectedEntryState::absent(),
+                            &ExpectedEntryState::absent(),
+                        )
+                        .await,
+                    Err(StorageError::Permanent(_))
+                ),
+                "move from '{colliding}' must fail closed"
+            );
+            assert!(
+                matches!(
+                    target_ep
+                        .move_entry_if_unchanged(
+                            &rel("healthy.txt"),
+                            &colliding,
+                            &healthy_exp,
+                            &ExpectedEntryState::absent(),
+                        )
+                        .await,
+                    Err(StorageError::Permanent(_))
+                ),
+                "move into '{colliding}' must fail closed"
+            );
+            assert!(
+                matches!(
+                    target_ep
+                        .delete_entry_if_unchanged(&colliding, &ExpectedEntryState::absent())
+                        .await,
+                    Err(StorageError::Permanent(_))
+                ),
+                "delete '{colliding}' must fail closed"
+            );
+            assert!(
+                matches!(
+                    target_ep.create_dir_all(&colliding).await,
+                    Err(StorageError::Permanent(_))
+                ),
+                "create_dir_all('{colliding}') must fail closed"
+            );
+            assert!(
+                matches!(
+                    target_ep
+                        .create_symlink(&colliding, "healthy.txt", &ExpectedEntryState::absent())
+                        .await,
+                    Err(StorageError::Permanent(_))
+                ),
+                "create_symlink('{colliding}') must fail closed"
+            );
+        }
+    }
+
+    // All colliding files on disk must remain completely untouched after every rejected op.
+    assert_eq!(fs::read(sub.join(composed_cafe)).unwrap(), b"nfc-cafe");
+    assert_eq!(fs::read(sub.join(decomposed_cafe)).unwrap(), b"nfd-cafe");
+    assert_eq!(fs::read(dir.path().join(kelvin)).unwrap(), b"kelvin");
+    assert_eq!(fs::read(dir.path().join(ascii_k)).unwrap(), b"ascii-k");
+    assert_eq!(fs::read(dir.path().join(angstrom)).unwrap(), b"angstrom");
+    assert_eq!(fs::read(dir.path().join(a_ring)).unwrap(), b"a-ring");
+    assert_eq!(fs::read(dir.path().join("healthy.txt")).unwrap(), b"ok");
+}
+
+// ============================================================================
+// 13. Step 3c: Windows NTFS (and Case-Insensitive FS) Anti-Aliasing Guard
+// ============================================================================
+
+#[cfg(any(windows, target_os = "macos"))]
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn case_insensitive_fs_anti_aliasing_rejects_case_alias_and_protects_vacant_slots() {
+    let dir = TempDir::new("case_alias");
+    fs::write(dir.path().join("CAFÉ.txt"), b"upper-cafe").unwrap();
+    fs::create_dir_all(dir.path().join("DOCS")).unwrap();
+    fs::write(dir.path().join("DOCS/README.txt"), b"upper-readme").unwrap();
+    fs::write(dir.path().join("other.txt"), b"other").unwrap();
+
+    let ep = LocalEndpoint::new("case_fs", dir.path())
+        .unwrap()
+        .with_job_id("casejob1");
+    assert!(
+        !ep.capabilities().is_case_sensitive(),
+        "Windows NTFS and default macOS APFS must report case-insensitive capabilities"
+    );
+
+    // 1. Exact-case lookups succeed.
+    let upper_cafe = ep
+        .stat(&rel("CAFÉ.txt"))
+        .await
+        .unwrap()
+        .expect("exact CAFÉ.txt exists");
+    let upper_readme = ep
+        .stat(&rel("DOCS/README.txt"))
+        .await
+        .unwrap()
+        .expect("exact DOCS/README.txt exists");
+    let other_entry = ep.stat(&rel("other.txt")).await.unwrap().unwrap();
+
+    // 2. Case-only aliases MUST NOT satisfy stat, read_stream, compute_hash, or delete!
+    //    Tests both non-ASCII (read_dir path) and pure-ASCII (FindFirstFileW fast path on Windows),
+    //    on both files AND ancestor directories.
+    for alias in [
+        rel("Café.txt"),
+        rel("DOCS/readme.txt"),
+        rel("docs/README.txt"),
+        rel("docs/readme.txt"),
+    ] {
+        assert!(
+            ep.stat(&alias).await.unwrap().is_none(),
+            "case-only alias '{alias}' MUST NOT satisfy stat()"
+        );
+        assert!(
+            ep.read_stream(&alias, 0).await.is_err(),
+            "case-only alias '{alias}' MUST NOT satisfy read_stream()"
+        );
+        assert!(
+            ep.compute_hash(&alias, HashAlgorithm::Blake3)
+                .await
+                .is_err(),
+            "case-only alias '{alias}' MUST NOT satisfy compute_hash()"
+        );
+    }
+
+    let del_cafe_err = ep
+        .delete_entry_if_unchanged(
+            &rel("Café.txt"),
+            &ExpectedEntryState::from_entry(&upper_cafe),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        del_cafe_err,
+        StorageError::PreconditionFailed { .. }
+    ));
+    assert_eq!(
+        fs::read(dir.path().join("CAFÉ.txt")).unwrap(),
+        b"upper-cafe"
+    );
+
+    let del_readme_err = ep
+        .delete_entry_if_unchanged(
+            &rel("DOCS/readme.txt"),
+            &ExpectedEntryState::from_entry(&upper_readme),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        del_readme_err,
+        StorageError::PreconditionFailed { .. }
+    ));
+    assert_eq!(
+        fs::read(dir.path().join("DOCS/README.txt")).unwrap(),
+        b"upper-readme"
+    );
+
+    // 3. Vacant-slot mutations (`expected_target.exists == false` or `None`) MUST fail closed
+    //    with PreconditionFailed when a case-colliding sibling exists.
+    for expected in [Some(ExpectedEntryState::absent()), None] {
+        let write_cafe_err = ep
+            .write_stream(
+                "op-case-cafe",
+                &rel("Café.txt"),
+                5,
+                1_700_000_000_000,
+                stream_of(b"lower"),
+                expected.as_ref(),
+                VerifyPolicy::StreamHash,
+                None,
+                CheckpointCallback::noop(),
+                PreCommitHook::noop(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(write_cafe_err, StorageError::PreconditionFailed { .. }),
+            "write_stream('Café.txt') with case-colliding CAFÉ.txt must fail with PreconditionFailed, got {write_cafe_err:?}"
+        );
+        assert_eq!(
+            fs::read(dir.path().join("CAFÉ.txt")).unwrap(),
+            b"upper-cafe"
+        );
+    }
+
+    let write_readme_err = ep
+        .write_stream(
+            "op-case-readme",
+            &rel("DOCS/readme.txt"),
+            5,
+            1_700_000_000_000,
+            stream_of(b"lower"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        write_readme_err,
+        StorageError::PreconditionFailed { .. }
+    ));
+    assert_eq!(
+        fs::read(dir.path().join("DOCS/README.txt")).unwrap(),
+        b"upper-readme"
+    );
+
+    // create_dir_all with case-colliding dir sibling fails closed with PreconditionFailed.
+    let mkdir_err = ep.create_dir_all(&rel("docs")).await.unwrap_err();
+    assert!(matches!(mkdir_err, StorageError::PreconditionFailed { .. }));
+
+    // Moving another file onto a case-colliding vacant slot fails closed with PreconditionFailed.
+    let move_col_err = ep
+        .move_entry_if_unchanged(
+            &rel("other.txt"),
+            &rel("Café.txt"),
+            &ExpectedEntryState::from_entry(&other_entry),
+            &ExpectedEntryState::absent(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        move_col_err,
+        StorageError::PreconditionFailed { .. }
+    ));
+    assert_eq!(
+        fs::read(dir.path().join("CAFÉ.txt")).unwrap(),
+        b"upper-cafe"
+    );
+    assert_eq!(fs::read(dir.path().join("other.txt")).unwrap(), b"other");
+
+    // Direct case-only rename on !supports_case_only_rename returns Unsupported.
+    let case_move_err = ep
+        .move_entry_if_unchanged(
+            &rel("CAFÉ.txt"),
+            &rel("Café.txt"),
+            &ExpectedEntryState::from_entry(&upper_cafe),
+            &ExpectedEntryState::absent(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(case_move_err, StorageError::Unsupported { .. }));
+
+    // I6 on real Windows NTFS (`UnicodeSimple`): Straße.txt and STRASSE.txt MUST NOT falsely collide.
+    #[cfg(windows)]
+    {
+        fs::write(dir.path().join("Straße.txt"), b"eszett").unwrap();
+        ep.write_stream(
+            "op-strasse",
+            &rel("STRASSE.txt"),
+            7,
+            1_700_000_000_000,
+            stream_of(b"strasse"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .expect("Windows NTFS UnicodeSimple must allow Straße.txt and STRASSE.txt to coexist");
+        assert_eq!(fs::read(dir.path().join("Straße.txt")).unwrap(), b"eszett");
+        assert_eq!(
+            fs::read(dir.path().join("STRASSE.txt")).unwrap(),
+            b"strasse"
+        );
+    }
+}
+
+// ============================================================================
+// 14. Step 3c: External Rename Race Caught by Post-Resolve file_id Precondition
+// ============================================================================
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn external_rename_race_caught_by_post_resolve_file_id_precondition() {
+    use std::time::Duration;
+
+    let dir = TempDir::new("ext_rename_race");
+    let nfd = "Cafe\u{0301}.txt";
+    let nfc_rel = rel("Café.txt");
+    let nfd_disk = dir.path().join(nfd);
+
+    let initial_mtime_ms: u64 = 1_700_000_123_000;
+    {
+        let f = fs::File::create(&nfd_disk).unwrap();
+        std::io::Write::write_all(&mut &f, b"v1-bytes").unwrap();
+        f.set_modified(UNIX_EPOCH + Duration::from_millis(initial_mtime_ms))
+            .unwrap();
+    }
+
+    let ep = LocalEndpoint::new("race", dir.path())
+        .unwrap()
+        .with_job_id("racejob1");
+    let ScanResult::Full { snapshot, .. } = ep.scan(None).await.unwrap() else {
+        panic!("expected Full scan");
+    };
+    let scanned = snapshot.entries[&nfc_rel].clone();
+    assert!(
+        scanned.file_id.is_some(),
+        "real ext4/NTFS/APFS must emit stable file_id for race verification"
+    );
+    assert!(
+        ep.raw_name_exceptions_snapshot().contains_key(&nfc_rel),
+        "scan must warm sparse cache for NFD entry"
+    );
+    let expected_v1 = ExpectedEntryState::from_entry(&scanned);
+
+    // Race A: External process renames original NFD file away (keeping its inode/FileId occupied)
+    // and creates a brand-new file at the same NFD name with IDENTICAL size and IDENTICAL mtime_ms
+    // so ONLY `file_id` differs.
+    fs::rename(&nfd_disk, dir.path().join("archived_original.txt")).unwrap();
+    {
+        let f = fs::File::create(&nfd_disk).unwrap();
+        std::io::Write::write_all(&mut &f, b"v2-bytes").unwrap();
+        f.set_modified(UNIX_EPOCH + Duration::from_millis(initial_mtime_ms))
+            .unwrap();
+    }
+
+    let after_replace = ep.stat(&nfc_rel).await.unwrap().unwrap();
+    assert_eq!(after_replace.size, scanned.size);
+    assert_eq!(after_replace.mtime_ms, scanned.mtime_ms);
+    assert_ne!(
+        after_replace.file_id, scanned.file_id,
+        "replacement file must have a distinct OS file_id"
+    );
+
+    // Every conditional mutation MUST fail cleanly with PreconditionFailed via file_id check.
+    let write_err = ep
+        .write_stream(
+            "op-race-write",
+            &nfc_rel,
+            8,
+            1_700_000_200_000,
+            stream_of(b"clobber!"),
+            Some(&expected_v1),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(write_err, StorageError::PreconditionFailed { .. }));
+
+    let move_err = ep
+        .move_entry_if_unchanged(
+            &nfc_rel,
+            &rel("moved.txt"),
+            &expected_v1,
+            &ExpectedEntryState::absent(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(move_err, StorageError::PreconditionFailed { .. }));
+
+    let del_err = ep
+        .delete_entry_if_unchanged(&nfc_rel, &expected_v1)
+        .await
+        .unwrap_err();
+    assert!(matches!(del_err, StorageError::PreconditionFailed { .. }));
+
+    // Replacement file must remain completely untouched.
+    assert_eq!(fs::read(&nfd_disk).unwrap(), b"v2-bytes");
+
+    // Race B: External rename away leaving the slot vacant fails conditional ops and evicts cache.
+    let expected_v2 = ExpectedEntryState::from_entry(&after_replace);
+    fs::rename(&nfd_disk, dir.path().join("moved_elsewhere.txt")).unwrap();
+
+    let del_gone_err = ep
+        .delete_entry_if_unchanged(&nfc_rel, &expected_v2)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        del_gone_err,
+        StorageError::PreconditionFailed { .. }
+    ));
+    assert!(ep.stat(&nfc_rel).await.unwrap().is_none());
+    assert!(
+        !ep.raw_name_exceptions_snapshot().contains_key(&nfc_rel),
+        "stale exception-map entry must be evicted after external rename away"
+    );
+
+    // Race C (ext4 & NTFS): Stale-cache fallback when an NFD file is externally renamed in-place
+    // to canonical NFC (`Cafe\u{0301}.txt` -> `Café.txt`), AND when replaced by a new NFC file
+    // with the same size/mtime but a different `file_id`.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let decomposed_naive_disk = dir.path().join("Nai\u{0308}ve.txt");
+        let composed_naive_disk = dir.path().join("Naïve.txt");
+        let stale_rel = rel("Naïve.txt");
+        {
+            let f = fs::File::create(&decomposed_naive_disk).unwrap();
+            std::io::Write::write_all(&mut &f, b"stale-v1").unwrap();
+            f.set_modified(UNIX_EPOCH + Duration::from_millis(initial_mtime_ms))
+                .unwrap();
+        }
+        let ScanResult::Full {
+            snapshot: stale_snap,
+            ..
+        } = ep.scan(None).await.unwrap()
+        else {
+            panic!("expected Full scan");
+        };
+        let stale_entry = stale_snap.entries[&stale_rel].clone();
+        assert!(
+            ep.raw_name_exceptions_snapshot().contains_key(&stale_rel),
+            "scan must warm NFD exception for Naïve.txt"
+        );
+
+        // External in-place NFD -> NFC rename (same file_id): resolver recovers via stale-cache
+        // fallback and evicts the stale NFD exception since raw == NFC now.
+        fs::rename(&decomposed_naive_disk, &composed_naive_disk).unwrap();
+        let recovered = ep
+            .stat(&stale_rel)
+            .await
+            .expect("stale-cache fallback succeeds")
+            .expect("renamed NFC file must be found");
+        assert_eq!(recovered.file_id, stale_entry.file_id);
+        assert!(
+            !ep.raw_name_exceptions_snapshot().contains_key(&stale_rel),
+            "stale NFD exception must be evicted after fallback discovers canonical NFC file"
+        );
+
+        // Now warm NFD exception again, then externally rename away and place a DIFFERENT NFC file
+        // with identical size & mtime: fallback must discover it AND file_id check must fail closed.
+        fs::rename(&composed_naive_disk, &decomposed_naive_disk).unwrap();
+        let ScanResult::Full {
+            snapshot: rewarm_snap,
+            ..
+        } = ep.scan(None).await.unwrap()
+        else {
+            panic!("expected Full scan");
+        };
+        let rewarm_entry = rewarm_snap.entries[&stale_rel].clone();
+        assert!(ep.raw_name_exceptions_snapshot().contains_key(&stale_rel));
+
+        fs::rename(
+            &decomposed_naive_disk,
+            dir.path().join("kept_old_naive.txt"),
+        )
+        .unwrap();
+        {
+            let f = fs::File::create(&composed_naive_disk).unwrap();
+            std::io::Write::write_all(&mut &f, b"stale-v2").unwrap();
+            f.set_modified(UNIX_EPOCH + Duration::from_millis(initial_mtime_ms))
+                .unwrap();
+        }
+        let stale_race_err = ep
+            .delete_entry_if_unchanged(&stale_rel, &ExpectedEntryState::from_entry(&rewarm_entry))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            stale_race_err,
+            StorageError::PreconditionFailed { .. }
+        ));
+        assert_eq!(fs::read(&composed_naive_disk).unwrap(), b"stale-v2");
+        assert!(
+            !ep.raw_name_exceptions_snapshot().contains_key(&stale_rel),
+            "stale NFD exception must be evicted after fallback finds replacement NFC file"
+        );
+    }
+
+    // Directory move preserves warm NFD descendant resolution via `remap_moved_subtree`.
+    let nfd_parent_disk = dir.path().join("Re\u{0301}sume\u{0301}");
+    fs::create_dir_all(&nfd_parent_disk).unwrap();
+    fs::write(
+        nfd_parent_disk.join("Cafe\u{0301}.txt"),
+        b"inside-moved-dir",
+    )
+    .unwrap();
+    let ScanResult::Full {
+        snapshot: dir_snap, ..
+    } = ep.scan(None).await.unwrap()
+    else {
+        panic!("expected Full scan");
+    };
+    let dir_entry = dir_snap.entries[&rel("Résumé")].clone();
+    assert!(
+        ep.raw_name_exceptions_snapshot()
+            .contains_key(&rel("Résumé/Café.txt"))
+    );
+    let moved_dir = ep
+        .move_entry_if_unchanged(
+            &rel("Résumé"),
+            &rel("Archive"),
+            &ExpectedEntryState::from_entry(&dir_entry),
+            &ExpectedEntryState::absent(),
+        )
+        .await
+        .expect("moving NFD dir succeeds");
+    assert_eq!(moved_dir.file_id, dir_entry.file_id);
+    let exc_after_dir_move = ep.raw_name_exceptions_snapshot();
+    assert!(!exc_after_dir_move.contains_key(&rel("Résumé")));
+    assert!(!exc_after_dir_move.contains_key(&rel("Résumé/Café.txt")));
+    assert!(exc_after_dir_move.contains_key(&rel("Archive/Café.txt")));
+    let moved_child = ep
+        .stat(&rel("Archive/Café.txt"))
+        .await
+        .unwrap()
+        .expect("NFD child inside moved directory resolves cleanly");
+    assert_eq!(moved_child.size, b"inside-moved-dir".len() as u64);
+}
+
+// ============================================================================
+// 15. Step 3c: macOS APFS NFC Lookup & Preserved Raw Creation Names
+// ============================================================================
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_apfs_preserves_raw_creation_names_and_enforces_unicode_full_guards() {
+    use std::ffi::OsStr;
+
+    let dir = TempDir::new("apfs_nfc");
+    let nfd_dir = "Re\u{0301}sume\u{0301}";
+    let nfd_file = "Cafe\u{0301}.txt";
+    let nfc_file = "Éclair.txt";
+
+    fs::create_dir_all(dir.path().join(nfd_dir)).unwrap();
+    fs::write(dir.path().join(nfd_dir).join(nfd_file), b"apfs-nfd").unwrap();
+    fs::write(dir.path().join(nfc_file), b"apfs-nfc").unwrap();
+
+    // Verify real APFS preserved raw creation forms in directory listings.
+    assert!(
+        raw_dir_basenames(dir.path())
+            .iter()
+            .any(|n| n.as_os_str() == OsStr::new(nfd_dir))
+    );
+    assert!(
+        raw_dir_basenames(&dir.path().join(nfd_dir))
+            .iter()
+            .any(|n| n.as_os_str() == OsStr::new(nfd_file))
+    );
+    assert!(
+        raw_dir_basenames(dir.path())
+            .iter()
+            .any(|n| n.as_os_str() == OsStr::new(nfc_file))
+    );
+
+    let ep = LocalEndpoint::new("apfs", dir.path())
+        .unwrap()
+        .with_job_id("apfsjob1");
+    let ScanResult::Full { snapshot, .. } = ep.scan(None).await.unwrap() else {
+        panic!("expected Full scan");
+    };
+    assert!(snapshot.issues.is_empty());
+    assert!(snapshot.entries.contains_key(&rel("Résumé/Café.txt")));
+    assert!(snapshot.entries.contains_key(&rel("Éclair.txt")));
+
+    let exc = ep.raw_name_exceptions_snapshot();
+    assert_eq!(
+        exc.get(&rel("Résumé")).map(std::ffi::OsString::as_os_str),
+        Some(OsStr::new(nfd_dir))
+    );
+    assert_eq!(
+        exc.get(&rel("Résumé/Café.txt"))
+            .map(std::ffi::OsString::as_os_str),
+        Some(OsStr::new(nfd_file))
+    );
+    assert!(
+        !exc.contains_key(&rel("Éclair.txt")),
+        "NFC file preserved as NFC on APFS must not enter sparse exception map"
+    );
+
+    // Under APFS conservative `UnicodeFull`, Straße.txt and STRASSE.txt case-collide.
+    fs::write(dir.path().join("Straße.txt"), b"de").unwrap();
+    let ss_err = ep
+        .write_stream(
+            "op-apfs-ss",
+            &rel("STRASSE.txt"),
+            2,
+            1_700_000_000_000,
+            stream_of(b"ss"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(ss_err, StorageError::PreconditionFailed { .. }));
+}

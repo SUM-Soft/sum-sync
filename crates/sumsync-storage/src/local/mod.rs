@@ -13,10 +13,16 @@
 //! - Filesystem-specific `file_id` (mount-scoped POSIX `ino`, Windows NTFS `FileId`, `None` on `FAT32`/`exFAT`).
 //! - Symlink containment (`Skip` + `O_NOFOLLOW`, `Follow` root-contained + `(dev, ino)` cycle guard,
 //!   `PreserveIfSupported` + `create_symlink`).
+//! - NFC normalization-collision detection (`ScanIssue::NormalizationCollision` on POSIX and NTFS),
+//!   sparse `RelPath (NFC) -> raw OS basename` exception cache (`raw != NFC` only), case-insensitive
+//!   FS exact-basename anti-aliasing guard (`FindFirstFileW` / `read_dir`), fail-closed `> 1` sibling
+//!   resolution, post-resolve `file_id` verification, and no-duplicate-sibling overwrites.
 
 pub(crate) mod os;
+mod resolve;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, Metadata};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -54,6 +60,7 @@ pub struct LocalEndpoint {
     job8: String,
     symlink_policy: SymlinkPolicy,
     lock_retry: LockRetryConfig,
+    raw_name_exceptions: resolve::RawNameExceptions,
 }
 
 impl LocalEndpoint {
@@ -84,6 +91,7 @@ impl LocalEndpoint {
             job8: job_prefix("default0"),
             symlink_policy: SymlinkPolicy::Skip,
             lock_retry: LockRetryConfig::default(),
+            raw_name_exceptions: resolve::RawNameExceptions::new(),
         })
     }
 
@@ -147,6 +155,13 @@ impl LocalEndpoint {
     pub fn to_extended_path(path: &Path) -> PathBuf {
         os::to_extended_path(path)
     }
+
+    /// Returns a snapshot of the sparse `RelPath (NFC) -> raw OS basename` exception cache.
+    ///
+    /// Contains ONLY nodes whose raw on-disk basename differs from Unicode NFC (`raw != NFC`).
+    pub fn raw_name_exceptions_snapshot(&self) -> HashMap<RelPath, OsString> {
+        self.raw_name_exceptions.snapshot()
+    }
 }
 
 // ============================================================================
@@ -170,87 +185,15 @@ fn ensure_root_available(canonical_root: &Path) -> Result<(), StorageError> {
     }
 }
 
-fn join_rel_path(canonical_root: &Path, rel: &RelPath) -> Result<PathBuf, StorageError> {
-    let mut path = canonical_root.to_path_buf();
-    for seg in rel.segments() {
-        os::validate_host_segment(seg)?;
-        path.push(seg);
-    }
-    Ok(os::to_extended_path(&path))
-}
-
-fn temp_path_for(
-    canonical_root: &Path,
+fn temp_path_in_parent(
+    parent_dir: &Path,
     job8: &str,
     op_id: &str,
-    rel: &RelPath,
 ) -> Result<PathBuf, StorageError> {
     os::validate_host_segment(op_id)?;
-    let mut parent = canonical_root.to_path_buf();
-    if let Some(rel_parent) = rel.parent() {
-        for seg in rel_parent.segments() {
-            os::validate_host_segment(seg)?;
-            parent.push(seg);
-        }
-    }
-    parent.push(temp_file_name(job8, op_id));
-    Ok(os::to_extended_path(&parent))
-}
-
-/// Ensures no ancestor directory component of `rel` is a symlink/junction (used to prevent
-/// intermediate symlink traversal escapes on mutation and non-`Follow` operations).
-fn ensure_no_symlink_ancestors(canonical_root: &Path, rel: &RelPath) -> Result<(), StorageError> {
-    let mut cur = canonical_root.to_path_buf();
-    for anc_seg in rel.ancestors() {
-        let seg = anc_seg.file_name();
-        os::validate_host_segment(seg)?;
-        cur.push(seg);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if os::is_symlink_or_junction(&cur, &meta) {
-                    return Err(StorageError::PermissionDenied(format!(
-                        "refusing to traverse symlink/junction ancestor '{anc_seg}' for '{rel}'"
-                    )));
-                }
-            }
-            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                break;
-            }
-            Err(err) => return Err(os::map_io_error(&err, rel)),
-        }
-    }
-    Ok(())
-}
-
-/// Ensures the parent directory of `rel` exists, is a directory, and stays contained inside
-/// `canonical_root` (never following symlinks outside root).
-fn ensure_parent_dir_contained(
-    canonical_root: &Path,
-    rel: &RelPath,
-) -> Result<PathBuf, StorageError> {
-    ensure_no_symlink_ancestors(canonical_root, rel)?;
-    let parent_path = match rel.parent() {
-        Some(p) => join_rel_path(canonical_root, &p)?,
-        None => canonical_root.to_path_buf(),
-    };
-    let meta = fs::symlink_metadata(&parent_path).map_err(|err| {
-        if err.kind() == ErrorKind::NotFound {
-            StorageError::Permanent(format!("parent directory does not exist for '{rel}'"))
-        } else {
-            os::map_io_error(&err, rel)
-        }
-    })?;
-    if os::is_symlink_or_junction(&parent_path, &meta) {
-        return Err(StorageError::PermissionDenied(format!(
-            "refusing to mutate through symlink parent directory for '{rel}'"
-        )));
-    }
-    if !meta.is_dir() {
-        return Err(StorageError::Permanent(format!(
-            "parent path for '{rel}' is not a directory"
-        )));
-    }
-    Ok(parent_path)
+    Ok(os::to_extended_path(
+        &parent_dir.join(temp_file_name(job8, op_id)),
+    ))
 }
 
 fn read_symlink_target_string(path: &Path) -> Result<String, StorageError> {
@@ -324,112 +267,44 @@ fn build_file_entry(
     )))
 }
 
-fn lstat_entry_sync(
-    canonical_root: &Path,
-    path: &RelPath,
-    platform: &os::RootPlatformInfo,
-) -> Result<Option<(PathBuf, Metadata, FileEntry)>, StorageError> {
-    ensure_no_symlink_ancestors(canonical_root, path)?;
-    let full = join_rel_path(canonical_root, path)?;
-    let meta = match fs::symlink_metadata(&full) {
-        Ok(m) => m,
-        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            return Ok(None);
-        }
-        Err(err) => return Err(os::map_io_error(&err, path)),
-    };
-    let entry = build_file_entry(&full, path.clone(), &meta, false, platform)?;
-    Ok(Some((full, meta, entry)))
-}
-
-/// Walks ancestor components of `path` under `SymlinkPolicy::Follow`, canonicalizing any
-/// symlink/junction ancestor and enforcing strict containment inside `canonical_root` BEFORE
-/// accessing deeper components (preventing outside-root existence oracles and dangling-link leaks).
-///
-/// Returns `Ok(None)` if an ancestor is missing or is a regular file (so `path` cannot exist),
-/// or `Ok(Some((resolved_leaf_path, any_ancestor_symlink)))`.
-fn resolve_follow_leaf_path(
-    canonical_root: &Path,
-    path: &RelPath,
-) -> Result<Option<(PathBuf, bool)>, StorageError> {
-    let mut cur = canonical_root.to_path_buf();
-    let mut any_ancestor_symlink = false;
-
-    for anc in path.ancestors() {
-        let seg = anc.file_name();
-        os::validate_host_segment(seg)?;
-        cur.push(seg);
-        let cur_ext = os::to_extended_path(&cur);
-        match fs::symlink_metadata(&cur_ext) {
-            Ok(m) => {
-                if os::is_symlink_or_junction(&cur_ext, &m) {
-                    any_ancestor_symlink = true;
-                    match fs::canonicalize(&cur_ext) {
-                        Ok(canonical_anc) => {
-                            let canonical_anc = os::to_extended_path(&canonical_anc);
-                            if !canonical_anc.starts_with(canonical_root) {
-                                return Err(StorageError::PermissionDenied(format!(
-                                    "symlink ancestor '{anc}' for '{path}' escapes canonical sync root"
-                                )));
-                            }
-                            cur = canonical_anc;
-                        }
-                        Err(err)
-                            if matches!(
-                                err.kind(),
-                                ErrorKind::NotFound | ErrorKind::NotADirectory
-                            ) =>
-                        {
-                            return Ok(None);
-                        }
-                        Err(err) => return Err(os::map_io_error(&err, path)),
-                    }
-                } else if !m.is_dir() {
-                    return Ok(None);
-                }
-            }
-            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                return Ok(None);
-            }
-            Err(err) => return Err(os::map_io_error(&err, path)),
-        }
-    }
-
-    let leaf_seg = path.file_name();
-    os::validate_host_segment(leaf_seg)?;
-    cur.push(leaf_seg);
-    Ok(Some((os::to_extended_path(&cur), any_ancestor_symlink)))
-}
-
 fn stat_entry_sync(
     canonical_root: &Path,
     path: &RelPath,
     symlink_policy: SymlinkPolicy,
+    capabilities: &EndpointCapabilities,
+    cache: &resolve::RawNameExceptions,
     platform: &os::RootPlatformInfo,
 ) -> Result<Option<FileEntry>, StorageError> {
     ensure_root_available(canonical_root)?;
     if symlink_policy != SymlinkPolicy::Follow {
-        return lstat_entry_sync(canonical_root, path, platform).map(|opt| opt.map(|(_, _, e)| e));
+        let Some(resolved) =
+            resolve::resolve_existing_no_follow(canonical_root, path, capabilities, cache)?
+        else {
+            return Ok(None);
+        };
+        return build_file_entry(
+            &resolved.path,
+            path.clone(),
+            &resolved.meta,
+            false,
+            platform,
+        )
+        .map(Some);
     }
 
     // Under `SymlinkPolicy::Follow`, verify ancestor containment BEFORE touching the leaf.
-    let Some((full, any_ancestor_symlink)) = resolve_follow_leaf_path(canonical_root, path)? else {
+    let Some((leaf, any_ancestor_symlink)) =
+        resolve::resolve_follow_leaf(canonical_root, path, capabilities, cache)?
+    else {
         return Ok(None);
     };
-    let lmeta = match fs::symlink_metadata(&full) {
-        Ok(m) => m,
-        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-            return Ok(None);
-        }
-        Err(err) => return Err(os::map_io_error(&err, path)),
-    };
 
-    let is_leaf_symlink = os::is_symlink_or_junction(&full, &lmeta);
+    let is_leaf_symlink = os::is_symlink_or_junction(&leaf.path, &leaf.meta);
     if !is_leaf_symlink && !any_ancestor_symlink {
-        return build_file_entry(&full, path.clone(), &lmeta, false, platform).map(Some);
+        return build_file_entry(&leaf.path, path.clone(), &leaf.meta, false, platform).map(Some);
     }
 
-    match fs::canonicalize(&full) {
+    match fs::canonicalize(&leaf.path) {
         Ok(canonical_target) => {
             let canonical_target = os::to_extended_path(&canonical_target);
             if !canonical_target.starts_with(canonical_root) {
@@ -444,7 +319,7 @@ fn stat_entry_sync(
         Err(err) if err.kind() == ErrorKind::NotFound => {
             if is_leaf_symlink {
                 // Broken/dangling in-root symlink under `Follow`: report raw symlink so planner skips safely.
-                build_file_entry(&full, path.clone(), &lmeta, false, platform).map(Some)
+                build_file_entry(&leaf.path, path.clone(), &leaf.meta, false, platform).map(Some)
             } else {
                 // Regular file vanished between `symlink_metadata` and `canonicalize`.
                 Ok(None)
@@ -458,6 +333,8 @@ fn verify_expected_state(
     path: &RelPath,
     expected: &ExpectedEntryState,
     actual: Option<&FileEntry>,
+    case_collision_exists: bool,
+    capabilities: &EndpointCapabilities,
 ) -> Result<(), StorageError> {
     if !expected.exists {
         if let Some(existing) = actual {
@@ -467,6 +344,13 @@ fn verify_expected_state(
                     "expected entry to be absent, but {:?} exists",
                     existing.kind
                 ),
+            });
+        }
+        if !capabilities.is_case_sensitive() && case_collision_exists {
+            return Err(StorageError::PreconditionFailed {
+                path: path.clone(),
+                reason: "expected entry to be absent, but a case-colliding sibling exists"
+                    .to_owned(),
             });
         }
         return Ok(());
@@ -564,7 +448,7 @@ fn hash_file_sync(
     Ok(hasher.finalize())
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn scan_dir_recursive(
     canonical_root: &Path,
     dir_path: &Path,
@@ -573,6 +457,8 @@ fn scan_dir_recursive(
     platform: &os::RootPlatformInfo,
     active_dirs: &mut HashSet<os::DirIdentity>,
     snapshot: &mut EndpointSnapshot,
+    raw_exceptions: &mut HashMap<RelPath, OsString>,
+    known_collisions: &mut HashSet<RelPath>,
 ) -> Result<(), StorageError> {
     let read_dir = match fs::read_dir(dir_path) {
         Ok(rd) => rd,
@@ -677,6 +563,7 @@ fn scan_dir_recursive(
 
         if siblings.len() > 1 {
             let raw_names = siblings.into_iter().map(|(r, _, _)| r).collect();
+            known_collisions.insert(child_rel.clone());
             snapshot.issues.push(ScanIssue::NormalizationCollision {
                 normalized_path: child_rel,
                 raw_names,
@@ -684,7 +571,7 @@ fn scan_dir_recursive(
             continue;
         }
 
-        let (_, child_path, dir_entry_ft) = &siblings[0];
+        let (raw_name, child_path, dir_entry_ft) = &siblings[0];
         let child_path = os::to_extended_path(child_path);
 
         let lmeta = match fs::symlink_metadata(&child_path) {
@@ -709,11 +596,21 @@ fn scan_dir_recursive(
             Err(err) => return Err(os::map_io_error(&err, &child_rel)),
         };
 
+        let is_non_nfc = raw_name.as_str() != nfc_name.as_str();
         let is_sym = os::is_symlink_or_junction(&child_path, &lmeta);
         if is_sym {
             match symlink_policy {
                 SymlinkPolicy::Skip | SymlinkPolicy::PreserveIfSupported => {
-                    record_raw_symlink_or_issue(&child_path, child_rel, &lmeta, platform, snapshot);
+                    if record_raw_symlink_or_issue(
+                        &child_path,
+                        child_rel.clone(),
+                        &lmeta,
+                        platform,
+                        snapshot,
+                    ) && is_non_nfc
+                    {
+                        raw_exceptions.insert(child_rel, OsString::from(raw_name));
+                    }
                 }
                 SymlinkPolicy::Follow => {
                     match fs::canonicalize(&child_path) {
@@ -722,25 +619,31 @@ fn scan_dir_recursive(
                             if !canonical_target.starts_with(canonical_root) {
                                 // Containment guard: symlink escapes canonical sync root.
                                 // Never dereference or descend; emit raw Symlink for safe skip.
-                                record_raw_symlink_or_issue(
+                                if record_raw_symlink_or_issue(
                                     &child_path,
-                                    child_rel,
+                                    child_rel.clone(),
                                     &lmeta,
                                     platform,
                                     snapshot,
-                                );
+                                ) && is_non_nfc
+                                {
+                                    raw_exceptions.insert(child_rel, OsString::from(raw_name));
+                                }
                                 continue;
                             }
                             let tmeta = match fs::metadata(&canonical_target) {
                                 Ok(m) => m,
                                 Err(err) if err.kind() == ErrorKind::NotFound => {
-                                    record_raw_symlink_or_issue(
+                                    if record_raw_symlink_or_issue(
                                         &child_path,
-                                        child_rel,
+                                        child_rel.clone(),
                                         &lmeta,
                                         platform,
                                         snapshot,
-                                    );
+                                    ) && is_non_nfc
+                                    {
+                                        raw_exceptions.insert(child_rel, OsString::from(raw_name));
+                                    }
                                     continue;
                                 }
                                 Err(err) if err.kind() == ErrorKind::PermissionDenied => {
@@ -762,13 +665,16 @@ fn scan_dir_recursive(
                                 if active_dirs.contains(&dir_id) {
                                     // Cycle guard: ancestor `(dev, ino)` already active.
                                     // Emit raw Symlink and stop recursion.
-                                    record_raw_symlink_or_issue(
+                                    if record_raw_symlink_or_issue(
                                         &child_path,
-                                        child_rel,
+                                        child_rel.clone(),
                                         &lmeta,
                                         platform,
                                         snapshot,
-                                    );
+                                    ) && is_non_nfc
+                                    {
+                                        raw_exceptions.insert(child_rel, OsString::from(raw_name));
+                                    }
                                     continue;
                                 }
                                 let entry = build_file_entry(
@@ -778,6 +684,10 @@ fn scan_dir_recursive(
                                     true,
                                     platform,
                                 )?;
+                                if is_non_nfc {
+                                    raw_exceptions
+                                        .insert(child_rel.clone(), OsString::from(raw_name));
+                                }
                                 snapshot.entries.insert(child_rel.clone(), entry);
                                 active_dirs.insert(dir_id.clone());
                                 scan_dir_recursive(
@@ -788,6 +698,8 @@ fn scan_dir_recursive(
                                     platform,
                                     active_dirs,
                                     snapshot,
+                                    raw_exceptions,
+                                    known_collisions,
                                 )?;
                                 active_dirs.remove(&dir_id);
                             } else if tmeta.is_file() {
@@ -798,6 +710,10 @@ fn scan_dir_recursive(
                                     true,
                                     platform,
                                 )?;
+                                if is_non_nfc {
+                                    raw_exceptions
+                                        .insert(child_rel.clone(), OsString::from(raw_name));
+                                }
                                 snapshot.entries.insert(child_rel, entry);
                             } else {
                                 snapshot.issues.push(ScanIssue::InvalidLocalPath {
@@ -818,13 +734,16 @@ fn scan_dir_recursive(
                         }
                         Err(_) => {
                             // Broken/dangling symlink or ELOOP: emit raw Symlink for safe skip.
-                            record_raw_symlink_or_issue(
+                            if record_raw_symlink_or_issue(
                                 &child_path,
-                                child_rel,
+                                child_rel.clone(),
                                 &lmeta,
                                 platform,
                                 snapshot,
-                            );
+                            ) && is_non_nfc
+                            {
+                                raw_exceptions.insert(child_rel, OsString::from(raw_name));
+                            }
                         }
                     }
                 }
@@ -834,6 +753,9 @@ fn scan_dir_recursive(
 
         if lmeta.is_dir() {
             let entry = build_file_entry(&child_path, child_rel.clone(), &lmeta, false, platform)?;
+            if is_non_nfc {
+                raw_exceptions.insert(child_rel.clone(), OsString::from(raw_name));
+            }
             snapshot.entries.insert(child_rel.clone(), entry);
 
             let dir_id = os::dir_identity(&child_path, &lmeta, &child_path);
@@ -846,11 +768,16 @@ fn scan_dir_recursive(
                     platform,
                     active_dirs,
                     snapshot,
+                    raw_exceptions,
+                    known_collisions,
                 )?;
                 active_dirs.remove(&dir_id);
             }
         } else if lmeta.is_file() {
             let entry = build_file_entry(&child_path, child_rel.clone(), &lmeta, false, platform)?;
+            if is_non_nfc {
+                raw_exceptions.insert(child_rel.clone(), OsString::from(raw_name));
+            }
             snapshot.entries.insert(child_rel, entry);
         } else {
             snapshot.issues.push(ScanIssue::InvalidLocalPath {
@@ -869,10 +796,11 @@ fn record_raw_symlink_or_issue(
     lmeta: &Metadata,
     platform: &os::RootPlatformInfo,
     snapshot: &mut EndpointSnapshot,
-) {
+) -> bool {
     match build_file_entry(child_path, child_rel.clone(), lmeta, false, platform) {
         Ok(entry) => {
             snapshot.entries.insert(child_rel, entry);
+            true
         }
         Err(StorageError::PermissionDenied(message)) => {
             snapshot.issues.push(ScanIssue::PermissionDenied {
@@ -880,17 +808,19 @@ fn record_raw_symlink_or_issue(
                 is_directory: false,
                 message,
             });
+            false
         }
         Err(err) => {
             // If the symlink vanished concurrently between `symlink_metadata` and `read_link`,
             // skip it cleanly rather than emitting a blocking `InvalidLocalPath`.
             if fs::symlink_metadata(child_path).is_err_and(|e| e.kind() == ErrorKind::NotFound) {
-                return;
+                return false;
             }
             snapshot.issues.push(ScanIssue::InvalidLocalPath {
                 raw_path: child_rel.as_str().to_owned(),
                 reason: err.to_string(),
             });
+            false
         }
     }
 }
@@ -996,6 +926,7 @@ impl StorageEndpoint for LocalEndpoint {
         let canonical_root = self.canonical_root.clone();
         let symlink_policy = self.symlink_policy;
         let platform = self.platform.clone();
+        let cache = self.raw_name_exceptions.clone();
 
         let snapshot = run_blocking(move || {
             ensure_root_available(&canonical_root)?;
@@ -1007,6 +938,8 @@ impl StorageEndpoint for LocalEndpoint {
             active_dirs.insert(root_id);
 
             let mut snapshot = EndpointSnapshot::default();
+            let mut new_exceptions = HashMap::new();
+            let mut new_collisions = HashSet::new();
             scan_dir_recursive(
                 &canonical_root,
                 &canonical_root,
@@ -1015,7 +948,10 @@ impl StorageEndpoint for LocalEndpoint {
                 &platform,
                 &mut active_dirs,
                 &mut snapshot,
+                &mut new_exceptions,
+                &mut new_collisions,
             )?;
+            cache.replace_scan_state(new_exceptions, new_collisions);
             Ok(snapshot)
         })
         .await?;
@@ -1030,27 +966,50 @@ impl StorageEndpoint for LocalEndpoint {
         let canonical_root = self.canonical_root.clone();
         let path = path.clone();
         let symlink_policy = self.symlink_policy;
+        let capabilities = self.capabilities.clone();
+        let cache = self.raw_name_exceptions.clone();
         let platform = self.platform.clone();
 
-        run_blocking(move || stat_entry_sync(&canonical_root, &path, symlink_policy, &platform))
-            .await
+        run_blocking(move || {
+            stat_entry_sync(
+                &canonical_root,
+                &path,
+                symlink_policy,
+                &capabilities,
+                &cache,
+                &platform,
+            )
+        })
+        .await
     }
 
     async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
         let canonical_root = self.canonical_root.clone();
         let path = path.clone();
         let follow = self.symlink_policy == SymlinkPolicy::Follow;
+        let capabilities = self.capabilities.clone();
+        let cache = self.raw_name_exceptions.clone();
 
         let std_file = run_blocking(move || {
             ensure_root_available(&canonical_root)?;
             let full = if follow {
-                let Some((resolved, _)) = resolve_follow_leaf_path(&canonical_root, &path)? else {
+                let Some((resolved, _)) =
+                    resolve::resolve_follow_leaf(&canonical_root, &path, &capabilities, &cache)?
+                else {
                     return Err(StorageError::Permanent(format!("file not found: '{path}'")));
                 };
-                resolved
+                resolved.path
             } else {
-                ensure_no_symlink_ancestors(&canonical_root, &path)?;
-                join_rel_path(&canonical_root, &path)?
+                let Some(resolved) = resolve::resolve_existing_no_follow(
+                    &canonical_root,
+                    &path,
+                    &capabilities,
+                    &cache,
+                )?
+                else {
+                    return Err(StorageError::Permanent(format!("file not found: '{path}'")));
+                };
+                resolved.path
             };
             let mut file = os::open_regular_file_readonly(&full, follow, &canonical_root)?;
             let len = file
@@ -1090,6 +1049,8 @@ impl StorageEndpoint for LocalEndpoint {
     ) -> Result<WriteReceipt, StorageError> {
         let canonical_root = self.canonical_root.clone();
         let platform = self.platform.clone();
+        let capabilities = self.capabilities.clone();
+        let cache = self.raw_name_exceptions.clone();
         let job8 = self.job8.clone();
         let op_id_owned = op_id.to_owned();
         let path_owned = path.clone();
@@ -1099,24 +1060,44 @@ impl StorageEndpoint for LocalEndpoint {
 
         // Phase 1: Pre-op validation, `ExpectedEntryState` check, and exclusive temp creation
         // (`O_CREAT | O_EXCL | O_NOFOLLOW` on POSIX).
-        let (temp_path, target_path, std_temp_file) = {
+        let (temp_path, std_temp_file) = {
             let root_c = canonical_root.clone();
             let path_c = path_owned.clone();
             let platform_c = platform.clone();
+            let caps_c = capabilities.clone();
+            let cache_c = cache.clone();
             let job8_c = job8.clone();
             let op_id_c = op_id_owned.clone();
             let expected_c = expected_cloned.clone();
 
             run_blocking(move || {
                 ensure_root_available(&root_c)?;
-                let _parent = ensure_parent_dir_contained(&root_c, &path_c)?;
-                let target_path = join_rel_path(&root_c, &path_c)?;
-                let temp_path = temp_path_for(&root_c, &job8_c, &op_id_c, &path_c)?;
+                let parent_dir =
+                    resolve::resolve_parent_dir_no_follow(&root_c, &path_c, &caps_c, &cache_c)?;
+                let temp_path = temp_path_in_parent(&parent_dir, &job8_c, &op_id_c)?;
 
-                let existing = lstat_entry_sync(&root_c, &path_c, &platform_c)?;
-                let existing_entry = existing.as_ref().map(|(_, _, e)| e);
+                let check_case = expected_c.as_ref().is_none_or(|e| !e.exists);
+                let probe = resolve::probe_segment(
+                    &parent_dir,
+                    &path_c,
+                    path_c.file_name(),
+                    &caps_c,
+                    &cache_c,
+                    check_case,
+                    None,
+                )?;
+                let existing_entry = match probe.matched {
+                    Some(ref resolved) => Some(build_file_entry(
+                        &resolved.path,
+                        path_c.clone(),
+                        &resolved.meta,
+                        false,
+                        &platform_c,
+                    )?),
+                    None => None,
+                };
 
-                if let Some(entry) = existing_entry {
+                if let Some(ref entry) = existing_entry {
                     if entry.kind == EntryKind::Directory {
                         return Err(StorageError::PreconditionFailed {
                             path: path_c.clone(),
@@ -1125,7 +1106,21 @@ impl StorageEndpoint for LocalEndpoint {
                     }
                 }
                 if let Some(ref exp) = expected_c {
-                    verify_expected_state(&path_c, exp, existing_entry)?;
+                    verify_expected_state(
+                        &path_c,
+                        exp,
+                        existing_entry.as_ref(),
+                        probe.case_collision,
+                        &caps_c,
+                    )?;
+                } else if existing_entry.is_none()
+                    && !caps_c.is_case_sensitive()
+                    && probe.case_collision
+                {
+                    return Err(StorageError::PreconditionFailed {
+                        path: path_c.clone(),
+                        reason: "case-colliding sibling exists at target".to_owned(),
+                    });
                 }
 
                 let file = os::open_temp_file_exclusive(&temp_path).map_err(|err| {
@@ -1142,7 +1137,7 @@ impl StorageEndpoint for LocalEndpoint {
                     }
                 })?;
 
-                Ok((temp_path, target_path, file))
+                Ok((temp_path, file))
             })
             .await?
         };
@@ -1337,11 +1332,34 @@ impl StorageEndpoint for LocalEndpoint {
         let entry = run_blocking(move || {
             let commit_res: Result<FileEntry, StorageError> = (|| {
                 ensure_root_available(&canonical_root)?;
-                let _parent = ensure_parent_dir_contained(&canonical_root, &path_owned)?;
+                let parent_dir = resolve::resolve_parent_dir_no_follow(
+                    &canonical_root,
+                    &path_owned,
+                    &capabilities,
+                    &cache,
+                )?;
 
-                let existing = lstat_entry_sync(&canonical_root, &path_owned, &platform)?;
-                let existing_entry = existing.as_ref().map(|(_, _, e)| e);
-                if let Some(e) = existing_entry {
+                let check_case = expected_cloned.as_ref().is_none_or(|e| !e.exists);
+                let probe = resolve::probe_segment(
+                    &parent_dir,
+                    &path_owned,
+                    path_owned.file_name(),
+                    &capabilities,
+                    &cache,
+                    check_case,
+                    None,
+                )?;
+                let existing_entry = match probe.matched {
+                    Some(ref resolved) => Some(build_file_entry(
+                        &resolved.path,
+                        path_owned.clone(),
+                        &resolved.meta,
+                        false,
+                        &platform,
+                    )?),
+                    None => None,
+                };
+                if let Some(ref e) = existing_entry {
                     if e.kind == EntryKind::Directory {
                         return Err(StorageError::PreconditionFailed {
                             path: path_owned.clone(),
@@ -1350,8 +1368,32 @@ impl StorageEndpoint for LocalEndpoint {
                     }
                 }
                 if let Some(ref exp) = expected_cloned {
-                    verify_expected_state(&path_owned, exp, existing_entry)?;
+                    verify_expected_state(
+                        &path_owned,
+                        exp,
+                        existing_entry.as_ref(),
+                        probe.case_collision,
+                        &capabilities,
+                    )?;
+                } else if existing_entry.is_none()
+                    && !capabilities.is_case_sensitive()
+                    && probe.case_collision
+                {
+                    return Err(StorageError::PreconditionFailed {
+                        path: path_owned.clone(),
+                        reason: "case-colliding sibling appeared before commit".to_owned(),
+                    });
                 }
+
+                // In-place overwrite replaces the resolved existing raw path (preventing duplicate
+                // NFC+NFD siblings); newly created entries write canonical NFC inside parent's raw dir.
+                let (target_path, target_raw_name) = match probe.matched {
+                    Some(existing) => (existing.path, existing.raw_name),
+                    None => (
+                        os::to_extended_path(&parent_dir.join(path_owned.file_name())),
+                        OsString::from(path_owned.file_name()),
+                    ),
+                };
 
                 let no_clobber = expected_cloned.as_ref().is_some_and(|e| !e.exists);
                 if no_clobber {
@@ -1360,13 +1402,24 @@ impl StorageEndpoint for LocalEndpoint {
                     os::atomic_rename_replace(&temp_path, &target_path, &path_owned, lock_retry)?;
                 }
 
-                let mut committed = lstat_entry_sync(&canonical_root, &path_owned, &platform)?
-                    .map(|(_, _, e)| e)
-                    .ok_or_else(|| {
+                cache.record(&path_owned, path_owned.file_name(), &target_raw_name);
+
+                let committed_meta = fs::symlink_metadata(&target_path).map_err(|err| {
+                    if err.kind() == ErrorKind::NotFound {
                         StorageError::Transient(format!(
                             "committed file '{path_owned}' vanished immediately after rename"
                         ))
-                    })?;
+                    } else {
+                        os::map_io_error(&err, &path_owned)
+                    }
+                })?;
+                let mut committed = build_file_entry(
+                    &target_path,
+                    path_owned.clone(),
+                    &committed_meta,
+                    false,
+                    &platform,
+                )?;
                 committed.hash = verified_for_entry;
                 Ok(committed)
             })();
@@ -1385,43 +1438,86 @@ impl StorageEndpoint for LocalEndpoint {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError> {
         let canonical_root = self.canonical_root.clone();
+        let capabilities = self.capabilities.clone();
+        let cache = self.raw_name_exceptions.clone();
         let path = path.clone();
 
         run_blocking(move || {
             ensure_root_available(&canonical_root)?;
             let mut cur = canonical_root.clone();
+            let mut rel_prefix: Option<RelPath> = None;
+
             for seg in path.segments() {
                 os::validate_host_segment(seg)?;
-                cur.push(seg);
-                let cur_ext = os::to_extended_path(&cur);
-                match fs::symlink_metadata(&cur_ext) {
-                    Ok(meta) => {
-                        if os::is_symlink_or_junction(&cur_ext, &meta) {
-                            return Err(StorageError::PermissionDenied(format!(
-                                "refusing to traverse symlink/junction while creating '{path}'"
-                            )));
-                        }
-                        if !meta.is_dir() {
-                            return Err(StorageError::PreconditionFailed {
-                                path: path.clone(),
-                                reason: format!(
-                                    "non-directory entry exists at segment '{seg}' of '{path}'"
-                                ),
-                            });
-                        }
+                let seg_rel = RelPath::from_segments([seg]).map_err(|err| {
+                    StorageError::Permanent(format!("invalid path segment '{seg}': {err}"))
+                })?;
+                let step_rel = match rel_prefix {
+                    Some(ref prev) => prev.join_path(&seg_rel),
+                    None => seg_rel,
+                };
+
+                let probe = resolve::probe_segment(
+                    &cur,
+                    &step_rel,
+                    seg,
+                    &capabilities,
+                    &cache,
+                    true,
+                    None,
+                )?;
+
+                if let Some(resolved) = probe.matched {
+                    if os::is_symlink_or_junction(&resolved.path, &resolved.meta) {
+                        return Err(StorageError::PermissionDenied(format!(
+                            "refusing to traverse symlink/junction while creating '{path}'"
+                        )));
                     }
-                    Err(err) if err.kind() == ErrorKind::NotFound => {
-                        match fs::create_dir(&cur_ext) {
-                            Ok(()) => {
-                                os::sync_parent_dir(&cur_ext)
-                                    .map_err(|e| os::map_io_error(&e, &path))?;
-                            }
-                            Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {
-                                let meta = fs::symlink_metadata(&cur_ext)
-                                    .map_err(|e| os::map_io_error(&e, &path))?;
-                                if os::is_symlink_or_junction(&cur_ext, &meta) || !meta.is_dir() {
+                    if !resolved.meta.is_dir() {
+                        return Err(StorageError::PreconditionFailed {
+                            path: path.clone(),
+                            reason: format!(
+                                "non-directory entry exists at segment '{seg}' of '{path}'"
+                            ),
+                        });
+                    }
+                    cur = resolved.path;
+                } else {
+                    if !capabilities.is_case_sensitive() && probe.case_collision {
+                        return Err(StorageError::PreconditionFailed {
+                            path: step_rel,
+                            reason: "case-colliding sibling exists when creating directory"
+                                .to_owned(),
+                        });
+                    }
+                    let new_dir = os::to_extended_path(&cur.join(seg));
+                    match fs::create_dir(&new_dir) {
+                        Ok(()) => {
+                            os::sync_parent_dir(&new_dir)
+                                .map_err(|e| os::map_io_error(&e, &path))?;
+                            cache.record(&step_rel, seg, OsStr::new(seg));
+                            cur = new_dir;
+                        }
+                        Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {
+                            let reprobe = resolve::probe_segment(
+                                &cur,
+                                &step_rel,
+                                seg,
+                                &capabilities,
+                                &cache,
+                                true,
+                                None,
+                            )?;
+                            if let Some(resolved) = reprobe.matched {
+                                if os::is_symlink_or_junction(&resolved.path, &resolved.meta) {
+                                    return Err(StorageError::PermissionDenied(format!(
+                                        "refusing to traverse symlink/junction while creating '{path}'"
+                                    )));
+                                }
+                                if !resolved.meta.is_dir() {
                                     return Err(StorageError::PreconditionFailed {
                                         path: path.clone(),
                                         reason: format!(
@@ -1429,18 +1525,27 @@ impl StorageEndpoint for LocalEndpoint {
                                         ),
                                     });
                                 }
+                                cur = resolved.path;
+                            } else {
+                                return Err(StorageError::PreconditionFailed {
+                                    path: step_rel,
+                                    reason: format!(
+                                        "conflicting sibling appeared at segment '{seg}' of '{path}'"
+                                    ),
+                                });
                             }
-                            Err(create_err) => return Err(os::map_io_error(&create_err, &path)),
                         }
+                        Err(create_err) => return Err(os::map_io_error(&create_err, &path)),
                     }
-                    Err(err) => return Err(os::map_io_error(&err, &path)),
                 }
+                rel_prefix = Some(step_rel);
             }
             Ok(())
         })
         .await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn create_symlink(
         &self,
         path: &RelPath,
@@ -1456,6 +1561,8 @@ impl StorageEndpoint for LocalEndpoint {
 
         let canonical_root = self.canonical_root.clone();
         let platform = self.platform.clone();
+        let capabilities = self.capabilities.clone();
+        let cache = self.raw_name_exceptions.clone();
         let job8 = self.job8.clone();
         let path = path.clone();
         let target = target.to_owned();
@@ -1464,12 +1571,33 @@ impl StorageEndpoint for LocalEndpoint {
 
         run_blocking(move || {
             ensure_root_available(&canonical_root)?;
-            let parent_dir = ensure_parent_dir_contained(&canonical_root, &path)?;
-            let full_path = join_rel_path(&canonical_root, &path)?;
+            let parent_dir = resolve::resolve_parent_dir_no_follow(
+                &canonical_root,
+                &path,
+                &capabilities,
+                &cache,
+            )?;
 
-            let existing = lstat_entry_sync(&canonical_root, &path, &platform)?;
-            let existing_entry = existing.as_ref().map(|(_, _, e)| e);
-            if let Some(entry) = existing_entry {
+            let probe = resolve::probe_segment(
+                &parent_dir,
+                &path,
+                path.file_name(),
+                &capabilities,
+                &cache,
+                !expected_target.exists,
+                None,
+            )?;
+            let existing_entry = match probe.matched {
+                Some(ref resolved) => Some(build_file_entry(
+                    &resolved.path,
+                    path.clone(),
+                    &resolved.meta,
+                    false,
+                    &platform,
+                )?),
+                None => None,
+            };
+            if let Some(ref entry) = existing_entry {
                 if entry.kind == EntryKind::Directory {
                     return Err(StorageError::PreconditionFailed {
                         path: path.clone(),
@@ -1477,7 +1605,26 @@ impl StorageEndpoint for LocalEndpoint {
                     });
                 }
             }
-            verify_expected_state(&path, &expected_target, existing_entry)?;
+            verify_expected_state(
+                &path,
+                &expected_target,
+                existing_entry.as_ref(),
+                probe.case_collision,
+                &capabilities,
+            )?;
+
+            let (full_path, target_raw_name, old_existing) = match probe.matched {
+                Some(existing) => {
+                    let p = existing.path.clone();
+                    let raw = existing.raw_name.clone();
+                    (p, raw, Some(existing))
+                }
+                None => (
+                    os::to_extended_path(&parent_dir.join(path.file_name())),
+                    OsString::from(path.file_name()),
+                    None,
+                ),
+            };
 
             if expected_target.exists {
                 // Atomic symlink replacement via job-scoped temp symlink + atomic rename.
@@ -1498,8 +1645,8 @@ impl StorageEndpoint for LocalEndpoint {
                     // only after precondition verification succeeded above.
                     #[cfg(windows)]
                     if matches!(rename_err, StorageError::PermissionDenied(_)) {
-                        if let Some((ref old_path, ref old_meta, _)) = existing {
-                            os::remove_entry_non_dir(old_path, old_meta, &path, lock_retry)?;
+                        if let Some(ref old) = old_existing {
+                            os::remove_entry_non_dir(&old.path, &old.meta, &path, lock_retry)?;
                             os::create_platform_symlink(&full_path, &target)
                                 .map_err(|err| os::map_io_error(&err, &path))?;
                         } else {
@@ -1510,9 +1657,13 @@ impl StorageEndpoint for LocalEndpoint {
                     }
 
                     #[cfg(not(windows))]
-                    return Err(rename_err);
+                    {
+                        let _ = &old_existing;
+                        return Err(rename_err);
+                    }
                 }
             } else {
+                let _ = &old_existing;
                 os::create_platform_symlink(&full_path, &target).map_err(|err| {
                     if err.kind() == ErrorKind::AlreadyExists {
                         StorageError::PreconditionFailed {
@@ -1525,13 +1676,18 @@ impl StorageEndpoint for LocalEndpoint {
                 })?;
             }
 
-            lstat_entry_sync(&canonical_root, &path, &platform)?
-                .map(|(_, _, e)| e)
-                .ok_or_else(|| {
+            cache.record(&path, path.file_name(), &target_raw_name);
+
+            let meta = fs::symlink_metadata(&full_path).map_err(|err| {
+                if err.kind() == ErrorKind::NotFound {
                     StorageError::Transient(format!(
                         "symlink '{path}' vanished immediately after creation"
                     ))
-                })
+                } else {
+                    os::map_io_error(&err, &path)
+                }
+            })?;
+            build_file_entry(&full_path, path, &meta, false, &platform)
         })
         .await
     }
@@ -1562,6 +1718,7 @@ impl StorageEndpoint for LocalEndpoint {
         let canonical_root = self.canonical_root.clone();
         let platform = self.platform.clone();
         let capabilities = self.capabilities.clone();
+        let cache = self.raw_name_exceptions.clone();
         let id = self.id.clone();
         let from = from.clone();
         let to = to.clone();
@@ -1571,14 +1728,28 @@ impl StorageEndpoint for LocalEndpoint {
 
         run_blocking(move || {
             ensure_root_available(&canonical_root)?;
-            let _from_parent = ensure_parent_dir_contained(&canonical_root, &from)?;
-            let _to_parent = ensure_parent_dir_contained(&canonical_root, &to)?;
 
-            let src_info = lstat_entry_sync(&canonical_root, &from, &platform)?;
-            let src_entry = src_info.as_ref().map(|(_, _, e)| e);
-            verify_expected_state(&from, &expected_source, src_entry)?;
+            let src_resolved =
+                resolve::resolve_existing_no_follow(&canonical_root, &from, &capabilities, &cache)?;
+            let src_entry = match src_resolved {
+                Some(ref resolved) => Some(build_file_entry(
+                    &resolved.path,
+                    from.clone(),
+                    &resolved.meta,
+                    false,
+                    &platform,
+                )?),
+                None => None,
+            };
+            verify_expected_state(
+                &from,
+                &expected_source,
+                src_entry.as_ref(),
+                false,
+                &capabilities,
+            )?;
 
-            let Some((from_path, _, src_entry)) = src_info else {
+            let (Some(src_resolved), Some(src_entry)) = (src_resolved, src_entry) else {
                 return Err(StorageError::PreconditionFailed {
                     path: from.clone(),
                     reason: "move source does not exist".to_owned(),
@@ -1599,16 +1770,47 @@ impl StorageEndpoint for LocalEndpoint {
                 }
             }
 
-            let to_path = join_rel_path(&canonical_root, &to)?;
-            let dst_info = lstat_entry_sync(&canonical_root, &to, &platform)?;
-            let dst_entry = dst_info.as_ref().map(|(_, _, e)| e);
-            verify_expected_state(&to, &expected_target, dst_entry)?;
+            let dst_parent =
+                resolve::resolve_parent_dir_no_follow(&canonical_root, &to, &capabilities, &cache)?;
+            let same_parent = src_resolved.path.parent() == Some(dst_parent.as_path());
+            let exclude_for_case = if is_case_only && same_parent {
+                Some(src_resolved.raw_name.as_os_str())
+            } else {
+                None
+            };
+
+            let dst_probe = resolve::probe_segment(
+                &dst_parent,
+                &to,
+                to.file_name(),
+                &capabilities,
+                &cache,
+                !expected_target.exists,
+                exclude_for_case,
+            )?;
+            let dst_entry = match dst_probe.matched {
+                Some(ref resolved) => Some(build_file_entry(
+                    &resolved.path,
+                    to.clone(),
+                    &resolved.meta,
+                    false,
+                    &platform,
+                )?),
+                None => None,
+            };
+            verify_expected_state(
+                &to,
+                &expected_target,
+                dst_entry.as_ref(),
+                dst_probe.case_collision,
+                &capabilities,
+            )?;
 
             if from == to {
                 return Ok(src_entry);
             }
 
-            if let Some(existing_dst) = dst_entry {
+            if let Some(ref existing_dst) = dst_entry {
                 if existing_dst.kind == EntryKind::Directory {
                     return Err(StorageError::PreconditionFailed {
                         path: to.clone(),
@@ -1624,19 +1826,38 @@ impl StorageEndpoint for LocalEndpoint {
                 }
             }
 
+            let (to_path, to_raw_name) = match dst_probe.matched {
+                Some(existing_dst) => (existing_dst.path, existing_dst.raw_name),
+                None => (
+                    os::to_extended_path(&dst_parent.join(to.file_name())),
+                    OsString::from(to.file_name()),
+                ),
+            };
+
             if expected_target.exists {
-                os::atomic_rename_replace(&from_path, &to_path, &to, lock_retry)?;
+                os::atomic_rename_replace(&src_resolved.path, &to_path, &to, lock_retry)?;
             } else {
-                os::rename_noreplace(&from_path, &to_path, &to, lock_retry)?;
+                os::rename_noreplace(&src_resolved.path, &to_path, &to, lock_retry)?;
             }
 
-            lstat_entry_sync(&canonical_root, &to, &platform)?
-                .map(|(_, _, e)| e)
-                .ok_or_else(|| {
+            if src_entry.kind == EntryKind::Directory {
+                cache.remap_moved_subtree(&from, &to, &to_raw_name);
+            } else {
+                cache.evict_subtree(&from);
+                cache.evict_subtree(&to);
+                cache.record(&to, to.file_name(), &to_raw_name);
+            }
+
+            let moved_meta = fs::symlink_metadata(&to_path).map_err(|err| {
+                if err.kind() == ErrorKind::NotFound {
                     StorageError::Transient(format!(
                         "moved entry '{to}' vanished immediately after rename"
                     ))
-                })
+                } else {
+                    os::map_io_error(&err, &to)
+                }
+            })?;
+            build_file_entry(&to_path, to, &moved_meta, false, &platform)
         })
         .await
     }
@@ -1648,26 +1869,46 @@ impl StorageEndpoint for LocalEndpoint {
     ) -> Result<(), StorageError> {
         let canonical_root = self.canonical_root.clone();
         let platform = self.platform.clone();
+        let capabilities = self.capabilities.clone();
+        let cache = self.raw_name_exceptions.clone();
         let path = path.clone();
         let expected = expected.clone();
         let lock_retry = self.lock_retry;
 
         run_blocking(move || {
             ensure_root_available(&canonical_root)?;
-            let actual = lstat_entry_sync(&canonical_root, &path, &platform)?;
-            let actual_entry = actual.as_ref().map(|(_, _, e)| e);
-            verify_expected_state(&path, &expected, actual_entry)?;
+            let actual =
+                resolve::resolve_existing_no_follow(&canonical_root, &path, &capabilities, &cache)?;
+            let actual_entry = match actual {
+                Some(ref resolved) => Some(build_file_entry(
+                    &resolved.path,
+                    path.clone(),
+                    &resolved.meta,
+                    false,
+                    &platform,
+                )?),
+                None => None,
+            };
+            verify_expected_state(
+                &path,
+                &expected,
+                actual_entry.as_ref(),
+                false,
+                &capabilities,
+            )?;
 
-            let Some((full_path, meta, entry)) = actual else {
+            let (Some(resolved), Some(entry)) = (actual, actual_entry) else {
                 // `expected.exists == false` and entry is already absent: idempotent success.
                 return Ok(());
             };
 
             if entry.kind == EntryKind::Directory {
-                os::remove_empty_dir(&full_path, &path, lock_retry)
+                os::remove_empty_dir(&resolved.path, &path, lock_retry)?;
             } else {
-                os::remove_entry_non_dir(&full_path, &meta, &path, lock_retry)
+                os::remove_entry_non_dir(&resolved.path, &resolved.meta, &path, lock_retry)?;
             }
+            cache.evict_subtree(&path);
+            Ok(())
         })
         .await
     }
@@ -1701,17 +1942,29 @@ impl StorageEndpoint for LocalEndpoint {
         let canonical_root = self.canonical_root.clone();
         let path = path.clone();
         let follow = self.symlink_policy == SymlinkPolicy::Follow;
+        let capabilities = self.capabilities.clone();
+        let cache = self.raw_name_exceptions.clone();
 
         run_blocking(move || {
             ensure_root_available(&canonical_root)?;
             let full = if follow {
-                let Some((resolved, _)) = resolve_follow_leaf_path(&canonical_root, &path)? else {
+                let Some((resolved, _)) =
+                    resolve::resolve_follow_leaf(&canonical_root, &path, &capabilities, &cache)?
+                else {
                     return Err(StorageError::Permanent(format!("file not found: '{path}'")));
                 };
-                resolved
+                resolved.path
             } else {
-                ensure_no_symlink_ancestors(&canonical_root, &path)?;
-                join_rel_path(&canonical_root, &path)?
+                let Some(resolved) = resolve::resolve_existing_no_follow(
+                    &canonical_root,
+                    &path,
+                    &capabilities,
+                    &cache,
+                )?
+                else {
+                    return Err(StorageError::Permanent(format!("file not found: '{path}'")));
+                };
+                resolved.path
             };
             let file = os::open_regular_file_readonly(&full, follow, &canonical_root)?;
             hash_file_sync(file, alg, &path)
@@ -1733,14 +1986,21 @@ impl StorageEndpoint for LocalEndpoint {
         }
 
         let canonical_root = self.canonical_root.clone();
+        let capabilities = self.capabilities.clone();
+        let cache = self.raw_name_exceptions.clone();
         let job8 = self.job8.clone();
         let op_id = op_id.to_owned();
         let path = path.clone();
 
         run_blocking(move || {
             ensure_root_available(&canonical_root)?;
-            ensure_no_symlink_ancestors(&canonical_root, &path)?;
-            let temp_path = temp_path_for(&canonical_root, &job8, &op_id, &path)?;
+            let parent_dir = resolve::resolve_parent_dir_no_follow(
+                &canonical_root,
+                &path,
+                &capabilities,
+                &cache,
+            )?;
+            let temp_path = temp_path_in_parent(&parent_dir, &job8, &op_id)?;
             let file = os::open_regular_file_readonly(&temp_path, false, &canonical_root)?;
             hash_file_sync(file, alg, &path)
         })
