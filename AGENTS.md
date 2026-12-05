@@ -28,7 +28,7 @@ This repository (`sum-sync`) follows **Spec-Driven Development (SDD)** for the M
 
 ## 4. Branch, PR & Verification Workflow
 
-- For feature milestones and multi-file code changes, work on a feature branch (e.g., `feat/step-2-engine`) and open a PR referencing the issue (`Closes #<N>`) so all 4 required CI checks (`Format, Clippy, Docs & Strict DAG`, `Test (ubuntu-latest)`, `Test (windows-latest)`, `MSRV (Rust 1.85.0)`) pass before merging into `master`.
+- For feature milestones and multi-file code changes, work on a feature branch (e.g., `feat/step-2-engine`) and open a PR referencing the issue (`Closes #<N>`) so all 5 required CI checks (`Format, Clippy, Docs & Strict DAG`, `Test (ubuntu-latest)`, `Test (windows-latest)`, `Test (macos-latest)`, `MSRV (Rust 1.85.0)`) pass before merging into `master`.
 - Run full local CI-parity verification before committing or pushing:
   - **Windows (PowerShell):** `powershell -ExecutionPolicy Bypass -File scripts/verify.ps1` (or `pwsh -File scripts/verify.ps1`)
   - **Linux / macOS / Git Bash:** `bash scripts/verify.sh`
