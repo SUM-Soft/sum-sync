@@ -570,18 +570,20 @@ mod imp {
 
     use sumsync_model::{EndpointCapabilities, RelPath};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS,
-        ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION, ERROR_NOT_SUPPORTED,
-        ERROR_PRIVILEGE_NOT_HELD, ERROR_SHARING_VIOLATION, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DIRECTORY, ERROR_FILE_EXISTS,
+        ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION, ERROR_NO_MORE_FILES,
+        ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD,
+        ERROR_SHARING_VIOLATION, HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, FileIdInfo,
-        GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-        GetVolumeInformationW, GetVolumePathNameW, MOVEFILE_REPLACE_EXISTING,
-        MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING, VOLUME_NAME_DOS,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, FileIdInfo, FindClose,
+        FindFirstFileW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+        GetFinalPathNameByHandleW, GetVolumeInformationW, GetVolumePathNameW,
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING,
+        VOLUME_NAME_DOS, WIN32_FIND_DATAW,
     };
 
     use super::{DirIdentity, LockRetryConfig, RootPlatformInfo, map_io_error};
@@ -601,6 +603,74 @@ mod imp {
                 }
             }
         }
+    }
+
+    struct OwnedFindHandle(HANDLE);
+
+    impl Drop for OwnedFindHandle {
+        fn drop(&mut self) {
+            if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
+                // SAFETY: `self.0` is a valid search handle returned by `FindFirstFileW`.
+                unsafe {
+                    let _ = FindClose(self.0);
+                }
+            }
+        }
+    }
+
+    /// Queries the exact on-disk basename of `path` using `FindFirstFileW` without following
+    /// symlinks/junctions or opening the file handle (so locked files are still inspectable).
+    ///
+    /// Returns `Ok(None)` if the entry does not exist or if the leaf contains wildcard characters.
+    pub fn exact_on_disk_basename(path: &Path) -> io::Result<Option<OsString>> {
+        use std::os::windows::ffi::OsStringExt;
+
+        let Some(leaf) = path.file_name() else {
+            return Ok(None);
+        };
+        // Guard against both Win32 (`*`, `?`) and DOS (`<`, `>`, `"`) wildcard characters.
+        if leaf.encode_wide().any(|u| {
+            u == u16::from(b'*')
+                || u == u16::from(b'?')
+                || u == u16::from(b'<')
+                || u == u16::from(b'>')
+                || u == u16::from(b'"')
+        }) {
+            return Ok(None);
+        }
+
+        let ext = to_extended_path(path);
+        let wide = encode_wide_nul(&ext);
+        // SAFETY: `WIN32_FIND_DATAW` is a Win32 POD struct valid when zero-initialized.
+        let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `data` is a writable `WIN32_FIND_DATAW`.
+        let handle = unsafe { FindFirstFileW(wide.as_ptr(), &raw mut data) };
+        if handle == INVALID_HANDLE_VALUE {
+            let err = io::Error::last_os_error();
+            let code = err.raw_os_error().map(|c| u32::try_from(c).unwrap_or(0));
+            if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
+                || matches!(
+                    code,
+                    Some(
+                        ERROR_FILE_NOT_FOUND
+                            | ERROR_PATH_NOT_FOUND
+                            | ERROR_NO_MORE_FILES
+                            | ERROR_DIRECTORY
+                    )
+                )
+            {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        let _guard = OwnedFindHandle(handle);
+
+        let nul_pos = data
+            .cFileName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(data.cFileName.len());
+        Ok(Some(OsString::from_wide(&data.cFileName[..nul_pos])))
     }
 
     fn encode_wide_nul(path: &Path) -> Vec<u16> {
@@ -1449,6 +1519,8 @@ mod imp {
     }
 }
 
+#[cfg(windows)]
+pub use imp::exact_on_disk_basename;
 pub use imp::{
     atomic_rename_replace, create_platform_symlink, detect_root_platform_info, dir_identity,
     entry_file_id, entry_unix_mode, is_symlink_or_junction, open_regular_file_readonly,
@@ -1502,6 +1574,52 @@ mod tests {
             to_extended_path(Path::new(r"C:relative\subdir")),
             PathBuf::from(r"C:relative\subdir")
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_exact_on_disk_basename_catches_case_alias_and_long_paths() {
+        use std::ffi::OsStr;
+        use std::fs;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "sumsync_os_exact_name_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let upper = dir.join("README.txt");
+        fs::write(&upper, b"hello").unwrap();
+
+        // Querying with mismatched case MUST return the exact on-disk basename ("README.txt").
+        let queried_lower = exact_on_disk_basename(&dir.join("readme.txt"))
+            .expect("FindFirstFileW succeeds")
+            .expect("file exists on case-insensitive NTFS");
+        assert_eq!(queried_lower.as_os_str(), OsStr::new("README.txt"));
+        assert_ne!(queried_lower.as_os_str(), OsStr::new("readme.txt"));
+
+        // Non-existent entry returns Ok(None).
+        assert_eq!(
+            exact_on_disk_basename(&dir.join("does_not_exist.txt")).unwrap(),
+            None
+        );
+
+        // Extended-length path > 260 chars also returns exact on-disk basename.
+        let seg = "d".repeat(55);
+        let deep = to_extended_path(&dir.join(&seg).join(&seg).join(&seg).join(&seg).join(&seg));
+        fs::create_dir_all(&deep).unwrap();
+        let deep_file = deep.join("MixedCase.Bin");
+        fs::write(&deep_file, b"ok").unwrap();
+        let deep_name = exact_on_disk_basename(&deep.join("mixedcase.bin"))
+            .expect("FindFirstFileW on >260 char path")
+            .expect("deep file exists");
+        assert_eq!(deep_name.as_os_str(), OsStr::new("MixedCase.Bin"));
+
+        let _ = fs::remove_dir_all(to_extended_path(&dir));
     }
 
     #[test]
