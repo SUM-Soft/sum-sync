@@ -17,6 +17,10 @@
 //!   sparse `RelPath (NFC) -> raw OS basename` exception cache (`raw != NFC` only), case-insensitive
 //!   FS exact-basename anti-aliasing guard (`FindFirstFileW` / `read_dir`), fail-closed `> 1` sibling
 //!   resolution, post-resolve `file_id` verification, and no-duplicate-sibling overwrites.
+//! - Root verification, stable volume/root fingerprinting, local filesystem detection, and
+//!   dynamic macOS APFS case-sensitivity probing in `probe_root` (narrowing to
+//!   `CaseFoldingMode::None` on writable case-sensitive APFS volumes and falling back conservatively
+//!   to `CaseFoldingMode::UnicodeFull` when case-insensitive, read-only, or probing fails).
 
 pub(crate) mod os;
 mod resolve;
@@ -27,12 +31,14 @@ use std::fs::{self, Metadata};
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use sumsync_model::{
-    ContentHash, EndpointCapabilities, EndpointSnapshot, EntryKind, ExpectedEntryState, FileEntry,
-    HashAlgorithm, RelPath, RootInfo, ScanIssue, SymlinkPolicy, VerifyPolicy,
+    CaseFoldingMode, ContentHash, EndpointCapabilities, EndpointSnapshot, EntryKind,
+    ExpectedEntryState, FileEntry, HashAlgorithm, RelPath, RootInfo, ScanIssue, SymlinkPolicy,
+    VerifyPolicy,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use unicode_normalization::UnicodeNormalization;
@@ -50,13 +56,22 @@ pub use os::LockRetryConfig;
 const STREAM_CHUNK_SIZE: usize = 64 * 1024;
 static SYMLINK_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Debug, Clone)]
+struct RuntimeRootState {
+    platform: os::RootPlatformInfo,
+    capabilities: EndpointCapabilities,
+    capabilities_overridden: bool,
+    volatile_file_ids_overridden: Option<bool>,
+    #[cfg(test)]
+    force_dynamic_case_probe: bool,
+}
+
 /// Local filesystem [`StorageEndpoint`] supporting Linux, Windows, and macOS.
 #[derive(Debug, Clone)]
 pub struct LocalEndpoint {
     id: String,
     canonical_root: PathBuf,
-    platform: os::RootPlatformInfo,
-    capabilities: EndpointCapabilities,
+    runtime_state: Arc<RwLock<RuntimeRootState>>,
     job8: String,
     symlink_policy: SymlinkPolicy,
     lock_retry: LockRetryConfig,
@@ -70,9 +85,9 @@ impl LocalEndpoint {
         let root_ref = root.as_ref();
         let extended_input = os::to_extended_path(root_ref);
         let canonical = fs::canonicalize(&extended_input).map_err(|err| {
-            if err.kind() == ErrorKind::NotFound {
+            if os::is_root_unavailable_error(&err) {
                 StorageError::RootUnavailable(format!(
-                    "root '{}' does not exist",
+                    "root '{}' is missing or unmounted: {err}",
                     root_ref.display()
                 ))
             } else {
@@ -86,13 +101,26 @@ impl LocalEndpoint {
         Ok(Self {
             id: id.into(),
             canonical_root,
-            platform,
-            capabilities,
+            runtime_state: Arc::new(RwLock::new(RuntimeRootState {
+                platform,
+                capabilities,
+                capabilities_overridden: false,
+                volatile_file_ids_overridden: None,
+                #[cfg(test)]
+                force_dynamic_case_probe: false,
+            })),
             job8: job_prefix("default0"),
             symlink_policy: SymlinkPolicy::Skip,
             lock_retry: LockRetryConfig::default(),
             raw_name_exceptions: resolve::RawNameExceptions::new(),
         })
+    }
+
+    fn runtime_state_snapshot(&self) -> RuntimeRootState {
+        self.runtime_state
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Configures the job identifier used to derive the 8-character `<job8>` prefix for
@@ -113,7 +141,10 @@ impl LocalEndpoint {
     /// Overrides the detected [`EndpointCapabilities`] (primarily for testing or explicit mounts).
     #[must_use]
     pub fn with_capabilities(mut self, capabilities: EndpointCapabilities) -> Self {
-        self.capabilities = capabilities;
+        let mut state = self.runtime_state_snapshot();
+        state.capabilities = capabilities;
+        state.capabilities_overridden = true;
+        self.runtime_state = Arc::new(RwLock::new(state));
         self
     }
 
@@ -126,8 +157,22 @@ impl LocalEndpoint {
 
     /// Overrides whether `file_id` values are emitted (useful for simulating `FAT32`/`exFAT` in tests).
     #[must_use]
-    pub const fn with_volatile_file_ids(mut self, volatile: bool) -> Self {
-        self.platform.emit_file_ids = !volatile;
+    pub fn with_volatile_file_ids(mut self, volatile: bool) -> Self {
+        let mut state = self.runtime_state_snapshot();
+        state.platform.emit_file_ids = !volatile;
+        state.volatile_file_ids_overridden = Some(volatile);
+        self.runtime_state = Arc::new(RwLock::new(state));
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn with_forced_dynamic_case_probe(mut self) -> Self {
+        let mut state = self.runtime_state_snapshot();
+        state.capabilities = EndpointCapabilities::macos_apfs();
+        state.capabilities_overridden = false;
+        state.force_dynamic_case_probe = true;
+        self.runtime_state = Arc::new(RwLock::new(state));
         self
     }
 
@@ -175,13 +220,32 @@ fn ensure_root_available(canonical_root: &Path) -> Result<(), StorageError> {
             "root '{}' is no longer a directory",
             canonical_root.display()
         ))),
-        Err(err) if err.kind() == ErrorKind::NotFound => {
+        Err(err) if os::is_root_unavailable_error(&err) => {
             Err(StorageError::RootUnavailable(format!(
-                "root '{}' is missing or unmounted",
+                "root '{}' is missing or unmounted: {err}",
                 canonical_root.display()
             )))
         }
         Err(err) => Err(os::map_io_error(&err, canonical_root.display())),
+    }
+}
+
+/// Applies a dynamic volume case-sensitivity probe outcome to conservative
+/// [`CaseFoldingMode::UnicodeFull`] capabilities (e.g. macOS APFS).
+///
+/// - `Some(true)` -> narrows to [`CaseFoldingMode::None`] (`supports_case_only_rename: true`)
+/// - `Some(false)` or `None` (read-only / probe failed) -> keeps conservative
+///   [`CaseFoldingMode::UnicodeFull`] (`supports_case_only_rename: false`)
+pub(crate) const fn apply_case_sensitivity_probe(
+    capabilities: &mut EndpointCapabilities,
+    is_case_sensitive: Option<bool>,
+) {
+    if matches!(is_case_sensitive, Some(true)) {
+        capabilities.case_folding = CaseFoldingMode::None;
+        capabilities.supports_case_only_rename = true;
+    } else {
+        capabilities.case_folding = CaseFoldingMode::UnicodeFull;
+        capabilities.supports_case_only_rename = false;
     }
 }
 
@@ -907,15 +971,66 @@ impl StorageEndpoint for LocalEndpoint {
     }
 
     fn capabilities(&self) -> EndpointCapabilities {
-        self.capabilities.clone()
+        self.runtime_state_snapshot().capabilities
     }
 
     async fn probe_root(&self) -> Result<RootInfo, StorageError> {
         let canonical_root = self.canonical_root.clone();
+        let job8 = self.job8.clone();
+        let runtime_state = Arc::clone(&self.runtime_state);
+        let raw_name_exceptions = self.raw_name_exceptions.clone();
+
         run_blocking(move || {
-            let info = os::detect_root_platform_info(&canonical_root)?;
+            let (capabilities_overridden, volatile_override, forced_probe) = {
+                let guard = runtime_state.read().unwrap_or_else(PoisonError::into_inner);
+                #[cfg(test)]
+                let forced = guard.force_dynamic_case_probe;
+                #[cfg(not(test))]
+                let forced = false;
+                (
+                    guard.capabilities_overridden,
+                    guard.volatile_file_ids_overridden,
+                    forced,
+                )
+            };
+
+            let mut info = os::detect_root_platform_info(&canonical_root)?;
+            if let Some(volatile) = volatile_override {
+                info.emit_file_ids = !volatile;
+            }
+
+            if (!capabilities_overridden && info.needs_case_sensitivity_probe) || forced_probe {
+                // Start macOS APFS roots on the safe conservative default (`UnicodeFull`) before
+                // probing so remounted or newly read-only roots never retain stale narrowing.
+                info.capabilities = EndpointCapabilities::macos_apfs();
+                let probe_result = if info.is_read_only_mount {
+                    None
+                } else {
+                    os::probe_directory_case_sensitivity(&canonical_root, &job8)
+                };
+                apply_case_sensitivity_probe(&mut info.capabilities, probe_result);
+            }
+
+            let fingerprint = info.root_fingerprint.clone();
+            let fingerprint_changed = {
+                let mut guard = runtime_state
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let changed = guard.platform.root_fingerprint != info.root_fingerprint;
+                let update_caps = !guard.capabilities_overridden || forced_probe;
+                let new_caps = info.capabilities.clone();
+                guard.platform = info;
+                if update_caps {
+                    guard.capabilities = new_caps;
+                }
+                changed
+            };
+            if fingerprint_changed {
+                raw_name_exceptions.clear();
+            }
+
             Ok(RootInfo {
-                fingerprint: info.root_fingerprint,
+                fingerprint,
                 root_id: None,
             })
         })
@@ -925,7 +1040,7 @@ impl StorageEndpoint for LocalEndpoint {
     async fn scan(&self, _cursor: Option<&str>) -> Result<ScanResult, StorageError> {
         let canonical_root = self.canonical_root.clone();
         let symlink_policy = self.symlink_policy;
-        let platform = self.platform.clone();
+        let platform = self.runtime_state_snapshot().platform;
         let cache = self.raw_name_exceptions.clone();
 
         let snapshot = run_blocking(move || {
@@ -966,9 +1081,10 @@ impl StorageEndpoint for LocalEndpoint {
         let canonical_root = self.canonical_root.clone();
         let path = path.clone();
         let symlink_policy = self.symlink_policy;
-        let capabilities = self.capabilities.clone();
+        let state = self.runtime_state_snapshot();
+        let capabilities = state.capabilities;
         let cache = self.raw_name_exceptions.clone();
-        let platform = self.platform.clone();
+        let platform = state.platform;
 
         run_blocking(move || {
             stat_entry_sync(
@@ -987,7 +1103,7 @@ impl StorageEndpoint for LocalEndpoint {
         let canonical_root = self.canonical_root.clone();
         let path = path.clone();
         let follow = self.symlink_policy == SymlinkPolicy::Follow;
-        let capabilities = self.capabilities.clone();
+        let capabilities = self.runtime_state_snapshot().capabilities;
         let cache = self.raw_name_exceptions.clone();
 
         let std_file = run_blocking(move || {
@@ -1048,14 +1164,15 @@ impl StorageEndpoint for LocalEndpoint {
         before_commit: PreCommitHook,
     ) -> Result<WriteReceipt, StorageError> {
         let canonical_root = self.canonical_root.clone();
-        let platform = self.platform.clone();
-        let capabilities = self.capabilities.clone();
+        let state = self.runtime_state_snapshot();
+        let platform = state.platform;
+        let capabilities = state.capabilities;
         let cache = self.raw_name_exceptions.clone();
         let job8 = self.job8.clone();
         let op_id_owned = op_id.to_owned();
         let path_owned = path.clone();
         let expected_cloned = expected_target.cloned();
-        let preferred_hash = self.capabilities.preferred_hash;
+        let preferred_hash = capabilities.preferred_hash;
         let lock_retry = self.lock_retry;
 
         // Phase 1: Pre-op validation, `ExpectedEntryState` check, and exclusive temp creation
@@ -1441,7 +1558,7 @@ impl StorageEndpoint for LocalEndpoint {
     #[allow(clippy::too_many_lines)]
     async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError> {
         let canonical_root = self.canonical_root.clone();
-        let capabilities = self.capabilities.clone();
+        let capabilities = self.runtime_state_snapshot().capabilities;
         let cache = self.raw_name_exceptions.clone();
         let path = path.clone();
 
@@ -1552,7 +1669,8 @@ impl StorageEndpoint for LocalEndpoint {
         target: &str,
         expected_target: &ExpectedEntryState,
     ) -> Result<FileEntry, StorageError> {
-        if !self.capabilities.supports_symlinks {
+        let state = self.runtime_state_snapshot();
+        if !state.capabilities.supports_symlinks {
             return Err(StorageError::Unsupported {
                 endpoint: self.id.clone(),
                 op: "create_symlink".to_owned(),
@@ -1560,8 +1678,8 @@ impl StorageEndpoint for LocalEndpoint {
         }
 
         let canonical_root = self.canonical_root.clone();
-        let platform = self.platform.clone();
-        let capabilities = self.capabilities.clone();
+        let platform = state.platform;
+        let capabilities = state.capabilities;
         let cache = self.raw_name_exceptions.clone();
         let job8 = self.job8.clone();
         let path = path.clone();
@@ -1700,15 +1818,16 @@ impl StorageEndpoint for LocalEndpoint {
         expected_source: &ExpectedEntryState,
         expected_target: &ExpectedEntryState,
     ) -> Result<FileEntry, StorageError> {
-        if !self.capabilities.supports_server_side_move {
+        let state = self.runtime_state_snapshot();
+        if !state.capabilities.supports_server_side_move {
             return Err(StorageError::Unsupported {
                 endpoint: self.id.clone(),
                 op: "move_entry_if_unchanged".to_owned(),
             });
         }
 
-        let is_case_only = self.capabilities.is_case_only_rename(from, to);
-        if is_case_only && !self.capabilities.supports_case_only_rename {
+        let is_case_only = state.capabilities.is_case_only_rename(from, to);
+        if is_case_only && !state.capabilities.supports_case_only_rename {
             return Err(StorageError::Unsupported {
                 endpoint: self.id.clone(),
                 op: "case_only_rename".to_owned(),
@@ -1716,8 +1835,8 @@ impl StorageEndpoint for LocalEndpoint {
         }
 
         let canonical_root = self.canonical_root.clone();
-        let platform = self.platform.clone();
-        let capabilities = self.capabilities.clone();
+        let platform = state.platform;
+        let capabilities = state.capabilities;
         let cache = self.raw_name_exceptions.clone();
         let id = self.id.clone();
         let from = from.clone();
@@ -1868,8 +1987,9 @@ impl StorageEndpoint for LocalEndpoint {
         expected: &ExpectedEntryState,
     ) -> Result<(), StorageError> {
         let canonical_root = self.canonical_root.clone();
-        let platform = self.platform.clone();
-        let capabilities = self.capabilities.clone();
+        let state = self.runtime_state_snapshot();
+        let platform = state.platform;
+        let capabilities = state.capabilities;
         let cache = self.raw_name_exceptions.clone();
         let path = path.clone();
         let expected = expected.clone();
@@ -1932,7 +2052,8 @@ impl StorageEndpoint for LocalEndpoint {
         path: &RelPath,
         alg: HashAlgorithm,
     ) -> Result<ContentHash, StorageError> {
-        if !self.capabilities.supported_hashes.contains(&alg) {
+        let capabilities = self.runtime_state_snapshot().capabilities;
+        if !capabilities.supported_hashes.contains(&alg) {
             return Err(StorageError::Unsupported {
                 endpoint: self.id.clone(),
                 op: format!("compute_hash({alg:?})"),
@@ -1942,7 +2063,6 @@ impl StorageEndpoint for LocalEndpoint {
         let canonical_root = self.canonical_root.clone();
         let path = path.clone();
         let follow = self.symlink_policy == SymlinkPolicy::Follow;
-        let capabilities = self.capabilities.clone();
         let cache = self.raw_name_exceptions.clone();
 
         run_blocking(move || {
@@ -1978,7 +2098,8 @@ impl StorageEndpoint for LocalEndpoint {
         path: &RelPath,
         alg: HashAlgorithm,
     ) -> Result<ContentHash, StorageError> {
-        if !self.capabilities.supported_hashes.contains(&alg) {
+        let capabilities = self.runtime_state_snapshot().capabilities;
+        if !capabilities.supported_hashes.contains(&alg) {
             return Err(StorageError::Unsupported {
                 endpoint: self.id.clone(),
                 op: format!("compute_temp_hash({alg:?})"),
@@ -1986,7 +2107,6 @@ impl StorageEndpoint for LocalEndpoint {
         }
 
         let canonical_root = self.canonical_root.clone();
-        let capabilities = self.capabilities.clone();
         let cache = self.raw_name_exceptions.clone();
         let job8 = self.job8.clone();
         let op_id = op_id.to_owned();
@@ -2018,5 +2138,258 @@ impl LockRetryConfig {
             base_delay,
             max_delay,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    struct UnitTempDir {
+        path: PathBuf,
+    }
+
+    impl UnitTempDir {
+        fn new(tag: &str) -> Self {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock after epoch")
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "sumsync_local_unit_{tag}_{}_{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).expect("create unit temp dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for UnitTempDir {
+        fn drop(&mut self) {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o700));
+            }
+            #[cfg(windows)]
+            {
+                use std::process::Command;
+                let _ = Command::new("icacls")
+                    .arg(&self.path)
+                    .args(["/remove:d", "*S-1-1-0"])
+                    .status();
+            }
+            let _ = fs::remove_dir_all(os::to_extended_path(&self.path));
+        }
+    }
+
+    fn make_dir_read_only(path: &Path) -> bool {
+        if os::is_running_as_root() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o555))
+                .expect("chmod 0555 temp root");
+            true
+        }
+        #[cfg(windows)]
+        {
+            use std::process::Command;
+            let status = Command::new("icacls")
+                .arg(path)
+                .args(["/deny", "*S-1-1-0:(WD,AD)"])
+                .status()
+                .expect("invoke icacls /deny WD,AD");
+            assert!(status.success(), "icacls /deny WD,AD failed: {status}");
+            true
+        }
+    }
+
+    #[test]
+    fn apply_case_sensitivity_probe_narrows_and_falls_back_conservatively() {
+        let mut caps = EndpointCapabilities::macos_apfs();
+        assert_eq!(caps.case_folding, CaseFoldingMode::UnicodeFull);
+        assert!(!caps.supports_case_only_rename);
+        assert!(!caps.is_case_sensitive());
+
+        // Case-sensitive volume -> narrow to None and enable direct case-only rename.
+        apply_case_sensitivity_probe(&mut caps, Some(true));
+        assert_eq!(caps.case_folding, CaseFoldingMode::None);
+        assert!(caps.supports_case_only_rename);
+        assert!(caps.is_case_sensitive());
+
+        // Case-insensitive collision -> conservative UnicodeFull.
+        apply_case_sensitivity_probe(&mut caps, Some(false));
+        assert_eq!(caps.case_folding, CaseFoldingMode::UnicodeFull);
+        assert!(!caps.supports_case_only_rename);
+        assert!(!caps.is_case_sensitive());
+
+        // Narrow again, then simulate read-only / failed probe (`None`) -> must revert to UnicodeFull.
+        apply_case_sensitivity_probe(&mut caps, Some(true));
+        assert_eq!(caps.case_folding, CaseFoldingMode::None);
+        apply_case_sensitivity_probe(&mut caps, None);
+        assert_eq!(caps.case_folding, CaseFoldingMode::UnicodeFull);
+        assert!(!caps.supports_case_only_rename);
+        assert!(!caps.is_case_sensitive());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn probe_root_dynamic_case_probe_end_to_end_and_read_only_fallback() {
+        let dir = UnitTempDir::new("dyn_case_probe");
+        let ep = LocalEndpoint::new("dyn_probe", dir.path())
+            .expect("open LocalEndpoint")
+            .with_job_id("probejob")
+            .with_forced_dynamic_case_probe();
+
+        // Starts on the safe conservative default `EndpointCapabilities::macos_apfs()` (`UnicodeFull`).
+        assert_eq!(ep.capabilities(), EndpointCapabilities::macos_apfs());
+        assert_eq!(ep.capabilities().case_folding, CaseFoldingMode::UnicodeFull);
+        assert!(!ep.capabilities().supports_case_only_rename);
+
+        // Clone before probing shares the runtime state so all clones observe probed capabilities.
+        let ep_clone = ep.clone();
+
+        let info = ep.probe_root().await.expect("probe_root succeeds");
+        assert_ne!(info.fingerprint, "");
+        assert!(info.root_id.is_none());
+
+        // Zero probe temp files may remain on disk.
+        let leftover: Vec<_> = fs::read_dir(dir.path())
+            .expect("read_dir after probe_root")
+            .map(|e| e.expect("entry").file_name())
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "probe_root must clean up all probe temp files, found {leftover:?}"
+        );
+
+        // Verify probed capabilities match actual host FS behavior and update all clones.
+        assert_eq!(ep.capabilities(), ep_clone.capabilities());
+        let expected_case_sensitive =
+            os::probe_directory_case_sensitivity(dir.path(), "chkprobe").expect("writable dir");
+
+        let upper = RelPath::new("Readme.md").unwrap();
+        let lower = RelPath::new("readme.md").unwrap();
+
+        ep.write_stream(
+            "op-upper",
+            &upper,
+            5,
+            1_700_000_000_000,
+            Box::pin(Cursor::new(&b"UPPER"[..])),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .expect("write Readme.md");
+
+        if expected_case_sensitive {
+            assert_eq!(ep.capabilities().case_folding, CaseFoldingMode::None);
+            assert!(ep.capabilities().supports_case_only_rename);
+            assert!(ep.capabilities().is_case_sensitive());
+
+            // Legitimate Readme.md / readme.md pair must coexist without false collision.
+            ep.write_stream(
+                "op-lower",
+                &lower,
+                5,
+                1_700_000_000_000,
+                Box::pin(Cursor::new(&b"lower"[..])),
+                Some(&ExpectedEntryState::absent()),
+                VerifyPolicy::StreamHash,
+                None,
+                CheckpointCallback::noop(),
+                PreCommitHook::noop(),
+            )
+            .await
+            .expect("case-sensitive probe narrowing must allow Readme.md and readme.md to coexist");
+        } else {
+            assert_eq!(ep.capabilities().case_folding, CaseFoldingMode::UnicodeFull);
+            assert!(!ep.capabilities().supports_case_only_rename);
+            assert!(!ep.capabilities().is_case_sensitive());
+
+            // Case-insensitive volume must block colliding readme.md cleanly.
+            let err = ep
+                .write_stream(
+                    "op-lower",
+                    &lower,
+                    5,
+                    1_700_000_000_000,
+                    Box::pin(Cursor::new(&b"lower"[..])),
+                    Some(&ExpectedEntryState::absent()),
+                    VerifyPolicy::StreamHash,
+                    None,
+                    CheckpointCallback::noop(),
+                    PreCommitHook::noop(),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, StorageError::PreconditionFailed { .. }));
+        }
+
+        // Making the root read-only MUST fall back conservatively to `CaseFoldingMode::UnicodeFull`
+        // (even if previously narrowed to `CaseFoldingMode::None`).
+        if make_dir_read_only(dir.path()) {
+            let info_ro = ep
+                .probe_root()
+                .await
+                .expect("probe_root succeeds on read-only root");
+            assert_eq!(info_ro, info);
+            assert_eq!(ep.capabilities().case_folding, CaseFoldingMode::UnicodeFull);
+            assert!(!ep.capabilities().supports_case_only_rename);
+            assert!(!ep.capabilities().is_case_sensitive());
+
+            let has_probe_temps = fs::read_dir(dir.path())
+                .expect("read_dir on read-only root")
+                .any(|e| {
+                    e.expect("entry")
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(crate::temp::TMP_PREFIX)
+                });
+            assert!(!has_probe_temps, "read-only probe_root must leave no temps");
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_root_preserves_explicit_capability_override_and_clone_isolation() {
+        let dir = UnitTempDir::new("cap_override");
+        let base_ep = LocalEndpoint::new("base", dir.path()).expect("open LocalEndpoint");
+        let base_caps = base_ep.capabilities();
+
+        // Cloned builder override must NOT mutate the original endpoint's capabilities.
+        let custom_ep = base_ep
+            .clone()
+            .with_capabilities(EndpointCapabilities::fat32_usb())
+            .with_volatile_file_ids(true);
+        assert_eq!(base_ep.capabilities(), base_caps);
+        assert_eq!(custom_ep.capabilities(), EndpointCapabilities::fat32_usb());
+
+        // Calling probe_root on the overridden endpoint preserves its explicit capability override.
+        let info = custom_ep.probe_root().await.expect("probe_root succeeds");
+        assert_ne!(info.fingerprint, "");
+        assert_eq!(custom_ep.capabilities(), EndpointCapabilities::fat32_usb());
+
+        // Volatile file_id override is also preserved across probe_root.
+        fs::write(dir.path().join("sample.txt"), b"ok").unwrap();
+        let entry = custom_ep
+            .stat(&RelPath::new("sample.txt").unwrap())
+            .await
+            .unwrap()
+            .expect("sample.txt exists");
+        assert!(entry.file_id.is_none());
     }
 }

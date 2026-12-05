@@ -6,15 +6,17 @@
 
 #![allow(unsafe_code)]
 
-use std::fs::{File, Metadata};
+use std::fs::{self, File, Metadata};
 use std::io::{self, ErrorKind};
-#[cfg(windows)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sumsync_model::EndpointCapabilities;
 
 use crate::error::StorageError;
+
+static CASE_PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Bounded retry backoff configuration for transient Windows sharing/AV-scanner locks
 /// (`ERROR_SHARING_VIOLATION` / `ERROR_LOCK_VIOLATION`).
@@ -38,16 +40,180 @@ impl Default for LockRetryConfig {
     }
 }
 
-/// Platform-detected root characteristics computed when opening a [`crate::LocalEndpoint`].
+/// Platform-detected root characteristics computed when opening or probing a [`crate::LocalEndpoint`].
 #[derive(Debug, Clone)]
 pub struct RootPlatformInfo {
     pub capabilities: EndpointCapabilities,
     pub emit_file_ids: bool,
     pub root_fingerprint: String,
+    /// `true` when the volume has mount- or volume-dependent case sensitivity that should be
+    /// dynamically probed in `LocalEndpoint::probe_root` (macOS APFS / native volumes).
+    pub needs_case_sensitivity_probe: bool,
+    /// `true` when OS volume flags already indicate a read-only mount.
+    pub is_read_only_mount: bool,
     #[cfg(unix)]
     pub root_dev: u64,
     #[cfg(windows)]
     pub root_volume_serial: Option<u64>,
+}
+
+/// Classifies a Linux `statfs.f_type` magic number into `(optional_label, is_fat_or_exfat)`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const fn classify_linux_fs_magic(f_type: u64) -> (Option<&'static str>, bool) {
+    const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
+    const EXFAT_SUPER_MAGIC: u64 = 0x2011_bab0;
+    const EXT4_SUPER_MAGIC: u64 = 0xef53;
+    const BTRFS_SUPER_MAGIC: u64 = 0x9123_683e;
+    const XFS_SUPER_MAGIC: u64 = 0x5846_5342;
+    const TMPFS_MAGIC: u64 = 0x0102_1994;
+    const OVERLAYFS_SUPER_MAGIC: u64 = 0x794c_7630;
+    const ZFS_SUPER_MAGIC: u64 = 0x2fc1_2fc1;
+
+    match f_type {
+        MSDOS_SUPER_MAGIC => (Some("vfat"), true),
+        EXFAT_SUPER_MAGIC => (Some("exfat"), true),
+        EXT4_SUPER_MAGIC => (Some("ext4"), false),
+        BTRFS_SUPER_MAGIC => (Some("btrfs"), false),
+        XFS_SUPER_MAGIC => (Some("xfs"), false),
+        TMPFS_MAGIC => (Some("tmpfs"), false),
+        OVERLAYFS_SUPER_MAGIC => (Some("overlayfs"), false),
+        ZFS_SUPER_MAGIC => (Some("zfs"), false),
+        _ => (None, false),
+    }
+}
+
+/// Classifies a macOS `statfs.f_fstypename` into
+/// `(capabilities, emit_file_ids, needs_case_sensitivity_probe)`.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn classify_macos_fs_name(fs_name: Option<&str>) -> (EndpointCapabilities, bool, bool) {
+    let is_fat_or_exfat = fs_name.is_some_and(|name| {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "msdos" | "fat" | "fat32" | "exfat"
+        )
+    });
+    if is_fat_or_exfat {
+        (EndpointCapabilities::fat32_usb(), false, false)
+    } else {
+        (EndpointCapabilities::macos_apfs(), true, true)
+    }
+}
+
+/// Classifies a Windows `GetVolumeInformationW` filesystem name into
+/// `(capabilities, emit_file_ids)`.
+#[cfg(any(windows, test))]
+pub(crate) fn classify_windows_fs_name(fs_name: Option<&str>) -> (EndpointCapabilities, bool) {
+    let is_volatile = fs_name.is_some_and(|name| {
+        matches!(
+            name.to_ascii_uppercase().as_str(),
+            "FAT" | "FAT32" | "EXFAT"
+        )
+    });
+    if is_volatile {
+        (EndpointCapabilities::fat32_usb(), false)
+    } else {
+        (EndpointCapabilities::windows_ntfs(), true)
+    }
+}
+
+struct ProbeFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl ProbeFileGuard {
+    const fn unarmed() -> Self {
+        Self { path: None }
+    }
+
+    fn arm(&mut self, path: PathBuf) {
+        self.path = Some(path);
+    }
+}
+
+impl Drop for ProbeFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.path {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Dynamically probes whether `dir` is case-sensitive by creating two job-scoped temporary
+/// probe files differing strictly by ASCII case (`.sumsync.tmp.<job8>.probe_<pid>_<seq>_<ns>_{a,A}`)
+/// and removing both immediately on exit.
+///
+/// Returns:
+/// - `Some(true)` if both probe files coexist as distinct entries (case-sensitive volume)
+/// - `Some(false)` if the second probe collides with the first (case-insensitive volume)
+/// - `None` if `dir` is read-only or probing fails for any reason (caller MUST fall back
+///   conservatively to `CaseFoldingMode::UnicodeFull`)
+pub fn probe_directory_case_sensitivity(dir: &Path, job8: &str) -> Option<bool> {
+    let pid = std::process::id();
+    let seq = CASE_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+
+    let lower_name = crate::temp::temp_file_name(job8, &format!("probe_{pid}_{seq}_{nanos}_a"));
+    let upper_name = crate::temp::temp_file_name(job8, &format!("probe_{pid}_{seq}_{nanos}_A"));
+
+    let lower_path = to_extended_path(&dir.join(&lower_name));
+    let upper_path = to_extended_path(&dir.join(&upper_name));
+
+    // Declare cleanup guards BEFORE file handles so handles are always closed before `remove_file`
+    // runs on drop (required on Windows, safe on POSIX), even on early return or panic.
+    let mut lower_guard = ProbeFileGuard::unarmed();
+    let mut upper_guard = ProbeFileGuard::unarmed();
+
+    let lower_file = match open_temp_file_exclusive(&lower_path) {
+        Ok(file) => {
+            lower_guard.arm(lower_path.clone());
+            file
+        }
+        Err(_) => return None,
+    };
+
+    match open_temp_file_exclusive(&upper_path) {
+        Ok(upper_file) => {
+            upper_guard.arm(upper_path.clone());
+            let distinct = imp::are_probe_files_distinct(
+                &lower_path,
+                &lower_file,
+                &lower_name,
+                &upper_path,
+                &upper_file,
+                &upper_name,
+            );
+            drop(upper_file);
+            drop(lower_file);
+            distinct
+        }
+        Err(err) if imp::is_already_exists_error(&err) => {
+            let lower_still_present =
+                lower_file.metadata().is_ok() && fs::symlink_metadata(&lower_path).is_ok();
+            drop(lower_file);
+            lower_still_present.then_some(false)
+        }
+        Err(_) => {
+            drop(lower_file);
+            None
+        }
+    }
+}
+
+/// Returns `true` when the current process runs as Unix `root` (`euid == 0`), which bypasses
+/// POSIX DAC mode bits in permission tests.
+#[cfg(test)]
+pub fn is_running_as_root() -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: `geteuid` has no preconditions and is always safe to call.
+        unsafe { libc::geteuid() == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 /// Stable directory identity used by the `SymlinkPolicy::Follow` cycle guard.
@@ -157,7 +323,9 @@ mod imp {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
 
-    use sumsync_model::{EndpointCapabilities, RelPath};
+    #[cfg(not(target_os = "macos"))]
+    use sumsync_model::EndpointCapabilities;
+    use sumsync_model::RelPath;
 
     use super::{DirIdentity, LockRetryConfig, RootPlatformInfo, map_io_error};
     use crate::error::StorageError;
@@ -166,13 +334,91 @@ mod imp {
         path.to_path_buf()
     }
 
+    pub fn is_root_unavailable_error(err: &io::Error) -> bool {
+        if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) {
+            return true;
+        }
+        matches!(
+            err.raw_os_error(),
+            Some(
+                libc::ENOENT
+                    | libc::ENOTDIR
+                    | libc::ENOTCONN
+                    | libc::ESTALE
+                    | libc::ENODEV
+                    | libc::ENXIO
+            )
+        )
+    }
+
+    pub fn is_already_exists_error(err: &io::Error) -> bool {
+        err.kind() == ErrorKind::AlreadyExists || err.raw_os_error() == Some(libc::EEXIST)
+    }
+
+    pub fn are_probe_files_distinct(
+        lower_path: &Path,
+        lower_file: &File,
+        _lower_name: &str,
+        upper_path: &Path,
+        upper_file: &File,
+        _upper_name: &str,
+    ) -> Option<bool> {
+        let lower_fd_meta = lower_file.metadata().ok()?;
+        let upper_fd_meta = upper_file.metadata().ok()?;
+        if lower_fd_meta.nlink() == 0 || upper_fd_meta.nlink() == 0 {
+            return None;
+        }
+        // Verify both probe paths remain linked on disk as non-symlinks matching their open
+        // handles. If an external process or concurrent cleanup unlinked/replaced `lower_path`
+        // before `upper_path` was created on a case-insensitive volume, fail closed with `None`
+        // so `probe_root` falls back conservatively to `CaseFoldingMode::UnicodeFull`.
+        let lower_disk_meta = fs::symlink_metadata(lower_path).ok()?;
+        let upper_disk_meta = fs::symlink_metadata(upper_path).ok()?;
+        if lower_disk_meta.file_type().is_symlink() || upper_disk_meta.file_type().is_symlink() {
+            return None;
+        }
+        let lower_matches = lower_disk_meta.dev() == lower_fd_meta.dev()
+            && lower_disk_meta.ino() == lower_fd_meta.ino();
+        let upper_matches = upper_disk_meta.dev() == upper_fd_meta.dev()
+            && upper_disk_meta.ino() == upper_fd_meta.ino();
+        if !lower_matches || !upper_matches {
+            return None;
+        }
+        Some(
+            lower_fd_meta.dev() != upper_fd_meta.dev()
+                || lower_fd_meta.ino() != upper_fd_meta.ino(),
+        )
+    }
+
+    struct PosixFsInfo {
+        fs_label: String,
+        #[cfg(not(target_os = "macos"))]
+        is_fat_or_exfat: bool,
+        is_read_only_mount: bool,
+    }
+
+    fn query_posix_vfs_info(path: &Path) -> Option<(Option<u64>, bool)> {
+        let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: `libc::statvfs` is a C POD struct for which all-zero bit patterns are valid.
+        let mut buf: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `c_path` is a valid NUL-terminated path and `buf` is a writable `libc::statvfs`.
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &raw mut buf) };
+        if rc != 0 {
+            return None;
+        }
+        #[allow(clippy::unnecessary_cast)]
+        let fsid = buf.f_fsid as u64;
+        let is_read_only = (buf.f_flag & libc::ST_RDONLY) != 0;
+        Some(((fsid != 0).then_some(fsid), is_read_only))
+    }
+
     pub fn detect_root_platform_info(
         canonical_root: &Path,
     ) -> Result<RootPlatformInfo, StorageError> {
         let meta = fs::metadata(canonical_root).map_err(|err| {
-            if err.kind() == ErrorKind::NotFound {
+            if is_root_unavailable_error(&err) {
                 StorageError::RootUnavailable(format!(
-                    "root '{}' does not exist",
+                    "root '{}' is missing or unmounted: {err}",
                     canonical_root.display()
                 ))
             } else {
@@ -186,77 +432,151 @@ mod imp {
             )));
         }
 
+        // Verify the root directory itself is readable/accessible (catches `chmod 000` or
+        // disconnected FUSE mounts where `stat` via parent might succeed or fail with `ENOTCONN`).
+        let _rd = fs::read_dir(canonical_root).map_err(|err| {
+            if is_root_unavailable_error(&err) {
+                StorageError::RootUnavailable(format!(
+                    "root '{}' is missing or unmounted: {err}",
+                    canonical_root.display()
+                ))
+            } else {
+                map_io_error(&err, canonical_root.display())
+            }
+        })?;
+
         let root_dev = meta.dev();
         let root_ino = meta.ino();
-        let is_fat_or_exfat = detect_posix_fat_or_exfat(canonical_root);
+        let fs_info = query_posix_fs_info(canonical_root);
+        let (fsid, vfs_read_only) = query_posix_vfs_info(canonical_root).unwrap_or((None, false));
 
-        let capabilities = if is_fat_or_exfat {
-            EndpointCapabilities::fat32_usb()
-        } else if cfg!(target_os = "macos") {
-            EndpointCapabilities::macos_apfs()
+        #[cfg(target_os = "macos")]
+        let (capabilities, emit_file_ids, needs_case_sensitivity_probe) = {
+            let opt_name = (fs_info.fs_label != "unknown").then_some(fs_info.fs_label.as_str());
+            super::classify_macos_fs_name(opt_name)
+        };
+
+        #[cfg(not(target_os = "macos"))]
+        let (capabilities, emit_file_ids, needs_case_sensitivity_probe) = if fs_info.is_fat_or_exfat
+        {
+            (EndpointCapabilities::fat32_usb(), false, false)
         } else {
-            EndpointCapabilities::linux_ext4()
+            (EndpointCapabilities::linux_ext4(), true, false)
         };
 
         let os_tag = if cfg!(target_os = "macos") {
             "macos"
+        } else if cfg!(target_os = "linux") {
+            "linux"
         } else {
             "posix"
         };
 
+        let vol_token = match fsid {
+            Some(id) => format!("fsid:{id:016x}"),
+            None => format!("dev:{root_dev:016x}"),
+        };
+        let dir_token = if emit_file_ids {
+            format!("{root_ino:016x}")
+        } else {
+            let path_hash = blake3::hash(canonical_root.as_os_str().as_bytes()).to_hex();
+            path_hash[..16].to_owned()
+        };
+
         Ok(RootPlatformInfo {
             capabilities,
-            emit_file_ids: !is_fat_or_exfat,
-            root_fingerprint: format!("local:{os_tag}:{root_dev}:{root_ino}"),
+            emit_file_ids,
+            root_fingerprint: format!(
+                "local:{os_tag}:{}:{vol_token}:{dir_token}",
+                fs_info.fs_label
+            ),
+            needs_case_sensitivity_probe,
+            is_read_only_mount: fs_info.is_read_only_mount || vfs_read_only,
             root_dev,
         })
     }
 
     #[cfg(target_os = "linux")]
-    fn detect_posix_fat_or_exfat(path: &Path) -> bool {
-        const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
-        const EXFAT_SUPER_MAGIC: u64 = 0x2011_bab0;
-
+    fn query_posix_fs_info(path: &Path) -> PosixFsInfo {
         let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
-            return false;
+            return PosixFsInfo {
+                fs_label: "unknown".to_owned(),
+                is_fat_or_exfat: false,
+                is_read_only_mount: false,
+            };
         };
         // SAFETY: `libc::statfs` is a C POD struct for which all-zero bit patterns are valid.
         let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
         // SAFETY: `c_path` is a valid NUL-terminated path and `buf` is a writable `libc::statfs`.
         let rc = unsafe { libc::statfs(c_path.as_ptr(), &raw mut buf) };
         if rc != 0 {
-            return false;
+            return PosixFsInfo {
+                fs_label: "unknown".to_owned(),
+                is_fat_or_exfat: false,
+                is_read_only_mount: false,
+            };
         }
         #[allow(clippy::cast_sign_loss, clippy::unnecessary_cast)]
         let f_type = (buf.f_type as u64) & 0xffff_ffff;
-        f_type == MSDOS_SUPER_MAGIC || f_type == EXFAT_SUPER_MAGIC
+        let (known_label, is_fat_or_exfat) = super::classify_linux_fs_magic(f_type);
+        let fs_label = known_label.map_or_else(|| format!("0x{f_type:x}"), ToOwned::to_owned);
+        PosixFsInfo {
+            fs_label,
+            is_fat_or_exfat,
+            is_read_only_mount: false,
+        }
     }
 
     #[cfg(target_os = "macos")]
-    fn detect_posix_fat_or_exfat(path: &Path) -> bool {
-        use std::ffi::CStr;
-
+    fn query_posix_fs_info(path: &Path) -> PosixFsInfo {
         let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
-            return false;
+            return PosixFsInfo {
+                fs_label: "unknown".to_owned(),
+                is_read_only_mount: false,
+            };
         };
         // SAFETY: `libc::statfs` is a C POD struct for which all-zero bit patterns are valid.
         let mut buf: libc::statfs = unsafe { std::mem::zeroed() };
         // SAFETY: `c_path` is a valid NUL-terminated path and `buf` is a writable `libc::statfs`.
         let rc = unsafe { libc::statfs(c_path.as_ptr(), &raw mut buf) };
         if rc != 0 {
-            return false;
+            return PosixFsInfo {
+                fs_label: "unknown".to_owned(),
+                is_read_only_mount: false,
+            };
         }
-        // SAFETY: `f_fstypename` is NUL-terminated by the kernel on successful `statfs`.
-        let fs_name = unsafe { CStr::from_ptr(buf.f_fstypename.as_ptr()) }.to_string_lossy();
-        matches!(
-            fs_name.to_ascii_lowercase().as_str(),
-            "msdos" | "fat" | "fat32" | "exfat"
-        )
+        let name_bytes: Vec<u8> = buf
+            .f_fstypename
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| {
+                #[allow(clippy::cast_sign_loss, clippy::unnecessary_cast)]
+                {
+                    c as u8
+                }
+            })
+            .collect();
+        let raw_name = String::from_utf8_lossy(&name_bytes).to_ascii_lowercase();
+        let fs_label = if raw_name.is_empty() {
+            "unknown".to_owned()
+        } else {
+            raw_name
+        };
+        let rdonly_flag = u32::try_from(libc::MNT_RDONLY).unwrap_or(1);
+        let is_read_only_mount = (buf.f_flags & rdonly_flag) != 0;
+        PosixFsInfo {
+            fs_label,
+            is_read_only_mount,
+        }
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    fn detect_posix_fat_or_exfat(_path: &Path) -> bool {
-        false
+    fn query_posix_fs_info(_path: &Path) -> PosixFsInfo {
+        PosixFsInfo {
+            fs_label: "unix".to_owned(),
+            is_fat_or_exfat: false,
+            is_read_only_mount: false,
+        }
     }
 
     pub fn entry_file_id(
@@ -568,12 +888,14 @@ mod imp {
     use std::path::{Component, Path, PathBuf, Prefix};
     use std::ptr;
 
-    use sumsync_model::{EndpointCapabilities, RelPath};
+    use sumsync_model::RelPath;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_DIRECTORY, ERROR_FILE_EXISTS,
-        ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION, ERROR_NO_MORE_FILES,
-        ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND, ERROR_PRIVILEGE_NOT_HELD,
-        ERROR_SHARING_VIOLATION, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BAD_NET_NAME,
+        ERROR_BAD_NETPATH, ERROR_DEV_NOT_EXIST, ERROR_DIRECTORY, ERROR_FILE_EXISTS,
+        ERROR_FILE_NOT_FOUND, ERROR_INVALID_DRIVE, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION,
+        ERROR_NO_MORE_FILES, ERROR_NOT_READY, ERROR_NOT_SUPPORTED, ERROR_PATH_NOT_FOUND,
+        ERROR_PRIVILEGE_NOT_HELD, ERROR_SHARING_VIOLATION, ERROR_UNRECOGNIZED_VOLUME, HANDLE,
+        INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
@@ -591,6 +913,57 @@ mod imp {
 
     const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
     const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    const FILE_READ_ONLY_VOLUME: u32 = 0x0008_0000;
+
+    pub fn is_root_unavailable_error(err: &io::Error) -> bool {
+        if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) {
+            return true;
+        }
+        matches!(
+            err.raw_os_error().map(|c| u32::try_from(c).unwrap_or(0)),
+            Some(
+                ERROR_FILE_NOT_FOUND
+                    | ERROR_PATH_NOT_FOUND
+                    | ERROR_INVALID_DRIVE
+                    | ERROR_NOT_READY
+                    | ERROR_BAD_NETPATH
+                    | ERROR_DEV_NOT_EXIST
+                    | ERROR_BAD_NET_NAME
+                    | ERROR_UNRECOGNIZED_VOLUME
+                    | ERROR_DIRECTORY
+            )
+        )
+    }
+
+    pub fn is_already_exists_error(err: &io::Error) -> bool {
+        is_already_exists_win(err)
+    }
+
+    pub fn are_probe_files_distinct(
+        lower_path: &Path,
+        lower_file: &File,
+        lower_name: &str,
+        upper_path: &Path,
+        upper_file: &File,
+        upper_name: &str,
+    ) -> Option<bool> {
+        use std::ffi::OsStr;
+        use std::os::windows::io::AsRawHandle;
+
+        let lower_exact = exact_on_disk_basename(lower_path).ok()??;
+        let upper_exact = exact_on_disk_basename(upper_path).ok()??;
+        if lower_exact != OsStr::new(lower_name) || upper_exact != OsStr::new(upper_name) {
+            return Some(false);
+        }
+        let id_a = query_handle_file_identity(lower_file.as_raw_handle().cast()).ok()?;
+        let id_b = query_handle_file_identity(upper_file.as_raw_handle().cast()).ok()?;
+        let disk_a = query_file_identity(lower_path, false).ok()?;
+        let disk_b = query_file_identity(upper_path, false).ok()?;
+        if disk_a != id_a || disk_b != id_b {
+            return None;
+        }
+        Some(id_a != id_b)
+    }
 
     struct OwnedHandle(HANDLE);
 
@@ -870,7 +1243,7 @@ mod imp {
         }
     }
 
-    fn query_volume_fs_and_serial(path: &Path) -> io::Result<(String, u32)> {
+    fn query_volume_info(path: &Path) -> io::Result<(String, u32, u32)> {
         let wide_path = encode_wide_nul(path);
         let mut vol_root = vec![0u16; wide_path.len().saturating_add(2).max(260)];
         let vol_root_len = u32::try_from(vol_root.len()).unwrap_or(u32::MAX);
@@ -883,10 +1256,11 @@ mod imp {
         }
 
         let mut serial: u32 = 0;
+        let mut fs_flags: u32 = 0;
         let mut fs_name = [0u16; 64];
         let fs_name_len = u32::try_from(fs_name.len()).unwrap_or(64);
         // SAFETY: `vol_root` is NUL-terminated UTF-16 written by `GetVolumePathNameW`,
-        // `serial` and `fs_name` are valid writable out-parameters.
+        // `serial`, `fs_flags`, and `fs_name` are valid writable out-parameters.
         let ok = unsafe {
             GetVolumeInformationW(
                 vol_root.as_ptr(),
@@ -894,7 +1268,7 @@ mod imp {
                 0,
                 &raw mut serial,
                 ptr::null_mut(),
-                ptr::null_mut(),
+                &raw mut fs_flags,
                 fs_name.as_mut_ptr(),
                 fs_name_len,
             )
@@ -907,7 +1281,11 @@ mod imp {
             .iter()
             .position(|&c| c == 0)
             .unwrap_or(fs_name.len());
-        Ok((String::from_utf16_lossy(&fs_name[..nul_pos]), serial))
+        Ok((
+            String::from_utf16_lossy(&fs_name[..nul_pos]),
+            serial,
+            fs_flags,
+        ))
     }
 
     pub fn detect_root_platform_info(
@@ -915,9 +1293,9 @@ mod imp {
     ) -> Result<RootPlatformInfo, StorageError> {
         let ext = to_extended_path(canonical_root);
         let meta = fs::metadata(&ext).map_err(|err| {
-            if err.kind() == ErrorKind::NotFound {
+            if is_root_unavailable_error(&err) {
                 StorageError::RootUnavailable(format!(
-                    "root '{}' does not exist",
+                    "root '{}' is missing or unmounted: {err}",
                     canonical_root.display()
                 ))
             } else {
@@ -931,48 +1309,64 @@ mod imp {
             )));
         }
 
-        let (fs_name, vol_serial_32) = match query_volume_fs_and_serial(&ext) {
-            Ok((name, serial)) => (Some(name), Some(serial)),
-            Err(_) => (None, None),
+        // Verify the root directory itself is readable/accessible (catches ACL read-deny or
+        // disconnected volumes where cached attributes might still succeed).
+        let _rd = fs::read_dir(&ext).map_err(|err| {
+            if is_root_unavailable_error(&err) {
+                StorageError::RootUnavailable(format!(
+                    "root '{}' is missing or unmounted: {err}",
+                    canonical_root.display()
+                ))
+            } else {
+                map_io_error(&err, canonical_root.display())
+            }
+        })?;
+
+        let (fs_name, vol_serial_32, fs_flags) = match query_volume_info(&ext) {
+            Ok((name, serial, flags)) => {
+                let name = (!name.is_empty()).then_some(name);
+                (name, Some(serial), Some(flags))
+            }
+            Err(_) => (None, None, None),
         };
 
-        let is_volatile_fs = fs_name.as_deref().is_some_and(|name| {
-            matches!(
-                name.to_ascii_uppercase().as_str(),
-                "FAT" | "FAT32" | "EXFAT"
-            )
-        });
-
-        let capabilities = if is_volatile_fs {
-            EndpointCapabilities::fat32_usb()
-        } else {
-            EndpointCapabilities::windows_ntfs()
-        };
+        let (capabilities, emit_file_ids) = super::classify_windows_fs_name(fs_name.as_deref());
+        let is_read_only_mount = fs_flags.is_some_and(|flags| flags & FILE_READ_ONLY_VOLUME != 0);
 
         let root_identity = query_file_identity(&ext, true).ok();
         let root_volume_serial = root_identity
             .map(|(vol, _)| vol)
             .or_else(|| vol_serial_32.map(u64::from));
 
+        let hash_extended_path = |path: &Path| -> String {
+            let mut hasher = blake3::Hasher::new();
+            for unit in path.as_os_str().encode_wide() {
+                hasher.update(&unit.to_le_bytes());
+            }
+            hasher.finalize().to_hex()[..16].to_owned()
+        };
+
         let fs_label = fs_name.as_deref().unwrap_or("unknown");
         let root_fingerprint = match (root_identity, vol_serial_32) {
-            (Some((vol, fid)), _) if !is_volatile_fs => {
+            (Some((vol, fid)), _) if emit_file_ids && fid != 0 => {
                 format!("local:win:{fs_label}:{vol:016x}:{fid:032x}")
             }
             (_, Some(serial)) => {
-                let path_hash = blake3::hash(ext.to_string_lossy().as_bytes()).to_hex();
-                format!("local:win:{fs_label}:{serial:08x}:{}", &path_hash[..16])
+                let path_hash = hash_extended_path(&ext);
+                format!("local:win:{fs_label}:{serial:08x}:{path_hash}")
             }
             _ => {
-                let path_hash = blake3::hash(ext.to_string_lossy().as_bytes()).to_hex();
-                format!("local:win:{fs_label}:{}", &path_hash[..16])
+                let path_hash = hash_extended_path(&ext);
+                format!("local:win:{fs_label}:{path_hash}")
             }
         };
 
         Ok(RootPlatformInfo {
             capabilities,
-            emit_file_ids: !is_volatile_fs,
+            emit_file_ids,
             root_fingerprint,
+            needs_case_sensitivity_probe: false,
+            is_read_only_mount,
             root_volume_serial,
         })
     }
@@ -1523,9 +1917,9 @@ mod imp {
 pub use imp::exact_on_disk_basename;
 pub use imp::{
     atomic_rename_replace, create_platform_symlink, detect_root_platform_info, dir_identity,
-    entry_file_id, entry_unix_mode, is_symlink_or_junction, open_regular_file_readonly,
-    open_temp_file_exclusive, remove_empty_dir, remove_entry_non_dir, remove_temp_entry,
-    rename_noreplace, sync_dir, sync_parent_dir, to_extended_path,
+    entry_file_id, entry_unix_mode, is_root_unavailable_error, is_symlink_or_junction,
+    open_regular_file_readonly, open_temp_file_exclusive, remove_empty_dir, remove_entry_non_dir,
+    remove_temp_entry, rename_noreplace, sync_dir, sync_parent_dir, to_extended_path,
 };
 
 #[cfg(test)]
@@ -1651,6 +2045,242 @@ mod tests {
         assert_eq!(fs::read(&src).unwrap(), b"source");
         assert_eq!(fs::read(&dst).unwrap(), b"existing");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_filesystem_classification_handles_ntfs_refs_and_fat_exfat() {
+        use sumsync_model::CaseFoldingMode;
+
+        for stable in [Some("NTFS"), Some("ntfs"), Some("ReFS"), None] {
+            let (caps, emit_ids) = classify_windows_fs_name(stable);
+            assert_eq!(caps, EndpointCapabilities::windows_ntfs());
+            assert_eq!(caps.case_folding, CaseFoldingMode::UnicodeSimple);
+            assert_eq!(caps.mtime_granularity_ms, 1);
+            assert!(caps.supports_symlinks);
+            assert!(emit_ids, "expected emit_file_ids=true for {stable:?}");
+        }
+
+        for volatile in [
+            Some("FAT"),
+            Some("FAT32"),
+            Some("fat32"),
+            Some("exFAT"),
+            Some("EXFAT"),
+        ] {
+            let (caps, emit_ids) = classify_windows_fs_name(volatile);
+            assert_eq!(caps, EndpointCapabilities::fat32_usb());
+            assert_eq!(caps.case_folding, CaseFoldingMode::UnicodeSimple);
+            assert_eq!(caps.mtime_granularity_ms, 2_000);
+            assert!(!caps.supports_symlinks);
+            assert!(!emit_ids, "expected emit_file_ids=false for {volatile:?}");
+        }
+    }
+
+    #[test]
+    fn linux_and_macos_filesystem_classification_handles_native_and_fat_exfat() {
+        use sumsync_model::CaseFoldingMode;
+
+        assert_eq!(classify_linux_fs_magic(0x4d44), (Some("vfat"), true));
+        assert_eq!(classify_linux_fs_magic(0x2011_bab0), (Some("exfat"), true));
+        assert_eq!(classify_linux_fs_magic(0xef53), (Some("ext4"), false));
+        assert_eq!(classify_linux_fs_magic(0x9123_683e), (Some("btrfs"), false));
+        assert_eq!(classify_linux_fs_magic(0x5846_5342), (Some("xfs"), false));
+        assert_eq!(classify_linux_fs_magic(0x0102_1994), (Some("tmpfs"), false));
+        assert_eq!(classify_linux_fs_magic(0xdead_beef), (None, false));
+
+        for apfs_like in [Some("apfs"), Some("APFS"), Some("hfs"), None] {
+            let (caps, emit_ids, needs_probe) = classify_macos_fs_name(apfs_like);
+            assert_eq!(caps, EndpointCapabilities::macos_apfs());
+            assert_eq!(caps.case_folding, CaseFoldingMode::UnicodeFull);
+            assert!(!caps.supports_case_only_rename);
+            assert!(emit_ids);
+            assert!(needs_probe);
+        }
+
+        for fat_like in [
+            Some("msdos"),
+            Some("FAT"),
+            Some("fat32"),
+            Some("exfat"),
+            Some("EXFAT"),
+        ] {
+            let (caps, emit_ids, needs_probe) = classify_macos_fs_name(fat_like);
+            assert_eq!(caps, EndpointCapabilities::fat32_usb());
+            assert_eq!(caps.mtime_granularity_ms, 2_000);
+            assert!(!emit_ids);
+            assert!(!needs_probe);
+        }
+    }
+
+    #[test]
+    fn probe_directory_case_sensitivity_cleans_up_and_falls_back_when_read_only() {
+        struct ReadOnlyRestore(PathBuf);
+        impl Drop for ReadOnlyRestore {
+            fn drop(&mut self) {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+                }
+                #[cfg(windows)]
+                {
+                    use std::process::Command;
+                    let _ = Command::new("icacls")
+                        .arg(&self.0)
+                        .args(["/remove:d", "*S-1-1-0"])
+                        .status();
+                }
+                let _ = fs::remove_dir_all(to_extended_path(&self.0));
+            }
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "sumsync_os_case_probe_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let _restore = ReadOnlyRestore(dir.clone());
+
+        let probed = probe_directory_case_sensitivity(&dir, "probe001");
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            probed,
+            Some(true),
+            "Linux ext4/POSIX should probe case-sensitive"
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            probed,
+            Some(false),
+            "Windows NTFS should probe case-insensitive"
+        );
+        #[cfg(target_os = "macos")]
+        assert!(
+            probed.is_some(),
+            "writable macOS APFS volume should yield a definite probe result"
+        );
+
+        let leftover: Vec<_> = fs::read_dir(&dir)
+            .expect("read dir after probe")
+            .map(|e| e.expect("dir entry").file_name())
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "probe must leave zero temp files behind, found {leftover:?}"
+        );
+
+        // Missing directory returns None cleanly.
+        assert_eq!(
+            probe_directory_case_sensitivity(&dir.join("missing_sub"), "probe001"),
+            None
+        );
+
+        // Read-only directory must return None (triggering conservative UnicodeFull fallback).
+        if !is_running_as_root() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o555))
+                    .expect("chmod 0555 dir");
+            }
+            #[cfg(windows)]
+            {
+                use std::process::Command;
+                let status = Command::new("icacls")
+                    .arg(&dir)
+                    .args(["/deny", "*S-1-1-0:(WD,AD)"])
+                    .status()
+                    .expect("invoke icacls /deny WD,AD");
+                assert!(status.success(), "icacls /deny WD,AD failed: {status}");
+            }
+
+            assert_eq!(
+                probe_directory_case_sensitivity(&dir, "probe001"),
+                None,
+                "read-only directory must return None from case-sensitivity probe"
+            );
+            let leftover_ro: Vec<_> = fs::read_dir(&dir)
+                .expect("read_dir still succeeds on read-only dir")
+                .map(|e| e.expect("dir entry").file_name())
+                .collect();
+            assert!(
+                leftover_ro.is_empty(),
+                "read-only probe must leave zero temp files, found {leftover_ro:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_are_probe_files_distinct_fails_closed_when_lower_probe_is_unlinked_or_replaced() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock after epoch")
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "sumsync_os_probe_unlink_race_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        // 1. Unlinking `lower_path` while its fd remains open (nlink == 0) before `upper_path` is
+        //    created MUST return `None` (conservative fallback), NEVER `Some(true)`.
+        let lower_path = dir.join("probe_race_a");
+        let upper_path = dir.join("probe_race_A");
+        let lower_file = open_temp_file_exclusive(&lower_path).expect("create lower probe");
+        fs::remove_file(&lower_path).expect("simulate external unlink of lower probe");
+        let upper_file = open_temp_file_exclusive(&upper_path).expect("create upper probe");
+
+        assert_eq!(
+            imp::are_probe_files_distinct(
+                &lower_path,
+                &lower_file,
+                "probe_race_a",
+                &upper_path,
+                &upper_file,
+                "probe_race_A",
+            ),
+            None,
+            "unlinked lower probe must fail closed with None rather than misclassifying case-sensitivity"
+        );
+        drop(upper_file);
+        drop(lower_file);
+        let _ = fs::remove_file(&upper_path);
+
+        // 2. Even if `replaced_lower_fd` still has `nlink > 0` via another link, replacing
+        //    `replaced_lower_path` with a different inode MUST fail closed with `None`.
+        let replaced_lower_path = dir.join("probe_replace_a");
+        let replaced_upper_path = dir.join("probe_replace_A");
+        let saved_link = dir.join("probe_saved_hardlink");
+        let replaced_lower_fd =
+            open_temp_file_exclusive(&replaced_lower_path).expect("create replaced_lower_path");
+        fs::hard_link(&replaced_lower_path, &saved_link).expect("keep nlink > 0 via hard link");
+        fs::remove_file(&replaced_lower_path).expect("remove original path");
+        let replaced_upper_fd =
+            open_temp_file_exclusive(&replaced_upper_path).expect("create replaced_upper_path");
+        // Put a different file at `replaced_lower_path` (or on case-insensitive FS it aliases
+        // `replaced_upper_path`).
+        let _ = open_temp_file_exclusive(&replaced_lower_path);
+
+        assert_eq!(
+            imp::are_probe_files_distinct(
+                &replaced_lower_path,
+                &replaced_lower_fd,
+                "probe_replace_a",
+                &replaced_upper_path,
+                &replaced_upper_fd,
+                "probe_replace_A",
+            ),
+            None,
+            "replaced/aliased lower probe must fail closed with None"
+        );
+        drop(replaced_upper_fd);
+        drop(replaced_lower_fd);
         let _ = fs::remove_dir_all(&dir);
     }
 }

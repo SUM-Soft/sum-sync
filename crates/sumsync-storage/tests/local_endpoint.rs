@@ -6,12 +6,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sumsync_model::{
-    EndpointCapabilities, EntryKind, ExpectedEntryState, HashAlgorithm, RelPath, ScanIssue,
-    SymlinkPolicy, VerifyPolicy,
+    CaseFoldingMode, EndpointCapabilities, EntryKind, ExpectedEntryState, HashAlgorithm, RelPath,
+    ScanIssue, SymlinkPolicy, VerifyPolicy,
 };
 use sumsync_storage::{
     BoxAsyncRead, CheckpointCallback, LocalEndpoint, PreCommitHook, ScanResult, StorageEndpoint,
-    StorageError, case_file_name, compute_bytes_hash, job_prefix, swap_file_name, temp_file_name,
+    StorageError, TMP_PREFIX, case_file_name, compute_bytes_hash, job_prefix, swap_file_name,
+    temp_file_name,
 };
 use tokio::io::AsyncReadExt;
 
@@ -2865,4 +2866,352 @@ async fn macos_apfs_preserves_raw_creation_names_and_enforces_unicode_full_guard
         .await
         .unwrap_err();
     assert!(matches!(ss_err, StorageError::PreconditionFailed { .. }));
+}
+
+// ============================================================================
+// 16. Step 3d: Real-FS probe_root, Fingerprinting, & macOS APFS Dynamic Case Probing
+// ============================================================================
+
+struct ReadOnlyDirGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl ReadOnlyDirGuard {
+    #[allow(clippy::unnecessary_wraps)]
+    fn lock(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Root (uid == 0) bypasses DAC directory permissions on Linux/macOS.
+            // SAFETY: `geteuid` has no preconditions and is always safe to call.
+            if unsafe { libc::geteuid() } == 0 {
+                eprintln!("SKIPPING read-only root test: running as root (uid == 0)");
+                return None;
+            }
+            fs::set_permissions(path, fs::Permissions::from_mode(0o555))
+                .expect("chmod 0555 read-only root");
+            Some(Self {
+                path: path.to_path_buf(),
+                armed: true,
+            })
+        }
+        #[cfg(windows)]
+        {
+            use std::process::Command;
+            let status = Command::new("icacls")
+                .arg(path)
+                .args(["/deny", "*S-1-1-0:(WD,AD)"])
+                .status()
+                .expect("invoke icacls /deny WD,AD");
+            assert!(
+                status.success(),
+                "icacls /deny WD,AD failed with status {status}"
+            );
+            Some(Self {
+                path: path.to_path_buf(),
+                armed: true,
+            })
+        }
+    }
+}
+
+impl Drop for ReadOnlyDirGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o700));
+        }
+        #[cfg(windows)]
+        {
+            use std::process::Command;
+            let _ = Command::new("icacls")
+                .arg(&self.path)
+                .args(["/remove:d", "*S-1-1-0"])
+                .status();
+        }
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn probe_root_verifies_accessibility_fingerprints_and_platform_capabilities() {
+    // 1. Opening a regular file (not a directory) as root must return RootUnavailable.
+    let file_parent = TempDir::new("probe_file_root");
+    let not_a_dir = file_parent.path().join("regular.txt");
+    fs::write(&not_a_dir, b"not a directory").unwrap();
+    assert!(matches!(
+        LocalEndpoint::new("file_root", &not_a_dir).unwrap_err(),
+        StorageError::RootUnavailable(_)
+    ));
+
+    // 2. Two distinct directories yield stable, non-empty, distinct fingerprints and `root_id: None`.
+    let dir_a = TempDir::new("probe_a");
+    let dir_b = TempDir::new("probe_b");
+    let ep_a = LocalEndpoint::new("root_a", dir_a.path())
+        .expect("open root_a")
+        .with_job_id("probe-a");
+    let ep_b = LocalEndpoint::new("root_b", dir_b.path())
+        .expect("open root_b")
+        .with_job_id("probe-b");
+
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(
+            ep_a.capabilities(),
+            EndpointCapabilities::macos_apfs(),
+            "macOS APFS root must start on conservative UnicodeFull before probe_root"
+        );
+    }
+
+    let info_a1 = ep_a.probe_root().await.expect("probe_root root_a #1");
+    let info_a2 = ep_a.probe_root().await.expect("probe_root root_a #2");
+    let info_b = ep_b.probe_root().await.expect("probe_root root_b");
+
+    assert_ne!(info_a1.fingerprint, "");
+    assert!(info_a1.root_id.is_none());
+    assert_eq!(info_a1, info_a2);
+    assert_ne!(
+        info_a1.fingerprint, info_b.fingerprint,
+        "distinct sync roots must produce distinct fingerprints"
+    );
+
+    // Zero probe temp files may remain in either root directory.
+    assert!(
+        raw_dir_basenames(dir_a.path()).is_empty(),
+        "probe_root must leave zero temp files in dir_a"
+    );
+    assert!(
+        raw_dir_basenames(dir_b.path()).is_empty(),
+        "probe_root must leave zero temp files in dir_b"
+    );
+
+    // Platform-specific capability and fingerprint assertions.
+    let caps_a = ep_a.capabilities();
+    #[cfg(target_os = "linux")]
+    {
+        assert!(
+            info_a1.fingerprint.starts_with("local:linux:"),
+            "unexpected Linux fingerprint: {}",
+            info_a1.fingerprint
+        );
+        assert_eq!(caps_a, EndpointCapabilities::linux_ext4());
+        assert_eq!(caps_a.case_folding, CaseFoldingMode::None);
+        assert!(caps_a.supports_case_only_rename);
+        assert_eq!(caps_a.mtime_granularity_ms, 1);
+        assert!(caps_a.supports_symlinks);
+    }
+    #[cfg(windows)]
+    {
+        assert!(
+            info_a1.fingerprint.starts_with("local:win:"),
+            "unexpected Windows fingerprint: {}",
+            info_a1.fingerprint
+        );
+        assert_eq!(caps_a, EndpointCapabilities::windows_ntfs());
+        assert_eq!(caps_a.case_folding, CaseFoldingMode::UnicodeSimple);
+        assert!(!caps_a.supports_case_only_rename);
+        assert_eq!(caps_a.mtime_granularity_ms, 1);
+        assert!(caps_a.supports_symlinks);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        assert!(
+            info_a1.fingerprint.starts_with("local:macos:"),
+            "unexpected macOS fingerprint: {}",
+            info_a1.fingerprint
+        );
+        assert_eq!(caps_a.mtime_granularity_ms, 1);
+        assert!(caps_a.supports_symlinks);
+    }
+
+    // 3. Unreadable root (chmod 000 / ACL deny Read) must fail probe_root with PermissionDenied.
+    let unreadable_dir = TempDir::new("probe_unreadable");
+    let unreadable_ep = LocalEndpoint::new("unreadable", unreadable_dir.path()).unwrap();
+    if let Some(_guard) = UnreadableDirGuard::lock(unreadable_dir.path()) {
+        let perm_err = unreadable_ep.probe_root().await.unwrap_err();
+        assert!(
+            matches!(perm_err, StorageError::PermissionDenied(_)),
+            "expected PermissionDenied for unreadable root, got {perm_err:?}"
+        );
+    }
+
+    // 4. Root replaced by a regular file after open must return RootUnavailable.
+    let replaced_parent = TempDir::new("probe_replaced");
+    let replaced_root = replaced_parent.path().join("target_root");
+    fs::create_dir_all(&replaced_root).unwrap();
+    let replaced_ep = LocalEndpoint::new("replaced", &replaced_root).unwrap();
+    fs::remove_dir(&replaced_root).unwrap();
+    fs::write(&replaced_root, b"now a file").unwrap();
+    assert!(matches!(
+        replaced_ep.probe_root().await.unwrap_err(),
+        StorageError::RootUnavailable(_)
+    ));
+}
+
+#[tokio::test]
+async fn probe_root_on_read_only_root_succeeds_without_leftover_temps_and_falls_back_safely() {
+    let dir = TempDir::new("probe_readonly");
+    fs::write(dir.path().join("existing.txt"), b"keep").unwrap();
+
+    let ep = LocalEndpoint::new("ro_probe", dir.path())
+        .expect("open LocalEndpoint")
+        .with_job_id("roprobe1");
+
+    let Some(_ro_guard) = ReadOnlyDirGuard::lock(dir.path()) else {
+        return;
+    };
+
+    let info = ep
+        .probe_root()
+        .await
+        .expect("probe_root must succeed on a read-only root");
+    assert_ne!(info.fingerprint, "");
+    assert!(info.root_id.is_none());
+
+    // Zero probe temp files may exist.
+    let names = raw_dir_basenames(dir.path());
+    assert!(
+        !names
+            .iter()
+            .any(|n| n.to_string_lossy().starts_with(TMP_PREFIX)),
+        "read-only probe_root must leave no temp files, found {names:?}"
+    );
+
+    // On macOS APFS, a read-only root cannot run the write probe and MUST stay conservatively on
+    // `CaseFoldingMode::UnicodeFull` (`supports_case_only_rename == false`).
+    #[cfg(target_os = "macos")]
+    {
+        assert_eq!(ep.capabilities().case_folding, CaseFoldingMode::UnicodeFull);
+        assert!(!ep.capabilities().supports_case_only_rename);
+        assert!(!ep.capabilities().is_case_sensitive());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn macos_apfs_probe_root_dynamically_probes_case_sensitivity_and_cleans_up() {
+    let dir = TempDir::new("apfs_dynamic_probe");
+    let ep = LocalEndpoint::new("apfs_dyn", dir.path())
+        .expect("open APFS LocalEndpoint")
+        .with_job_id("apfsdyn1");
+
+    // 1. Before probe_root, APFS root starts conservatively on `CaseFoldingMode::UnicodeFull`.
+    assert_eq!(ep.capabilities(), EndpointCapabilities::macos_apfs());
+    assert_eq!(ep.capabilities().case_folding, CaseFoldingMode::UnicodeFull);
+    assert!(!ep.capabilities().supports_case_only_rename);
+
+    // 2. Run probe_root on the writable APFS root.
+    let info = ep.probe_root().await.expect("APFS probe_root succeeds");
+    assert!(
+        info.fingerprint.starts_with("local:macos:"),
+        "expected macOS fingerprint, got {}",
+        info.fingerprint
+    );
+    assert!(info.root_id.is_none());
+
+    // Probe temp files MUST be removed immediately.
+    let after_probe = raw_dir_basenames(dir.path());
+    assert!(
+        after_probe.is_empty(),
+        "APFS probe_root must clean up all probe temp files, found {after_probe:?}"
+    );
+
+    // Independently observe host APFS volume case sensitivity in an isolated scratch dir.
+    let check_dir = TempDir::new("apfs_case_oracle");
+    let lower_oracle = check_dir.path().join("oracle_a");
+    let upper_oracle = check_dir.path().join("oracle_A");
+    let _f1 = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lower_oracle)
+        .expect("create lower oracle");
+    let volume_is_case_sensitive = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&upper_oracle)
+        .is_ok();
+
+    ep.write_stream(
+        "op-apfs-upper",
+        &rel("Readme.md"),
+        5,
+        1_700_000_000_000,
+        stream_of(b"UPPER"),
+        Some(&ExpectedEntryState::absent()),
+        VerifyPolicy::StreamHash,
+        None,
+        CheckpointCallback::noop(),
+        PreCommitHook::noop(),
+    )
+    .await
+    .expect("write Readme.md");
+
+    if volume_is_case_sensitive {
+        assert_eq!(ep.capabilities().case_folding, CaseFoldingMode::None);
+        assert!(ep.capabilities().supports_case_only_rename);
+        assert!(ep.capabilities().is_case_sensitive());
+
+        // Legitimate Readme.md / readme.md pair must NOT be falsely blocked on case-sensitive APFS.
+        ep.write_stream(
+            "op-apfs-lower",
+            &rel("readme.md"),
+            5,
+            1_700_000_000_000,
+            stream_of(b"lower"),
+            Some(&ExpectedEntryState::absent()),
+            VerifyPolicy::StreamHash,
+            None,
+            CheckpointCallback::noop(),
+            PreCommitHook::noop(),
+        )
+        .await
+        .expect("case-sensitive APFS must allow Readme.md and readme.md to coexist");
+    } else {
+        assert_eq!(ep.capabilities().case_folding, CaseFoldingMode::UnicodeFull);
+        assert!(!ep.capabilities().supports_case_only_rename);
+        assert!(!ep.capabilities().is_case_sensitive());
+
+        let err = ep
+            .write_stream(
+                "op-apfs-lower",
+                &rel("readme.md"),
+                5,
+                1_700_000_000_000,
+                stream_of(b"lower"),
+                Some(&ExpectedEntryState::absent()),
+                VerifyPolicy::StreamHash,
+                None,
+                CheckpointCallback::noop(),
+                PreCommitHook::noop(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StorageError::PreconditionFailed { .. }));
+    }
+
+    // 3. Switching root to read-only MUST fall back conservatively to `CaseFoldingMode::UnicodeFull`.
+    if let Some(_ro_guard) = ReadOnlyDirGuard::lock(dir.path()) {
+        let info_ro = ep
+            .probe_root()
+            .await
+            .expect("probe_root succeeds on read-only APFS root");
+        assert_eq!(info_ro, info);
+        assert_eq!(ep.capabilities().case_folding, CaseFoldingMode::UnicodeFull);
+        assert!(!ep.capabilities().supports_case_only_rename);
+        assert!(!ep.capabilities().is_case_sensitive());
+
+        let names = raw_dir_basenames(dir.path());
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.to_string_lossy().starts_with(TMP_PREFIX)),
+            "read-only APFS probe_root must leave zero probe temp files: {names:?}"
+        );
+    }
 }
