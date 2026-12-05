@@ -1,6 +1,7 @@
-#![forbid(unsafe_code)]
-//! Storage endpoint abstractions, shared credential store contract, and deterministic
-//! raw-name in-memory chaos harness (`MemoryEndpoint`) for **SumSync**.
+#![deny(unsafe_code)]
+//! Storage endpoint abstractions, shared credential store contract, deterministic
+//! raw-name in-memory chaos harness (`MemoryEndpoint`), and local filesystem backend
+//! (`LocalEndpoint`) for **SumSync**.
 //!
 //! # Strict Dependency DAG
 //! `sumsync-storage` depends on `sumsync-model` and MUST NEVER depend on `sumsync-state`.
@@ -8,6 +9,7 @@
 pub mod endpoint;
 pub mod error;
 pub mod hash;
+pub mod local;
 pub mod memory;
 pub mod secret;
 pub mod temp;
@@ -16,6 +18,7 @@ pub mod types;
 pub use endpoint::StorageEndpoint;
 pub use error::StorageError;
 pub use hash::{ContentHasher, QuickXorHasher, Sha256Hasher, compute_bytes_hash};
+pub use local::{LocalEndpoint, LockRetryConfig};
 pub use memory::MemoryEndpoint;
 pub use secret::{MemorySecretStore, SecretStore};
 pub use temp::{

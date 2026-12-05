@@ -591,6 +591,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "bytes",
+ "libc",
  "proptest",
  "secrecy",
  "serde",
@@ -599,6 +600,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "unicode-normalization",
+ "windows-sys",
 ]
 
 [[package]]
