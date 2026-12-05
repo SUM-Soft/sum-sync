@@ -203,6 +203,15 @@ impl RawNameExceptions {
         guard.scanned = true;
     }
 
+    /// Clears all cached exceptions and collision markers (e.g., if `probe_root` observes a
+    /// swapped volume or remounted root fingerprint).
+    pub(crate) fn clear(&self) {
+        let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
+        guard.exceptions.clear();
+        guard.known_collisions.clear();
+        guard.scanned = false;
+    }
+
     /// Returns a cloned snapshot of the current sparse exception map (`raw != NFC` only).
     pub(crate) fn snapshot(&self) -> HashMap<RelPath, OsString> {
         self.inner
