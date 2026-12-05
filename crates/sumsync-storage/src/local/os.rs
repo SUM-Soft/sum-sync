@@ -2252,32 +2252,35 @@ mod tests {
         drop(lower_file);
         let _ = fs::remove_file(&upper_path);
 
-        // 2. Even if `lower_file` still has `nlink > 0` via another link, replacing `lower_path`
-        //    with a different inode MUST fail closed with `None`.
-        let lower2 = dir.join("probe_replace_a");
-        let upper2 = dir.join("probe_replace_A");
+        // 2. Even if `replaced_lower_fd` still has `nlink > 0` via another link, replacing
+        //    `replaced_lower_path` with a different inode MUST fail closed with `None`.
+        let replaced_lower_path = dir.join("probe_replace_a");
+        let replaced_upper_path = dir.join("probe_replace_A");
         let saved_link = dir.join("probe_saved_hardlink");
-        let lower2_file = open_temp_file_exclusive(&lower2).expect("create lower2");
-        fs::hard_link(&lower2, &saved_link).expect("keep nlink > 0 via hard link");
-        fs::remove_file(&lower2).expect("remove original path");
-        let upper2_file = open_temp_file_exclusive(&upper2).expect("create upper2");
-        // Put a different file at `lower2` (or on case-insensitive FS `lower2` aliases `upper2`).
-        let _ = open_temp_file_exclusive(&lower2);
+        let replaced_lower_fd =
+            open_temp_file_exclusive(&replaced_lower_path).expect("create replaced_lower_path");
+        fs::hard_link(&replaced_lower_path, &saved_link).expect("keep nlink > 0 via hard link");
+        fs::remove_file(&replaced_lower_path).expect("remove original path");
+        let replaced_upper_fd =
+            open_temp_file_exclusive(&replaced_upper_path).expect("create replaced_upper_path");
+        // Put a different file at `replaced_lower_path` (or on case-insensitive FS it aliases
+        // `replaced_upper_path`).
+        let _ = open_temp_file_exclusive(&replaced_lower_path);
 
         assert_eq!(
             imp::are_probe_files_distinct(
-                &lower2,
-                &lower2_file,
+                &replaced_lower_path,
+                &replaced_lower_fd,
                 "probe_replace_a",
-                &upper2,
-                &upper2_file,
+                &replaced_upper_path,
+                &replaced_upper_fd,
                 "probe_replace_A",
             ),
             None,
             "replaced/aliased lower probe must fail closed with None"
         );
-        drop(upper2_file);
-        drop(lower2_file);
+        drop(replaced_upper_fd);
+        drop(replaced_lower_fd);
         let _ = fs::remove_dir_all(&dir);
     }
 }
