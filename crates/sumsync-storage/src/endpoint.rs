@@ -1,0 +1,137 @@
+//! Conditional storage endpoint trait (`StorageEndpoint`).
+
+use async_trait::async_trait;
+use sumsync_model::{
+    ContentHash, DeltaItem, EndpointCapabilities, ExpectedEntryState, FileEntry, HashAlgorithm,
+    RelPath, RootInfo, VerifyPolicy,
+};
+
+use crate::error::StorageError;
+use crate::types::{
+    BoxAsyncRead, CheckpointCallback, PreCommitHook, ResumeContext, ScanResult, WriteReceipt,
+};
+
+/// Unified async conditional storage abstraction implemented by `MemoryEndpoint`,
+/// `LocalEndpoint`, `sumsync-onedrive`, and `sumsync-remote`.
+///
+/// # DAG Contract
+/// Implementations MUST NOT depend on `sumsync-state`. Delta-capable endpoints return
+/// pathless [`DeltaItem`] feeds via [`ScanResult::Delta`] and let `sumsync-runner`
+/// persist and reconstruct `RelPath` from `remote_item_index`.
+#[async_trait]
+pub trait StorageEndpoint: Send + Sync {
+    /// Stable human-readable identifier for this endpoint instance.
+    fn id(&self) -> &str;
+
+    /// Declarative capability profile governing case folding, move/symlink support,
+    /// timestamp granularity, hashing, and filename/path restrictions.
+    fn capabilities(&self) -> EndpointCapabilities;
+
+    /// Probes root availability, computes root fingerprint, and (for remote/APFS endpoints
+    /// with server- or volume-dependent case rules) dynamically probes case sensitivity when
+    /// writable using two temporary case-differing probe names — falling back conservatively
+    /// to `CaseFoldingMode::UnicodeFull` whenever probing is unavailable or read-only.
+    async fn probe_root(&self) -> Result<RootInfo, StorageError>;
+
+    /// Performs a full scan or incremental [`sumsync_model::DeltaBatch`] scan when `cursor`
+    /// is provided and supported.
+    ///
+    /// Delta-capable endpoints MUST return [`StorageError::CursorExpired`] on `HTTP 410` so
+    /// the runner clears its cursor and retries with `cursor = None`.
+    async fn scan(&self, cursor: Option<&str>) -> Result<ScanResult, StorageError>;
+
+    /// Recursively enumerates a remote subtree by backend `item_id` (used by `sumsync-runner`
+    /// when a folder moves into the sync root during `/delta` without listing its children).
+    async fn enumerate_subtree_by_id(
+        &self,
+        _item_id: &str,
+    ) -> Result<Vec<DeltaItem>, StorageError> {
+        Err(StorageError::Unsupported {
+            endpoint: self.id().to_owned(),
+            op: "enumerate_subtree_by_id".to_owned(),
+        })
+    }
+
+    /// Fetches current metadata for a single normalized [`RelPath`], or `Ok(None)` if absent.
+    async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError>;
+
+    /// Opens a streaming reader starting at byte `offset` for the regular file at `path`.
+    async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError>;
+
+    /// Atomic/resumable conditional write.
+    ///
+    /// - Writes to job-scoped deterministic `.sumsync.tmp.<job8>.<op_id>` + atomic rename when supported.
+    /// - Invokes `before_commit` after streaming source EOF and strictly BEFORE target atomic rename
+    ///   (or transmitting a cloud upload's buffered final chunk). `before_commit` runs the
+    ///   `source.stat()` stability guard and returns the computed source [`ContentHash`] so
+    ///   `VerifyReadBack` can verify `.sumsync.tmp.<job8>.<op_id>` against the exact source hash
+    ///   before committing.
+    /// - Enforces `expected_target` when provided (server `If-Match` where documented, or pre-check on local FS).
+    /// - For `EntryKind::Directory` preconditions (`ExpectedEntryState`), `size` and `mtime_ms` MUST NOT
+    ///   be compared because creating/deleting children mutates parent directory `mtime_ms`.
+    #[allow(clippy::too_many_arguments)]
+    async fn write_stream(
+        &self,
+        op_id: &str,
+        path: &RelPath,
+        total_size: u64,
+        mtime_ms: i64,
+        stream: BoxAsyncRead,
+        expected_target: Option<&ExpectedEntryState>,
+        verify: VerifyPolicy,
+        resume_ctx: Option<ResumeContext>,
+        on_checkpoint: CheckpointCallback,
+        before_commit: PreCommitHook,
+    ) -> Result<WriteReceipt, StorageError>;
+
+    /// Recursively creates the directory at `path` and any missing ancestor directories.
+    async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError>;
+
+    /// Conditionally creates or replaces a symbolic link at `path` pointing to `target`.
+    async fn create_symlink(
+        &self,
+        path: &RelPath,
+        target: &str,
+        expected_target: &ExpectedEntryState,
+    ) -> Result<FileEntry, StorageError>;
+
+    /// Moves or renames an entry conditionally.
+    ///
+    /// Enforces BOTH `expected_source` AND `expected_target` (no-clobber via
+    /// `renameat2(RENAME_NOREPLACE)` on Linux / `MoveFileExW` without
+    /// `MOVEFILE_REPLACE_EXISTING` on Windows when `expected_target.exists == false`).
+    async fn move_entry_if_unchanged(
+        &self,
+        from: &RelPath,
+        to: &RelPath,
+        expected_source: &ExpectedEntryState,
+        expected_target: &ExpectedEntryState,
+    ) -> Result<FileEntry, StorageError>;
+
+    /// Conditionally deletes the entry at `path` if it still matches `expected`.
+    async fn delete_entry_if_unchanged(
+        &self,
+        path: &RelPath,
+        expected: &ExpectedEntryState,
+    ) -> Result<(), StorageError>;
+
+    /// Deletes ONLY `.sumsync.tmp.<job8>.*` partial temp files (never `.sumsync.swap.*` or
+    /// `.sumsync.case.*`, which are handled exclusively by Startup Reconciliation).
+    async fn cleanup_temp_files(&self, op_id_filter: Option<&str>) -> Result<usize, StorageError>;
+
+    /// Computes a content hash of the committed file at `path` using `alg`.
+    async fn compute_hash(
+        &self,
+        path: &RelPath,
+        alg: HashAlgorithm,
+    ) -> Result<ContentHash, StorageError>;
+
+    /// Computes a content hash of an uncommitted `.sumsync.tmp.<job8>.<op_id>` temp file
+    /// prior to atomic rename or during startup reconciliation/diagnostics.
+    async fn compute_temp_hash(
+        &self,
+        op_id: &str,
+        path: &RelPath,
+        alg: HashAlgorithm,
+    ) -> Result<ContentHash, StorageError>;
+}

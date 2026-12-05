@@ -1,0 +1,28 @@
+#![forbid(unsafe_code)]
+//! Storage endpoint abstractions, shared credential store contract, and deterministic
+//! raw-name in-memory chaos harness (`MemoryEndpoint`) for **SumSync**.
+//!
+//! # Strict Dependency DAG
+//! `sumsync-storage` depends on `sumsync-model` and MUST NEVER depend on `sumsync-state`.
+
+pub mod endpoint;
+pub mod error;
+pub mod hash;
+pub mod memory;
+pub mod secret;
+pub mod temp;
+pub mod types;
+
+pub use endpoint::StorageEndpoint;
+pub use error::StorageError;
+pub use hash::{ContentHasher, QuickXorHasher, Sha256Hasher, compute_bytes_hash};
+pub use memory::MemoryEndpoint;
+pub use secret::{MemorySecretStore, SecretStore};
+pub use temp::{
+    CASE_PREFIX, SWAP_PREFIX, TMP_PREFIX, case_file_name, is_matching_temp_file, job_prefix,
+    swap_file_name, temp_file_name,
+};
+pub use types::{
+    BoxAsyncRead, BoxFuture, CheckpointCallback, PreCommitHook, ResumeContext, ScanResult,
+    WriteReceipt,
+};
