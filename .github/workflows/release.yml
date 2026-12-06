@@ -1,0 +1,265 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Verify Release Readiness
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Verify git tag matches Cargo.toml version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG_NAME="${GITHUB_REF_NAME}"
+          TAG_VERSION="${TAG_NAME#v}"
+          PKG_ID="$(cargo pkgid -p sumsync-cli)"
+          PKG_VERSION="${PKG_ID##*#}"
+          PKG_VERSION="${PKG_VERSION##*@}"
+          echo "Tag version:     ${TAG_VERSION}"
+          echo "Package version: ${PKG_VERSION}"
+          if [[ "${TAG_VERSION}" != "${PKG_VERSION}" ]]; then
+            echo "::error::Git tag '${TAG_NAME}' (${TAG_VERSION}) does not match sumsync-cli version (${PKG_VERSION}) in Cargo.toml"
+            exit 1
+          fi
+
+      - name: Run full CI-parity verification
+        shell: bash
+        run: bash scripts/verify.sh
+
+  build:
+    name: Build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            bin_ext: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            bin_ext: ".exe"
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            bin_ext: ""
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            bin_ext: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Determine release label and expected version
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            LABEL="${GITHUB_REF_NAME}"
+            EXPECTED_VERSION="${LABEL#v}"
+          else
+            PKG_ID="$(cargo pkgid -p sumsync-cli)"
+            PKG_VERSION="${PKG_ID##*#}"
+            PKG_VERSION="${PKG_VERSION##*@}"
+            LABEL="v${PKG_VERSION}"
+            EXPECTED_VERSION="${PKG_VERSION}"
+          fi
+          echo "label=${LABEL}" >> "${GITHUB_OUTPUT}"
+          echo "expected_version=${EXPECTED_VERSION}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build release sumsync binary
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --package sumsync-cli --bin sumsync --target "${{ matrix.target }}"
+
+      - name: Smoke check (sumsync --version & --help)
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="target/${{ matrix.target }}/release/sumsync${{ matrix.bin_ext }}"
+          EXPECTED="sumsync ${{ steps.meta.outputs.expected_version }}"
+
+          if [[ "${{ matrix.target }}" == "aarch64-apple-darwin" ]]; then
+            lipo -info "${BIN}" | grep -q "arm64"
+            ACTUAL="$("${BIN}" --version)"
+            "${BIN}" --help >/dev/null
+          elif [[ "${{ matrix.target }}" == "x86_64-apple-darwin" ]]; then
+            lipo -info "${BIN}" | grep -q "x86_64"
+            if [[ "$(uname -m)" == "arm64" ]]; then
+              if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+                softwareupdate --install-rosetta --agree-to-license
+              fi
+              ACTUAL="$(arch -x86_64 "${BIN}" --version)"
+              arch -x86_64 "${BIN}" --help >/dev/null
+            else
+              ACTUAL="$("${BIN}" --version)"
+              "${BIN}" --help >/dev/null
+            fi
+          else
+            ACTUAL="$("${BIN}" --version)"
+            "${BIN}" --help >/dev/null
+          fi
+
+          ACTUAL="${ACTUAL%$'\r'}"
+          echo "Smoke check output: ${ACTUAL}"
+          if [[ "${ACTUAL}" != "${EXPECTED}" ]]; then
+            echo "::error::Expected '${EXPECTED}', got '${ACTUAL}'"
+            exit 1
+          fi
+
+      - name: Package tar.gz archive (Linux / macOS)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          NAME="sumsync-${{ steps.meta.outputs.label }}-${{ matrix.target }}"
+          STAGE="dist/${NAME}"
+          mkdir -p "${STAGE}"
+          cp "target/${{ matrix.target }}/release/sumsync" "${STAGE}/sumsync"
+          chmod +x "${STAGE}/sumsync"
+          cp README.md CHANGELOG.md LICENSE-MIT LICENSE-APACHE "${STAGE}/"
+          tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+          tar -tzf "dist/${NAME}.tar.gz"
+
+      - name: Package zip archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $name = "sumsync-${{ steps.meta.outputs.label }}-${{ matrix.target }}"
+          $stage = Join-Path "dist" $name
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/sumsync.exe" (Join-Path $stage "sumsync.exe")
+          Copy-Item "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE" $stage
+          Compress-Archive -Path $stage -DestinationPath (Join-Path "dist" "${name}.zip") -Force
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: sumsync-${{ matrix.target }}
+          path: dist/sumsync-${{ steps.meta.outputs.label }}-${{ matrix.target }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [verify, build]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd artifacts
+          LC_ALL=C sha256sum sumsync-*.tar.gz sumsync-*.zip | LC_ALL=C sort -k2 > SHA256SUMS
+          echo "=== SHA256SUMS ==="
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Extract release notes from CHANGELOG.md
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          python3 - "${TAG}" "${VERSION}" <<'PY' > release-notes.md
+          import re
+          import sys
+          import textwrap
+          from pathlib import Path
+
+          tag, version = sys.argv[1], sys.argv[2]
+          changelog = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          pattern = re.compile(
+              rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|^\[[^\]]+\]:\s+https?://|\Z)",
+              re.MULTILINE | re.DOTALL,
+          )
+          match = pattern.search(changelog)
+          if match and match.group(1).strip():
+              body = match.group(1).strip()
+          else:
+              body = f"Release `{tag}` of SumSync."
+
+          footer = textwrap.dedent(f"""
+          ---
+
+          ### Checksum Verification (`SHA256SUMS`)
+
+          ```bash
+          # Linux
+          sha256sum -c SHA256SUMS --ignore-missing
+
+          # macOS (replace <target> with aarch64-apple-darwin or x86_64-apple-darwin)
+          grep "sumsync-{tag}-<target>.tar.gz" SHA256SUMS | shasum -a 256 -c -
+          ```
+
+          ```powershell
+          # Windows (PowerShell)
+          Get-FileHash .\\sumsync-{tag}-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+          ```
+          """).strip()
+          print(f"{body}\n\n{footer}")
+          PY
+
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          FLAGS=()
+          if [[ "${TAG}" == v0.* || "${TAG}" == *-* ]]; then
+            FLAGS+=(--prerelease)
+          fi
+          gh release create "${TAG}" \
+            artifacts/sumsync-*.tar.gz \
+            artifacts/sumsync-*.zip \
+            artifacts/SHA256SUMS \
+            --title "SumSync ${TAG}" \
+            --notes-file release-notes.md \
+            ${FLAGS[@]+"${FLAGS[@]}"}
