@@ -1,0 +1,30 @@
+[package]
+name = "sumsync-cli"
+description = "Headless CLI frontend (`sumsync`) for local-to-local synchronization, diff previews, and audit trails"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "sumsync"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sumsync-engine = { path = "../../crates/sumsync-engine" }
+sumsync-model = { path = "../../crates/sumsync-model" }
+sumsync-runner = { path = "../../crates/sumsync-runner" }
+sumsync-state = { path = "../../crates/sumsync-state" }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
+tokio-util.workspace = true
+uuid.workspace = true
+
+[lints]
+workspace = true

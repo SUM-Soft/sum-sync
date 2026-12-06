@@ -5,6 +5,8 @@ members = [
     "crates/sumsync-engine",
     "crates/sumsync-storage",
     "crates/sumsync-state",
+    "crates/sumsync-runner",
+    "apps/sumsync-cli",
 ]
 
 [workspace.package]
@@ -20,6 +22,8 @@ authors = ["SUMsoft Solutions"]
 async-trait = "0.1"
 blake3 = "1"
 bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+fs4 = "0.13"
 globset = "0.4"
 icu_casemap = "2"
 libc = "0.2"
@@ -30,7 +34,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "rt", "sync"] }
+tokio-util = "0.7"
+tracing = "0.1"
 unicode-normalization = "0.1"
+uuid = { version = "1", features = ["v4"] }
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
