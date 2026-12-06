@@ -41,14 +41,94 @@ Track public progress on the [SumSync Roadmap](https://github.com/users/SUM-Soft
 - **`v0.4`:** OneDrive for Business & SharePoint Document Libraries (BYO Entra ID Client/Tenant ID, admin consent diagnostics)
 - **`v0.5`:** Pure-Rust NAS & cloud backends (`SMB2/3`, `SFTP`, `S3`, `WebDAV`)
 
+## Installation
+
+> **Pre-release (`v0.1.0`):** The current `v0.1` pre-release delivers the Local ↔ Local CLI (`TwoWay`, `Mirror`, `Update`), dry-run `plan`, `sync`, and `audit`. Full crash-recovery reconciliation hardening and `proptest` chaos / real-OS integration suites ship in `v0.2` ([#10](https://github.com/SUM-Soft/sum-sync/issues/10), [#11](https://github.com/SUM-Soft/sum-sync/issues/11)).
+
+### Pre-built Binaries (GitHub Releases)
+
+Download the archive for your platform along with `SHA256SUMS` from [GitHub Releases](https://github.com/SUM-Soft/sum-sync/releases):
+
+- **Linux (`x86_64`):** `sumsync-v0.1.0-x86_64-unknown-linux-gnu.tar.gz`
+- **Windows (`x86_64`):** `sumsync-v0.1.0-x86_64-pc-windows-msvc.zip`
+- **macOS (Apple Silicon):** `sumsync-v0.1.0-aarch64-apple-darwin.tar.gz`
+- **macOS (Intel):** `sumsync-v0.1.0-x86_64-apple-darwin.tar.gz`
+
+Verify the checksum, extract, and confirm the binary runs:
+
+```bash
+# Linux
+sha256sum -c SHA256SUMS --ignore-missing
+tar -xzf sumsync-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
+./sumsync-v0.1.0-x86_64-unknown-linux-gnu/sumsync --version
+
+# macOS (replace <target> with aarch64-apple-darwin or x86_64-apple-darwin)
+grep "sumsync-v0.1.0-<target>.tar.gz" SHA256SUMS | shasum -a 256 -c -
+tar -xzf sumsync-v0.1.0-<target>.tar.gz
+./sumsync-v0.1.0-<target>/sumsync --version
+```
+
+```powershell
+# Windows (PowerShell)
+Get-FileHash .\sumsync-v0.1.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+Expand-Archive .\sumsync-v0.1.0-x86_64-pc-windows-msvc.zip -DestinationPath .
+.\sumsync-v0.1.0-x86_64-pc-windows-msvc\sumsync.exe --version
+```
+
+### Build from Source
+
+Requires Rust **1.85+** (`edition = "2024"`):
+
+```bash
+cargo install --path apps/sumsync-cli --locked
+sumsync --version
+```
+
+## CLI Quickstart (`v0.1` Local ↔ Local)
+
+```bash
+# 1. Create a two-way local sync job with 30-day version snapshots
+sumsync job create "Home-Backup" \
+  --mode two-way \
+  --left local:///home/user/Docs \
+  --right local:///mnt/backup/Docs \
+  --exclude "**/node_modules/**" \
+  --exclude "**/.git/**" \
+  --versioning trash:30d
+
+# (On Windows, pass e.g. --left local:///C:/Users/you/Docs --right local:///D:/Backup/Docs)
+
+# 2. Preview the deterministic diff plan (dry-run; no files modified)
+sumsync plan "Home-Backup"
+sumsync plan "Home-Backup" --json
+
+# 3. Execute the sync (or pass --dry-run to preview)
+sumsync sync "Home-Backup"
+
+# 4. Inspect configured jobs and the persisted run audit trail
+sumsync job list
+sumsync job show "Home-Backup"
+sumsync audit <run-id>
+sumsync audit <run-id> --json
+```
+
+**Safety defaults:**
+- Creating a destructive `--mode mirror` job requires interactive confirmation or `--confirm-mirror-destructive` in scripts.
+- Unattended runs (`--non-interactive`) never delete files unless the job was created with `--allow-unattended-deletes`, and strictly forbid `--force-delete-override` and `--confirm-empty-root`.
+- State is persisted in your OS user data directory by default; override with `--state-db <PATH>` or `SUMSYNC_STATE_DB`.
+
+See [CHANGELOG.md](CHANGELOG.md) for release notes.
+
 ## Building & Testing
 
 Requires Rust **1.85+** (`edition = "2024"`):
 
 ```bash
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all -- --check
+# Full CI-parity verification (Linux / macOS / Git Bash)
+bash scripts/verify.sh
+
+# Windows (PowerShell)
+powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
 ```
 
 ## Contributing
