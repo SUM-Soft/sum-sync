@@ -49,30 +49,30 @@ Track public progress on the [SumSync Roadmap](https://github.com/users/SUM-Soft
 
 Download the archive for your platform along with `SHA256SUMS` from [GitHub Releases](https://github.com/SUM-Soft/sum-sync/releases):
 
-- **Linux (`x86_64`):** `sumsync-v0.1.0-x86_64-unknown-linux-gnu.tar.gz`
-- **Windows (`x86_64`):** `sumsync-v0.1.0-x86_64-pc-windows-msvc.zip`
-- **macOS (Apple Silicon):** `sumsync-v0.1.0-aarch64-apple-darwin.tar.gz`
-- **macOS (Intel):** `sumsync-v0.1.0-x86_64-apple-darwin.tar.gz`
+- **Linux (`x86_64`):** `sumsync-v0.1.0-linux-x86_64.tar.gz`
+- **Windows (`x86_64`):** `sumsync-v0.1.0-windows-x86_64.zip`
+- **macOS (Apple Silicon):** `sumsync-v0.1.0-macos-arm64.tar.gz`
+- **macOS (Intel):** `sumsync-v0.1.0-macos-x86_64.tar.gz`
 
 Verify the checksum, extract, and confirm the binary runs:
 
 ```bash
 # Linux
 sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf sumsync-v0.1.0-x86_64-unknown-linux-gnu.tar.gz
-./sumsync-v0.1.0-x86_64-unknown-linux-gnu/sumsync --version
+tar -xzf sumsync-v0.1.0-linux-x86_64.tar.gz
+./sumsync-v0.1.0-linux-x86_64/sumsync --version
 
-# macOS (replace <target> with aarch64-apple-darwin or x86_64-apple-darwin)
-grep "sumsync-v0.1.0-<target>.tar.gz" SHA256SUMS | shasum -a 256 -c -
-tar -xzf sumsync-v0.1.0-<target>.tar.gz
-./sumsync-v0.1.0-<target>/sumsync --version
+# macOS (replace <platform> with macos-arm64 or macos-x86_64)
+grep "sumsync-v0.1.0-<platform>.tar.gz" SHA256SUMS | shasum -a 256 -c -
+tar -xzf sumsync-v0.1.0-<platform>.tar.gz
+./sumsync-v0.1.0-<platform>/sumsync --version
 ```
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\sumsync-v0.1.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256
-Expand-Archive .\sumsync-v0.1.0-x86_64-pc-windows-msvc.zip -DestinationPath .
-.\sumsync-v0.1.0-x86_64-pc-windows-msvc\sumsync.exe --version
+Get-FileHash .\sumsync-v0.1.0-windows-x86_64.zip -Algorithm SHA256
+Expand-Archive .\sumsync-v0.1.0-windows-x86_64.zip -DestinationPath .
+.\sumsync-v0.1.0-windows-x86_64\sumsync.exe --version
 ```
 
 ### Build from Source

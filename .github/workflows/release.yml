@@ -47,25 +47,29 @@ jobs:
         run: bash scripts/verify.sh
 
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.platform }})
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
             archive: tar.gz
             bin_ext: ""
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            platform: windows-x86_64
             archive: zip
             bin_ext: ".exe"
           - os: macos-latest
             target: aarch64-apple-darwin
+            platform: macos-arm64
             archive: tar.gz
             bin_ext: ""
           - os: macos-latest
             target: x86_64-apple-darwin
+            platform: macos-x86_64
             archive: tar.gz
             bin_ext: ""
     runs-on: ${{ matrix.os }}
@@ -146,7 +150,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          NAME="sumsync-${{ steps.meta.outputs.label }}-${{ matrix.target }}"
+          NAME="sumsync-${{ steps.meta.outputs.label }}-${{ matrix.platform }}"
           STAGE="dist/${NAME}"
           mkdir -p "${STAGE}"
           cp "target/${{ matrix.target }}/release/sumsync" "${STAGE}/sumsync"
@@ -160,7 +164,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          $name = "sumsync-${{ steps.meta.outputs.label }}-${{ matrix.target }}"
+          $name = "sumsync-${{ steps.meta.outputs.label }}-${{ matrix.platform }}"
           $stage = Join-Path "dist" $name
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/sumsync.exe" (Join-Path $stage "sumsync.exe")
@@ -170,8 +174,8 @@ jobs:
       - name: Upload release archive artifact
         uses: actions/upload-artifact@v7
         with:
-          name: sumsync-${{ matrix.target }}
-          path: dist/sumsync-${{ steps.meta.outputs.label }}-${{ matrix.target }}.${{ matrix.archive }}
+          name: sumsync-${{ matrix.platform }}
+          path: dist/sumsync-${{ steps.meta.outputs.label }}-${{ matrix.platform }}.${{ matrix.archive }}
           if-no-files-found: error
 
   release:
@@ -233,13 +237,13 @@ jobs:
           # Linux
           sha256sum -c SHA256SUMS --ignore-missing
 
-          # macOS (replace <target> with aarch64-apple-darwin or x86_64-apple-darwin)
-          grep "sumsync-{tag}-<target>.tar.gz" SHA256SUMS | shasum -a 256 -c -
+          # macOS (replace <platform> with macos-arm64 or macos-x86_64)
+          grep "sumsync-{tag}-<platform>.tar.gz" SHA256SUMS | shasum -a 256 -c -
           ```
 
           ```powershell
           # Windows (PowerShell)
-          Get-FileHash .\\sumsync-{tag}-x86_64-pc-windows-msvc.zip -Algorithm SHA256
+          Get-FileHash .\\sumsync-{tag}-windows-x86_64.zip -Algorithm SHA256
           ```
           """).strip()
           print(f"{body}\n\n{footer}")
