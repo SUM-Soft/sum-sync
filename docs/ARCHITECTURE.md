@@ -26,7 +26,7 @@ SumSync strictly separates locking/reconciliation, scanning, pure diff planning,
 ## 2. Crate Workspace & Strict Dependency DAG
 
 ```text
-sum-sync/
+sumsync/
 ├── Cargo.toml                 # Workspace root (edition = "2024", MSRV >= 1.85)
 ├── crates/
 │   ├── sumsync-model/         # Pure domain types, RelPath, policies, capabilities, DiffPlan, audit (ZERO I/O)

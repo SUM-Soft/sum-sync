@@ -1,6 +1,6 @@
 # SumSync — Agent & Contributor SDD Operating Manual
 
-This repository (`sum-sync`) follows **Spec-Driven Development (SDD)** for the MIT/Apache-2.0 SumSync core (`v0.1`–`v0.5`).
+This repository (`sumsync`) follows **Spec-Driven Development (SDD)** for the MIT/Apache-2.0 SumSync core (`v0.1`–`v0.5`).
 
 ## 1. Required Context Before Writing Code
 
