@@ -7,11 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- `v0.2`: Full startup crash-recovery reconciliation, `fencing_token` hardening, collision-free versioning CLI (`conflicts` / `versions`), `proptest` chaos invariants (`I1–I8, I10–I12`), and real Linux/Windows OS integration test suites ([#10](https://github.com/SUM-Soft/sum-sync/issues/10), [#11](https://github.com/SUM-Soft/sum-sync/issues/11)).
+- `v0.2`: Full startup crash-recovery reconciliation, `fencing_token` hardening, collision-free versioning CLI (`conflicts` / `versions`), `proptest` chaos invariants (`I1–I8, I10–I12`), and real Linux/Windows OS integration test suites ([#10](https://github.com/SUM-Soft/sumsync/issues/10), [#11](https://github.com/SUM-Soft/sumsync/issues/11)).
 
 ## [0.1.0] - 2026-12-06
 
-> **Pre-release Notice:** `v0.1.0` is the initial Local ↔ Local CLI pre-release of SumSync. Full crash-recovery reconciliation hardening and the `proptest` chaos (`I1–I8, I10–I12`) + real-OS filesystem integration suites ship in `v0.2` via [#10](https://github.com/SUM-Soft/sum-sync/issues/10) and [#11](https://github.com/SUM-Soft/sum-sync/issues/11). Always preview changes with `sumsync plan` before running `sumsync sync` on important data.
+> **Pre-release Notice:** `v0.1.0` is the initial Local ↔ Local CLI pre-release of SumSync. Full crash-recovery reconciliation hardening and the `proptest` chaos (`I1–I8, I10–I12`) + real-OS filesystem integration suites ship in `v0.2` via [#10](https://github.com/SUM-Soft/sumsync/issues/10) and [#11](https://github.com/SUM-Soft/sumsync/issues/11). Always preview changes with `sumsync plan` before running `sumsync sync` on important data.
 
 ### Added
 
@@ -30,8 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Known Limitations
 
-- Full startup crash-recovery reconciliation, `fencing_token` split-brain hardening, `sumsync conflicts` / `sumsync versions` CLI commands, and the `proptest` chaos (`I1–I8, I10–I12`) & Linux/Windows real-OS integration suites are scheduled for `v0.2` ([#10](https://github.com/SUM-Soft/sum-sync/issues/10), [#11](https://github.com/SUM-Soft/sum-sync/issues/11)).
+- Full startup crash-recovery reconciliation, `fencing_token` split-brain hardening, `sumsync conflicts` / `sumsync versions` CLI commands, and the `proptest` chaos (`I1–I8, I10–I12`) & Linux/Windows real-OS integration suites are scheduled for `v0.2` ([#10](https://github.com/SUM-Soft/sumsync/issues/10), [#11](https://github.com/SUM-Soft/sumsync/issues/11)).
 - OneDrive Personal/Business (`sumsync-onedrive`), NAS/Cloud backends (`sumsync-remote`), and `sumsync daemon` mode are scheduled for `v0.3`–`v0.5`.
 
-[Unreleased]: https://github.com/SUM-Soft/sum-sync/compare/v0.1.0...HEAD
-[0.1.0]: https://github.com/SUM-Soft/sum-sync/releases/tag/v0.1.0
+[Unreleased]: https://github.com/SUM-Soft/sumsync/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/SUM-Soft/sumsync/releases/tag/v0.1.0

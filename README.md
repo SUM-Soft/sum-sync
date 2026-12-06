@@ -1,6 +1,6 @@
 # SumSync
 
-[![CI](https://github.com/SUM-Soft/sum-sync/actions/workflows/ci.yml/badge.svg)](https://github.com/SUM-Soft/sum-sync/actions/workflows/ci.yml)
+[![CI](https://github.com/SUM-Soft/sumsync/actions/workflows/ci.yml/badge.svg)](https://github.com/SUM-Soft/sumsync/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
 **A 100% native Rust file synchronization and versioned backup engine by [SUMsoft Solutions](https://sumsoftsolutions.com/).**
@@ -43,11 +43,11 @@ Track public progress on the [SumSync Roadmap](https://github.com/users/SUM-Soft
 
 ## Installation
 
-> **Pre-release (`v0.1.0`):** The current `v0.1` pre-release delivers the Local ↔ Local CLI (`TwoWay`, `Mirror`, `Update`), dry-run `plan`, `sync`, and `audit`. Full crash-recovery reconciliation hardening and `proptest` chaos / real-OS integration suites ship in `v0.2` ([#10](https://github.com/SUM-Soft/sum-sync/issues/10), [#11](https://github.com/SUM-Soft/sum-sync/issues/11)).
+> **Pre-release (`v0.1.0`):** The current `v0.1` pre-release delivers the Local ↔ Local CLI (`TwoWay`, `Mirror`, `Update`), dry-run `plan`, `sync`, and `audit`. Full crash-recovery reconciliation hardening and `proptest` chaos / real-OS integration suites ship in `v0.2` ([#10](https://github.com/SUM-Soft/sumsync/issues/10), [#11](https://github.com/SUM-Soft/sumsync/issues/11)).
 
 ### Pre-built Binaries (GitHub Releases)
 
-Download the archive for your platform along with `SHA256SUMS` from [GitHub Releases](https://github.com/SUM-Soft/sum-sync/releases):
+Download the archive for your platform along with `SHA256SUMS` from [GitHub Releases](https://github.com/SUM-Soft/sumsync/releases):
 
 - **Linux (`x86_64`):** `sumsync-v0.1.0-linux-x86_64.tar.gz`
 - **Windows (`x86_64`):** `sumsync-v0.1.0-windows-x86_64.zip`

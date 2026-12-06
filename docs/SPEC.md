@@ -45,10 +45,10 @@ To keep specifications maintainable as SumSync grows across `v0.1`–`v0.5`, nor
 
 ## 2. Repository Layout, Cargo Workspace & Dependency Rules
 
-### 2.1 Cargo Workspace Layout (`sum-sync/`)
+### 2.1 Cargo Workspace Layout (`sumsync/`)
 
 ```text
-sum-sync/                             # Public repository (MIT OR Apache-2.0)
+sumsync/                             # Public repository (MIT OR Apache-2.0)
 ├── Cargo.toml                        # Workspace root (edition = "2024", MSRV >= 1.85)
 ├── LICENSE-MIT
 ├── LICENSE-APACHE
@@ -115,7 +115,7 @@ Every PR touching `sumsync-model`, `sumsync-engine`, `sumsync-state`, or `sumsyn
 | **v0.5** | NAS & Cloud backends (`SMB2/3`, `SFTP`, `S3`, `WebDAV`) | Step 8 (`sumsync-remote`) | Cross-protocol integration tests |
 
 ### 12.2 Implementation Order (Strict Dependency Order)
-1. **Step 1:** Scaffold `sum-sync/` Cargo workspace + `sumsync-model` (`RelPath` NFC + `icu_casemap` full Unicode case folding, core types, `HashStrength`, `ExpectedEntryState`, policies with `HashIfAvailable` default, `DiffPlan`/`Action`/`PlanIssue` contracts + full unit tests).
+1. **Step 1:** Scaffold `sumsync/` Cargo workspace + `sumsync-model` (`RelPath` NFC + `icu_casemap` full Unicode case folding, core types, `HashStrength`, `ExpectedEntryState`, policies with `HashIfAvailable` default, `DiffPlan`/`Action`/`PlanIssue` contracts + full unit tests).
 2. **Step 2:** `sumsync-engine` (pure 3-way planner covering Tables 6.3a/6.3b/6.3c, unreadable subtree barriers, size-boundary cross-side protection, strict hash comparison, ancestor/descendant & `ReplaceSubtree` grouping pass, strict file/dir/case-only rename detector, pre-flight case/filename/OneDrive 400-char UTF-16/non-atomic checks, 5-stage dependency-safe ordering + exhaustive table tests).
 3. **Step 3:** `sumsync-storage` (`StorageEndpoint` conditional trait incl. `stat`, `create_symlink`, `move_entry_if_unchanged`, `delete_entry_if_unchanged`, `compute_temp_hash`, `enumerate_subtree_by_id`, `MemoryEndpoint` chaos harness, `LocalEndpoint` with atomic writes + dual `sync_all` + parent dir `fsync` + Windows `\\?\` + NFC collision detection + symlink containment).
 4. **Step 4:** `sumsync-state` (SQLite WAL + `synchronous = FULL`, `user_version` migrations with online backup + downgrade guard, monotonic `fencing_token` `job_locks`, `baseline_entries` incl. `symlink_target`, `transfer_journal` incl. `action_group_id` & `resumed_from_op_id`, `run_audit_events` + CRUD tests).
