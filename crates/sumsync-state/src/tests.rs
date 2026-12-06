@@ -1,0 +1,618 @@
+//! White-box unit tests for `sumsync-state` covering pragmas, online pre-migration backups,
+//! transactional migration rollback, downgrade guard, SQLite CHECK constraints, and permissions.
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rusqlite::Connection;
+use sumsync_model::{
+    Action, EntryKind, ExpectedEntryState, JobConfig, JournalStatus, RelPath, Side,
+};
+
+use crate::error::StateError;
+use crate::permissions::append_suffix;
+use crate::schema::{BUSY_TIMEOUT_MS, CURRENT_SCHEMA_VERSION, Migration, SCHEMA_V1_SQL};
+use crate::store::StateStore;
+use crate::types::{DEFAULT_LEASE_TTL_MS, NewJob, NewJournalEntry, RunStatus};
+
+static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("sumsync-state-unit-{label}-{pid}-{id}"));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).expect("create temp test dir");
+        Self { path }
+    }
+
+    fn db_path(&self) -> PathBuf {
+        self.path.join("state.db")
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn sample_job(job_id: &str, name: &str) -> NewJob {
+    NewJob {
+        job_id: job_id.to_owned(),
+        name: name.to_owned(),
+        config: JobConfig::default(),
+        left_endpoint_json: r#"{"kind":"local","root":"/left"}"#.to_owned(),
+        right_endpoint_json: r#"{"kind":"local","root":"/right"}"#.to_owned(),
+        now_ms: 1_700_000_000_000,
+    }
+}
+
+#[test]
+fn file_backed_open_enforces_all_durability_pragmas() {
+    let dir = TempDir::new("pragmas");
+    let db_path = dir.db_path();
+    let store = StateStore::open_at_time(&db_path, 1_700_000_000_000).expect("open store");
+
+    assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+    let migrations = store.list_schema_migrations().unwrap();
+    assert_eq!(migrations.len(), 1);
+    assert_eq!(migrations[0].version, 1);
+    assert_eq!(migrations[0].app_version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(migrations[0].applied_at_ms, 1_700_000_000_000);
+
+    // Directly assert all four mandatory pragmas on the live StateStore connection.
+    let live_journal: String = store
+        .conn()
+        .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(live_journal.to_ascii_lowercase(), "wal");
+    let live_sync: i64 = store
+        .conn()
+        .query_row("PRAGMA synchronous;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(live_sync, 2);
+    let live_fk: i64 = store
+        .conn()
+        .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(live_fk, 1);
+    let live_busy: i64 = store
+        .conn()
+        .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(live_busy, BUSY_TIMEOUT_MS);
+
+    // Inspect persisted journal_mode on a fresh raw connection as well.
+    let raw = Connection::open(&db_path).expect("raw open");
+    let journal_mode: String = raw
+        .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+
+    drop(raw);
+    drop(store);
+    let reopened = StateStore::open(&db_path).expect("reopen store");
+    assert_eq!(reopened.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+    assert!(!append_suffix(&db_path, ".bak.v0").exists());
+    assert!(!append_suffix(&db_path, ".bak.v1").exists());
+}
+
+#[test]
+fn downgrade_guard_refuses_newer_schema_version() {
+    let dir = TempDir::new("downgrade");
+    let db_path = dir.db_path();
+
+    {
+        let _store = StateStore::open(&db_path).expect("init v1");
+    }
+
+    // Simulate a future binary that upgraded user_version to CURRENT + 1.
+    {
+        let raw = Connection::open(&db_path).expect("raw open");
+        raw.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 1)
+            .expect("bump user_version");
+    }
+
+    let err = StateStore::open(&db_path).expect_err("must reject newer schema");
+    assert!(matches!(
+        err,
+        StateError::NewerSchemaVersion {
+            found,
+            supported
+        } if found == CURRENT_SCHEMA_VERSION + 1 && supported == CURRENT_SCHEMA_VERSION
+    ));
+}
+
+#[test]
+fn forward_migration_creates_online_backup_and_upgrades_atomically() {
+    let dir = TempDir::new("migrate-v2");
+    let db_path = dir.db_path();
+
+    // Initialize v1 DB and insert a job to prove backup preserves live data.
+    {
+        let mut store = StateStore::open_at_time(&db_path, 1_000).expect("open v1");
+        store.create_job(&sample_job("job-1", "Docs")).unwrap();
+    }
+
+    let v1_and_v2 = [
+        Migration {
+            target_version: 1,
+            sql: SCHEMA_V1_SQL,
+        },
+        Migration {
+            target_version: 2,
+            sql: "ALTER TABLE jobs ADD COLUMN description TEXT NOT NULL DEFAULT '';",
+        },
+    ];
+
+    let upgraded = StateStore::open_with_migrations(Some(&db_path), &v1_and_v2, 2_000)
+        .expect("upgrade v1 -> v2");
+    assert_eq!(upgraded.schema_version().unwrap(), 2);
+    let migrations = upgraded.list_schema_migrations().unwrap();
+    assert_eq!(migrations.len(), 2);
+    assert_eq!(migrations[0].version, 1);
+    assert_eq!(migrations[1].version, 2);
+    assert_eq!(migrations[1].applied_at_ms, 2_000);
+    assert!(upgraded.get_job("job-1").unwrap().is_some());
+
+    // Pre-migration online backup `state.db.bak.v1` must exist and hold valid v1 schema + data.
+    let backup_path = append_suffix(&db_path, ".bak.v1");
+    assert!(
+        backup_path.exists(),
+        "expected online backup at {backup_path:?}"
+    );
+    let backup_store = StateStore::open(&backup_path).expect("open v1 backup cleanly");
+    assert_eq!(backup_store.schema_version().unwrap(), 1);
+    let backed_up_job = backup_store
+        .get_job("job-1")
+        .unwrap()
+        .expect("job-1 present in backup");
+    assert_eq!(backed_up_job.name, "Docs");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&backup_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "backup file must be owner-only 0600");
+    }
+}
+
+#[test]
+fn failed_forward_migration_rolls_back_and_preserves_online_backup() {
+    let dir = TempDir::new("migrate-rollback");
+    let db_path = dir.db_path();
+
+    {
+        let mut store = StateStore::open_at_time(&db_path, 1_000).expect("open v1");
+        store.create_job(&sample_job("job-1", "Docs")).unwrap();
+    }
+
+    let broken_v2 = [
+        Migration {
+            target_version: 1,
+            sql: SCHEMA_V1_SQL,
+        },
+        Migration {
+            target_version: 2,
+            sql: "CREATE TABLE partial_table (id INTEGER PRIMARY KEY); THIS IS INVALID SQL;",
+        },
+    ];
+
+    let err = StateStore::open_with_migrations(Some(&db_path), &broken_v2, 2_000)
+        .expect_err("broken migration must fail");
+    assert!(matches!(
+        err,
+        StateError::MigrationFailed {
+            target_version: 2,
+            ..
+        }
+    ));
+
+    // Backup exists and live DB rolled back cleanly to v1 with no partial table.
+    let backup_path = append_suffix(&db_path, ".bak.v1");
+    assert!(backup_path.exists());
+
+    let reopened = StateStore::open(&db_path).expect("live DB still opens at v1");
+    assert_eq!(reopened.schema_version().unwrap(), 1);
+    assert_eq!(reopened.list_schema_migrations().unwrap().len(), 1);
+    assert!(reopened.get_job("job-1").unwrap().is_some());
+
+    let raw = Connection::open(&db_path).unwrap();
+    let partial_exists: i64 = raw
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'partial_table'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(partial_exists, 0, "failed migration DDL must roll back");
+}
+
+#[test]
+fn sqlite_check_constraint_forbids_upload_session_blob_on_terminal_journal_status() {
+    let dir = TempDir::new("check-terminal-blob");
+    let db_path = dir.db_path();
+
+    {
+        let mut store = StateStore::open(&db_path).unwrap();
+        store.create_job(&sample_job("job-1", "Docs")).unwrap();
+        let lease = store
+            .acquire_lease("job-1", "host:1:uuid", DEFAULT_LEASE_TTL_MS, 100)
+            .unwrap();
+        store
+            .start_sync_run(&lease, "run-1", RunStatus::Running, 100)
+            .unwrap();
+        let path = RelPath::new("file.bin").unwrap();
+        store
+            .insert_journal_entries(
+                &lease,
+                &[NewJournalEntry {
+                    run_id: "run-1".to_owned(),
+                    op_index: 0,
+                    op_id: "op-1".to_owned(),
+                    action_group_id: None,
+                    resumed_from_op_id: None,
+                    rel_path: path.clone(),
+                    action: Action::Copy {
+                        from: Side::Left,
+                        to: Side::Right,
+                        path,
+                        expected_target: ExpectedEntryState::absent(),
+                        action_group_id: None,
+                    },
+                    status: JournalStatus::InProgress,
+                    source_pre_state: None,
+                    target_pre_state: Some(ExpectedEntryState::absent()),
+                    expected_size: Some(10),
+                    expected_hash: None,
+                    upload_session_url_enc: Some(vec![1, 2, 3, 4]),
+                    session_expires_ms: Some(9_999),
+                    bytes_transferred: 5,
+                    total_bytes: 10,
+                    last_error: None,
+                    updated_at_ms: 100,
+                }],
+            )
+            .unwrap();
+        store.release_lease(&lease).unwrap();
+    }
+
+    // Attempt raw SQL update to terminal status without clearing upload_session_url_enc.
+    let raw = Connection::open(&db_path).unwrap();
+    let res = raw.execute(
+        "UPDATE transfer_journal SET status = 'done' WHERE op_id = 'op-1'",
+        [],
+    );
+    assert!(
+        res.is_err(),
+        "SQLite CHECK constraint must reject terminal status with non-NULL upload_session_url_enc"
+    );
+
+    // Also verify partial hash columns are rejected by SQLite CHECK constraint.
+    let partial_hash = raw.execute(
+        "INSERT INTO baseline_entries (
+            job_id, rel_path, kind, size_bytes, left_mtime_ms, right_mtime_ms,
+            hash_alg, hash_value, synced_at_ms
+         ) VALUES ('job-1', 'a.txt', 'file', 1, 1, 1, 'blake3', NULL, 1)",
+        [],
+    );
+    assert!(
+        partial_hash.is_err(),
+        "SQLite CHECK constraint must reject hash_alg without hash_value"
+    );
+
+    // SQLite CHECK constraint must also reject resumable rows missing upload_session_url_enc or session_expires_ms.
+    let resumable_no_blob = raw.execute(
+        "INSERT INTO transfer_journal (
+            run_id, job_id, op_index, op_id, fencing_token, rel_path, action_json,
+            status, upload_session_url_enc, session_expires_ms, updated_at_ms
+         ) VALUES ('run-1', 'job-1', 1, 'op-bad-res-1', 1, 'b.bin', '{}', 'resumable', NULL, 9999, 100)",
+        [],
+    );
+    assert!(
+        resumable_no_blob.is_err(),
+        "SQLite CHECK constraint must reject resumable row without upload_session_url_enc"
+    );
+
+    let resumable_no_exp = raw.execute(
+        "INSERT INTO transfer_journal (
+            run_id, job_id, op_index, op_id, fencing_token, rel_path, action_json,
+            status, upload_session_url_enc, session_expires_ms, updated_at_ms
+         ) VALUES ('run-1', 'job-1', 2, 'op-bad-res-2', 1, 'c.bin', '{}', 'resumable', X'0102', NULL, 100)",
+        [],
+    );
+    assert!(
+        resumable_no_exp.is_err(),
+        "SQLite CHECK constraint must reject resumable row without session_expires_ms"
+    );
+}
+
+#[test]
+fn corrupt_safety_policy_on_disk_is_rejected_on_load() {
+    let dir = TempDir::new("corrupt-safety");
+    let db_path = dir.db_path();
+
+    {
+        let mut store = StateStore::open(&db_path).unwrap();
+        store.create_job(&sample_job("job-1", "Docs")).unwrap();
+    }
+
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        raw.execute(
+            "UPDATE jobs SET safety_json = '{\"max_delete_count\":500,\"max_delete_percent\":150.0,\"block_if_root_empty\":true,\"allow_unattended_deletes\":false,\"allow_non_atomic_overwrite\":false}' WHERE job_id = 'job-1'",
+            [],
+        )
+        .unwrap();
+    }
+
+    let store = StateStore::open(&db_path).unwrap();
+    let err = store
+        .get_job("job-1")
+        .expect_err("invalid max_delete_percent must fail on load");
+    assert!(matches!(err, StateError::InvalidConfig(_)));
+}
+
+#[test]
+fn symlink_baseline_without_target_is_rejected() {
+    let mut store = StateStore::open_in_memory().unwrap();
+    store.create_job(&sample_job("job-1", "Docs")).unwrap();
+    let lease = store
+        .acquire_lease("job-1", "host:1:uuid", DEFAULT_LEASE_TTL_MS, 100)
+        .unwrap();
+
+    let err = store
+        .upsert_baseline_entry(
+            &lease,
+            &sumsync_model::BaselineEntry {
+                path: RelPath::new("link").unwrap(),
+                kind: EntryKind::Symlink,
+                size: 0,
+                left_file_id: None,
+                right_file_id: None,
+                left_mtime_ms: 100,
+                right_mtime_ms: 100,
+                left_etag: None,
+                right_etag: None,
+                left_ctag: None,
+                right_ctag: None,
+                hash: None,
+                symlink_target: None,
+                synced_at_ms: 100,
+            },
+        )
+        .expect_err("symlink baseline entry must have symlink_target");
+    assert!(matches!(err, StateError::InvalidArgument(_)));
+
+    let err_non_symlink = store
+        .upsert_baseline_entry(
+            &lease,
+            &sumsync_model::BaselineEntry {
+                path: RelPath::new("regular.txt").unwrap(),
+                kind: EntryKind::File,
+                size: 5,
+                left_file_id: None,
+                right_file_id: None,
+                left_mtime_ms: 100,
+                right_mtime_ms: 100,
+                left_etag: None,
+                right_etag: None,
+                left_ctag: None,
+                right_ctag: None,
+                hash: None,
+                symlink_target: Some("target".to_owned()),
+                synced_at_ms: 100,
+            },
+        )
+        .expect_err("non-symlink baseline entry must not have symlink_target");
+    assert!(matches!(err_non_symlink, StateError::InvalidArgument(_)));
+}
+
+#[test]
+fn concurrent_open_initializes_and_migrates_without_race_or_backup_collision() {
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    // 1. Concurrent v0 -> v1 initialization across 6 threads.
+    let dir = TempDir::new("concurrent-init");
+    let db_path = dir.db_path();
+    let threads = 6;
+    let barrier = Arc::new(Barrier::new(threads));
+
+    let mut handles = Vec::new();
+    for _ in 0..threads {
+        let p = db_path.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            b.wait();
+            let store = StateStore::open_at_time(&p, 1_000).expect("concurrent v0->v1 open");
+            assert_eq!(store.schema_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        }));
+    }
+    for h in handles {
+        h.join().expect("thread join");
+    }
+
+    // Insert a v1 job before testing concurrent v1 -> v2 upgrade.
+    {
+        let mut store = StateStore::open_at_time(&db_path, 1_000).unwrap();
+        store.create_job(&sample_job("job-1", "Shared")).unwrap();
+    }
+
+    // 2. Concurrent v1 -> v2 upgrade with online backup across 6 threads.
+    let barrier2 = Arc::new(Barrier::new(threads));
+    let mut handles2 = Vec::new();
+    for _ in 0..threads {
+        let p = db_path.clone();
+        let b = Arc::clone(&barrier2);
+        handles2.push(thread::spawn(move || {
+            let v1_and_v2 = [
+                Migration {
+                    target_version: 1,
+                    sql: SCHEMA_V1_SQL,
+                },
+                Migration {
+                    target_version: 2,
+                    sql: "ALTER TABLE jobs ADD COLUMN note TEXT NOT NULL DEFAULT '';",
+                },
+            ];
+            b.wait();
+            let store = StateStore::open_with_migrations(Some(&p), &v1_and_v2, 2_000)
+                .expect("concurrent v1->v2 migration");
+            assert_eq!(store.schema_version().unwrap(), 2);
+            assert!(store.get_job("job-1").unwrap().is_some());
+        }));
+    }
+    for h in handles2 {
+        h.join().expect("thread join");
+    }
+
+    // Backup `state.db.bak.v1` must exist, be intact at v1, and leave zero stray `.tmp.*` files.
+    let backup_path = append_suffix(&db_path, ".bak.v1");
+    assert!(backup_path.exists());
+    let backup_store = StateStore::open(&backup_path).expect("open v1 backup");
+    assert_eq!(backup_store.schema_version().unwrap(), 1);
+    assert!(backup_store.get_job("job-1").unwrap().is_some());
+
+    let leftover_temps: Vec<_> = fs::read_dir(&dir.path)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+        .collect();
+    assert!(
+        leftover_temps.is_empty(),
+        "unexpected leftover backup temp files: {leftover_temps:?}"
+    );
+}
+
+#[test]
+fn downgrade_guard_does_not_mutate_non_wal_or_readonly_newer_schema_db() {
+    let dir = TempDir::new("downgrade-nomutate");
+    let db_path = dir.db_path();
+
+    // Create a DELETE-mode SQLite DB at CURRENT_SCHEMA_VERSION + 1 with zero WAL/SHM sidecars.
+    {
+        let raw = Connection::open(&db_path).expect("raw create");
+        let mode: String = raw
+            .query_row("PRAGMA journal_mode = DELETE;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode.to_ascii_lowercase(), "delete");
+        raw.execute_batch("CREATE TABLE future_table (id INTEGER PRIMARY KEY);")
+            .unwrap();
+        raw.pragma_update(None, "user_version", CURRENT_SCHEMA_VERSION + 1)
+            .unwrap();
+    }
+
+    assert!(!append_suffix(&db_path, "-wal").exists());
+    assert!(!append_suffix(&db_path, "-shm").exists());
+
+    // Opening must return NewerSchemaVersion WITHOUT flipping journal_mode to WAL or creating sidecars.
+    let err = StateStore::open(&db_path).expect_err("must reject newer schema");
+    assert!(matches!(
+        err,
+        StateError::NewerSchemaVersion {
+            found,
+            supported
+        } if found == CURRENT_SCHEMA_VERSION + 1 && supported == CURRENT_SCHEMA_VERSION
+    ));
+    assert!(!append_suffix(&db_path, "-wal").exists());
+    assert!(!append_suffix(&db_path, "-shm").exists());
+
+    {
+        let raw = Connection::open(&db_path).unwrap();
+        let mode: String = raw
+            .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            mode.to_ascii_lowercase(),
+            "delete",
+            "downgrade guard must not mutate journal_mode on disk"
+        );
+    }
+
+    // Even when the newer-schema file is read-only, downgrade guard must still return NewerSchemaVersion.
+    let mut perms = fs::metadata(&db_path).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&db_path, perms).unwrap();
+
+    let ro_err = StateStore::open(&db_path).expect_err("must reject readonly newer schema");
+
+    // Restore write bit before assertions so TempDir Drop can clean up cleanly on Windows.
+    let mut restore = fs::metadata(&db_path).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    restore.set_readonly(false);
+    fs::set_permissions(&db_path, restore).unwrap();
+
+    assert!(matches!(
+        ro_err,
+        StateError::NewerSchemaVersion {
+            found,
+            supported
+        } if found == CURRENT_SCHEMA_VERSION + 1 && supported == CURRENT_SCHEMA_VERSION
+    ));
+}
+
+#[test]
+fn multi_step_migration_backs_up_existing_db_and_fresh_db_creates_no_spurious_backups() {
+    let v1_to_v3 = [
+        Migration {
+            target_version: 1,
+            sql: SCHEMA_V1_SQL,
+        },
+        Migration {
+            target_version: 2,
+            sql: "ALTER TABLE jobs ADD COLUMN tag TEXT NOT NULL DEFAULT '';",
+        },
+        Migration {
+            target_version: 3,
+            sql: "CREATE TABLE extra_meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);",
+        },
+    ];
+
+    // 1. Fresh v0 DB initialized directly to v3 must NOT create spurious .bak.v1 or .bak.v2 files.
+    let fresh_dir = TempDir::new("fresh-v3");
+    let fresh_path = fresh_dir.db_path();
+    let fresh_store =
+        StateStore::open_with_migrations(Some(&fresh_path), &v1_to_v3, 1_000).unwrap();
+    assert_eq!(fresh_store.schema_version().unwrap(), 3);
+    assert!(!append_suffix(&fresh_path, ".bak.v1").exists());
+    assert!(!append_suffix(&fresh_path, ".bak.v2").exists());
+    drop(fresh_store);
+
+    // 2. Pre-existing v1 DB with active WAL writes upgraded v1 -> v2 -> v3 creates both backups.
+    let upgrade_dir = TempDir::new("upgrade-v1-v3");
+    let upgrade_path = upgrade_dir.db_path();
+    {
+        let mut v1 = StateStore::open_at_time(&upgrade_path, 1_000).unwrap();
+        v1.create_job(&sample_job("job-1", "Vault")).unwrap();
+    }
+
+    let v3 = StateStore::open_with_migrations(Some(&upgrade_path), &v1_to_v3, 3_000).unwrap();
+    assert_eq!(v3.schema_version().unwrap(), 3);
+    assert_eq!(v3.list_schema_migrations().unwrap().len(), 3);
+    assert!(v3.get_job("job-1").unwrap().is_some());
+
+    let bak1 = append_suffix(&upgrade_path, ".bak.v1");
+    let bak2 = append_suffix(&upgrade_path, ".bak.v2");
+    assert!(bak1.exists());
+    assert!(bak2.exists());
+
+    let raw1 = Connection::open(&bak1).unwrap();
+    let v_bak1: u32 = raw1
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(v_bak1, 1);
+
+    let raw2 = Connection::open(&bak2).unwrap();
+    let v_bak2: u32 = raw2
+        .query_row("PRAGMA user_version;", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(v_bak2, 2);
+}
