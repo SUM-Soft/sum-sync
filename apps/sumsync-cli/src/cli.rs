@@ -1,0 +1,469 @@
+//! Command-line argument definitions (`clap`) and configuration parsers for `sumsync`.
+
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use sumsync_model::policy::DEFAULT_VERSIONS_FOLDER;
+use sumsync_model::{
+    AuditOutcome, CompareMethod, ConflictPolicy, SymlinkPolicy, SyncMode, VerifyPolicy,
+    VersioningPolicy,
+};
+
+/// SumSync — deterministic, zero-silent-data-loss file synchronization CLI.
+#[derive(Debug, Parser)]
+#[command(name = "sumsync", version, about)]
+pub struct Cli {
+    /// Path to the SumSync SQLite state database (defaults to OS user data directory).
+    #[arg(long, global = true, env = "SUMSYNC_STATE_DB", value_name = "PATH")]
+    pub state_db: Option<PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Top-level CLI subcommands (`v0.1` Local <-> Local MVP).
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Manage persisted sync job definitions.
+    Job {
+        #[command(subcommand)]
+        action: JobCommand,
+    },
+    /// Preview planned sync actions without modifying endpoints or baseline (dry-run).
+    Plan(PlanArgs),
+    /// Execute a sync job under OS + SQLite fencing locks.
+    Sync(SyncArgs),
+    /// Inspect persisted run summary, audit trail, and transfer journal for a run ID.
+    Audit(AuditArgs),
+}
+
+/// `sumsync job <subcommand>` actions.
+#[derive(Debug, Subcommand)]
+pub enum JobCommand {
+    /// Create a new sync job definition.
+    Create(JobCreateArgs),
+    /// List all configured sync jobs.
+    List(JobListArgs),
+    /// Show detailed configuration and status for a single job.
+    Show(JobShowArgs),
+}
+
+/// Arguments for `sumsync job create`.
+#[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct JobCreateArgs {
+    /// Unique human-readable job name (e.g. "Home-Backup").
+    pub name: String,
+
+    /// Synchronization mode (`two-way`, `mirror`, `update`).
+    #[arg(long, value_enum, default_value_t = ModeArg::TwoWay)]
+    pub mode: ModeArg,
+
+    /// Left endpoint URI (e.g. `local:///path/to/left`).
+    #[arg(long, value_name = "URI")]
+    pub left: String,
+
+    /// Right endpoint URI (e.g. `local:///path/to/right`).
+    #[arg(long, value_name = "URI")]
+    pub right: String,
+
+    /// File comparison strategy (default: `hash-if-available`).
+    #[arg(long, value_enum, default_value_t = CompareArg::HashIfAvailable)]
+    pub compare: CompareArg,
+
+    /// Conflict resolution strategy (default: `mark-for-review`).
+    #[arg(long, value_enum, default_value_t = ConflictArg::MarkForReview)]
+    pub conflict: ConflictArg,
+
+    /// Symbolic link handling strategy (default: `skip`).
+    #[arg(long, value_enum, default_value_t = SymlinkArg::Skip)]
+    pub symlink: SymlinkArg,
+
+    /// Post-copy content verification strategy (default: `stream-hash`).
+    #[arg(long, value_enum, default_value_t = VerifyArg::StreamHash)]
+    pub verify: VerifyArg,
+
+    /// Include glob pattern (repeatable).
+    #[arg(long = "include", value_name = "GLOB")]
+    pub includes: Vec<String>,
+
+    /// Exclude glob pattern (repeatable).
+    #[arg(long = "exclude", value_name = "GLOB")]
+    pub excludes: Vec<String>,
+
+    /// Minimum file size in bytes.
+    #[arg(long, value_name = "BYTES")]
+    pub min_size: Option<u64>,
+
+    /// Maximum file size in bytes.
+    #[arg(long, value_name = "BYTES")]
+    pub max_size: Option<u64>,
+
+    /// Backup versioning policy (`trash:<N>d`, `trash:<folder>:<N>d`, `permanent`, `recycle-bin`).
+    #[arg(long, default_value = "trash:30d", value_name = "SPEC")]
+    pub versioning: String,
+
+    /// Maximum delete count allowed per run without override (default: 500).
+    #[arg(long, value_name = "COUNT")]
+    pub max_delete_count: Option<usize>,
+
+    /// Maximum percentage of baseline deleted per run without override (default: 25.0).
+    #[arg(long, value_name = "PERCENT")]
+    pub max_delete_percent: Option<f32>,
+
+    /// Disable count and percentage delete circuit breakers for this job.
+    #[arg(long, conflicts_with_all = ["max_delete_count", "max_delete_percent"])]
+    pub no_delete_limits: bool,
+
+    /// Allow deletions during `--non-interactive` / unattended runs.
+    #[arg(long)]
+    pub allow_unattended_deletes: bool,
+
+    /// Allow overwriting existing files on non-atomic endpoints without versioning.
+    #[arg(long)]
+    pub allow_non_atomic_overwrite: bool,
+
+    /// Explicitly confirm creating a destructive `Mirror` job (required in scripts/non-interactive mode).
+    #[arg(long)]
+    pub confirm_mirror_destructive: bool,
+
+    /// Never prompt for interactive confirmation (fails closed when confirmation is required).
+    #[arg(long)]
+    pub non_interactive: bool,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `sumsync job list`.
+#[derive(Debug, Args)]
+pub struct JobListArgs {
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `sumsync job show`.
+#[derive(Debug, Args)]
+pub struct JobShowArgs {
+    /// Job name or job ID.
+    pub job: String,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `sumsync plan`.
+#[derive(Debug, Args)]
+pub struct PlanArgs {
+    /// Job name or job ID.
+    pub job: String,
+
+    /// Evaluate safety rules as an unattended/non-interactive run.
+    #[arg(long)]
+    pub non_interactive: bool,
+
+    /// Include `UnchangedBothSides` entries in detailed decision output.
+    #[arg(long)]
+    pub verbose: bool,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `sumsync sync`.
+#[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct SyncArgs {
+    /// Job name or job ID.
+    pub job: String,
+
+    /// Preview planned actions without modifying endpoints or baseline.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Run in unattended/non-interactive mode (forbidden with `--force-delete-override`).
+    #[arg(long)]
+    pub non_interactive: bool,
+
+    /// Interactive-only single-run override for `DeleteThresholdExceeded` (forbidden with `--non-interactive`).
+    #[arg(long)]
+    pub force_delete_override: bool,
+
+    /// Interactive-only single-run confirmation for `PossibleUnmountedRoot` (forbidden with `--non-interactive`).
+    #[arg(long)]
+    pub confirm_empty_root: bool,
+
+    /// Include `UnchangedBothSides` entries in persisted audit events.
+    #[arg(long)]
+    pub verbose: bool,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `sumsync audit`.
+#[derive(Debug, Args)]
+pub struct AuditArgs {
+    /// Sync run UUID to inspect.
+    pub run_id: String,
+
+    /// Filter audit events by outcome.
+    #[arg(long, value_enum)]
+    pub outcome: Option<OutcomeArg>,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ModeArg {
+    TwoWay,
+    Mirror,
+    Update,
+}
+
+impl From<ModeArg> for SyncMode {
+    fn from(value: ModeArg) -> Self {
+        match value {
+            ModeArg::TwoWay => Self::TwoWay,
+            ModeArg::Mirror => Self::Mirror,
+            ModeArg::Update => Self::Update,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CompareArg {
+    HashIfAvailable,
+    TimeAndSize,
+    ContentHashAlways,
+}
+
+impl From<CompareArg> for CompareMethod {
+    fn from(value: CompareArg) -> Self {
+        match value {
+            CompareArg::HashIfAvailable => Self::HashIfAvailable,
+            CompareArg::TimeAndSize => Self::TimeAndSize,
+            CompareArg::ContentHashAlways => Self::ContentHashAlways,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ConflictArg {
+    MarkForReview,
+    KeepBothRename,
+    PreferLeft,
+    PreferRight,
+    PreferNewerMtime,
+}
+
+impl From<ConflictArg> for ConflictPolicy {
+    fn from(value: ConflictArg) -> Self {
+        match value {
+            ConflictArg::MarkForReview => Self::MarkForReview,
+            ConflictArg::KeepBothRename => Self::KeepBothRename,
+            ConflictArg::PreferLeft => Self::PreferLeft,
+            ConflictArg::PreferRight => Self::PreferRight,
+            ConflictArg::PreferNewerMtime => Self::PreferNewerMtime,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum SymlinkArg {
+    Skip,
+    Follow,
+    PreserveIfSupported,
+}
+
+impl From<SymlinkArg> for SymlinkPolicy {
+    fn from(value: SymlinkArg) -> Self {
+        match value {
+            SymlinkArg::Skip => Self::Skip,
+            SymlinkArg::Follow => Self::Follow,
+            SymlinkArg::PreserveIfSupported => Self::PreserveIfSupported,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum VerifyArg {
+    StreamHash,
+    VerifyReadBack,
+    SizeOnly,
+}
+
+impl From<VerifyArg> for VerifyPolicy {
+    fn from(value: VerifyArg) -> Self {
+        match value {
+            VerifyArg::StreamHash => Self::StreamHash,
+            VerifyArg::VerifyReadBack => Self::VerifyReadBack,
+            VerifyArg::SizeOnly => Self::SizeOnly,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum OutcomeArg {
+    Planned,
+    Executed,
+    Skipped,
+    Conflict,
+    Blocked,
+    Failed,
+}
+
+impl From<OutcomeArg> for AuditOutcome {
+    fn from(value: OutcomeArg) -> Self {
+        match value {
+            OutcomeArg::Planned => Self::Planned,
+            OutcomeArg::Executed => Self::Executed,
+            OutcomeArg::Skipped => Self::Skipped,
+            OutcomeArg::Conflict => Self::Conflict,
+            OutcomeArg::Blocked => Self::Blocked,
+            OutcomeArg::Failed => Self::Failed,
+        }
+    }
+}
+
+/// Parses `--versioning` CLI specifications:
+/// - `permanent` -> [`VersioningPolicy::PermanentDelete`]
+/// - `recycle-bin` -> [`VersioningPolicy::OsRecycleBin`]
+/// - `trash:<N>d` -> [`VersioningPolicy::MoveToTrashFolder`] with `.sumsync-versions` and `N` days
+/// - `trash:<folder>:<N>d` -> [`VersioningPolicy::MoveToTrashFolder`] with custom `<folder>` and `N` days
+pub fn parse_versioning_spec(spec: &str) -> Result<VersioningPolicy, String> {
+    let trimmed = spec.trim();
+    if trimmed.eq_ignore_ascii_case("permanent") {
+        return Ok(VersioningPolicy::PermanentDelete);
+    }
+    if trimmed.eq_ignore_ascii_case("recycle-bin") || trimmed.eq_ignore_ascii_case("recycle_bin") {
+        return Ok(VersioningPolicy::OsRecycleBin);
+    }
+    if trimmed.len() >= 6 && trimmed.as_bytes()[..6].eq_ignore_ascii_case(b"trash:") {
+        let rest = &trimmed[6..];
+        let parts: Vec<&str> = rest.split(':').collect();
+        let (folder_name, days_raw) = match parts.as_slice() {
+            [days] => (DEFAULT_VERSIONS_FOLDER.to_owned(), *days),
+            [folder, days] => ((*folder).to_owned(), *days),
+            _ => {
+                return Err(format!(
+                    "invalid --versioning spec '{spec}': expected 'trash:<N>d', 'trash:<folder>:<N>d', 'permanent', or 'recycle-bin'"
+                ));
+            }
+        };
+        let days_str = days_raw.strip_suffix(['d', 'D']).unwrap_or(days_raw);
+        let retention_days: u32 = days_str.parse().map_err(|_| {
+            format!("invalid retention days '{days_raw}' in --versioning spec '{spec}'")
+        })?;
+        let policy = VersioningPolicy::MoveToTrashFolder {
+            folder_name,
+            retention_days,
+        };
+        policy.validate().map_err(|err| err.to_string())?;
+        return Ok(policy);
+    }
+
+    Err(format!(
+        "invalid --versioning spec '{spec}': expected 'trash:<N>d', 'trash:<folder>:<N>d', 'permanent', or 'recycle-bin'"
+    ))
+}
+
+/// Resolves the state database path from `--state-db` / `SUMSYNC_STATE_DB` or OS default locations.
+pub fn resolve_state_db_path(explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(path) = explicit {
+        return path;
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(local_app_data)
+                .join("sumsync")
+                .join("state.db");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("sumsync")
+                .join("state.db");
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg).join("sumsync").join("state.db");
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("sumsync")
+                .join("state.db");
+        }
+    }
+
+    if let Some(home) = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
+    {
+        return PathBuf::from(home).join(".sumsync").join("state.db");
+    }
+
+    PathBuf::from(".sumsync").join("state.db")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_versioning_specs() {
+        assert_eq!(
+            parse_versioning_spec("trash:30d").unwrap(),
+            VersioningPolicy::MoveToTrashFolder {
+                folder_name: DEFAULT_VERSIONS_FOLDER.to_owned(),
+                retention_days: 30,
+            }
+        );
+        assert_eq!(
+            parse_versioning_spec("trash:.archive:7d").unwrap(),
+            VersioningPolicy::MoveToTrashFolder {
+                folder_name: ".archive".to_owned(),
+                retention_days: 7,
+            }
+        );
+        assert_eq!(
+            parse_versioning_spec("permanent").unwrap(),
+            VersioningPolicy::PermanentDelete
+        );
+        assert_eq!(
+            parse_versioning_spec("recycle-bin").unwrap(),
+            VersioningPolicy::OsRecycleBin
+        );
+        assert!(parse_versioning_spec("trash:0d").is_err());
+        assert!(parse_versioning_spec("trash:../escape:10d").is_err());
+        assert!(parse_versioning_spec("bogus").is_err());
+        // Multi-byte UTF-8 input where byte index 6 splits a char must return Err, never panic.
+        assert!(parse_versioning_spec("aééé").is_err());
+        assert_eq!(
+            parse_versioning_spec("TRASH:14D").unwrap(),
+            VersioningPolicy::MoveToTrashFolder {
+                folder_name: DEFAULT_VERSIONS_FOLDER.to_owned(),
+                retention_days: 14,
+            }
+        );
+    }
+}
