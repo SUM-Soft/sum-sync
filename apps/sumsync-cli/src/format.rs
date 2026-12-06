@@ -26,6 +26,7 @@ pub struct PlanSummary {
     pub deletes: usize,
     pub directories: usize,
     pub replace_subtrees: usize,
+    pub baseline_updates: usize,
     pub conflicts: usize,
     pub issues: usize,
     pub safety_violations: usize,
@@ -90,6 +91,7 @@ pub fn summarize_plan(plan: &DiffPlan) -> PlanSummary {
     let mut deletes = 0usize;
     let mut directories = 0usize;
     let mut replace_subtrees = 0usize;
+    let mut baseline_updates = 0usize;
 
     for action in &plan.actions {
         match action {
@@ -100,7 +102,7 @@ pub fn summarize_plan(plan: &DiffPlan) -> PlanSummary {
             Action::ReplaceSubtree { .. } => replace_subtrees += 1,
             Action::RecordBaselineOnly { .. }
             | Action::RefreshFileIdOnly { .. }
-            | Action::ForgetBaseline { .. } => {}
+            | Action::ForgetBaseline { .. } => baseline_updates += 1,
         }
     }
 
@@ -111,6 +113,7 @@ pub fn summarize_plan(plan: &DiffPlan) -> PlanSummary {
         deletes,
         directories,
         replace_subtrees,
+        baseline_updates,
         conflicts: plan.conflicts.len(),
         issues: plan.issues.len(),
         safety_violations: plan.safety_violations.len(),
@@ -199,13 +202,14 @@ pub fn format_plan_report(report: &PlanReport) -> String {
     let s = &report.summary;
     let _ = writeln!(
         out,
-        "  Summary: {} action(s) [copy={}, move={}, delete={}, mkdir={}, replace_subtree={}], {} conflict(s), {} issue(s), {} safety violation(s), {} unchanged",
+        "  Summary: {} action(s) [copy={}, move={}, delete={}, mkdir={}, replace_subtree={}, baseline={}], {} conflict(s), {} issue(s), {} safety violation(s), {} unchanged",
         s.actions,
         s.copies,
         s.moves,
         s.deletes,
         s.directories,
         s.replace_subtrees,
+        s.baseline_updates,
         s.conflicts,
         s.issues,
         s.safety_violations,
@@ -454,5 +458,66 @@ fn describe_action(action: &Action) -> String {
         Action::RecordBaselineOnly { path } => format!("BASE   record {path}"),
         Action::RefreshFileIdOnly { path } => format!("BASE   refresh file_id {path}"),
         Action::ForgetBaseline { path } => format!("BASE   forget {path}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sumsync_model::{Action, DiffPlan, RelPath, SyncMode};
+
+    use super::{PlanReport, format_plan_report, summarize_plan};
+
+    #[test]
+    fn plan_summary_counts_baseline_only_actions() {
+        let plan = DiffPlan {
+            actions: vec![
+                Action::RefreshFileIdOnly {
+                    path: RelPath::new("docs/SPEC.md").unwrap(),
+                },
+                Action::RecordBaselineOnly {
+                    path: RelPath::new("docs/ARCHITECTURE.md").unwrap(),
+                },
+                Action::ForgetBaseline {
+                    path: RelPath::new("old.txt").unwrap(),
+                },
+            ],
+            decisions: Vec::new(),
+            conflicts: Vec::new(),
+            issues: Vec::new(),
+            safety_violations: Vec::new(),
+            hash_requests: Vec::new(),
+            unchanged_count: 115,
+        };
+
+        let summary = summarize_plan(&plan);
+        assert_eq!(summary.actions, 3);
+        assert_eq!(summary.copies, 0);
+        assert_eq!(summary.moves, 0);
+        assert_eq!(summary.deletes, 0);
+        assert_eq!(summary.directories, 0);
+        assert_eq!(summary.replace_subtrees, 0);
+        assert_eq!(summary.baseline_updates, 3);
+        assert_eq!(
+            summary.copies
+                + summary.moves
+                + summary.deletes
+                + summary.directories
+                + summary.replace_subtrees
+                + summary.baseline_updates,
+            summary.actions
+        );
+
+        let report = PlanReport {
+            job_id: "job-1".to_owned(),
+            job_name: "sumsync-test".to_owned(),
+            mode: SyncMode::TwoWay,
+            dry_run: true,
+            summary,
+            plan,
+        };
+        let rendered = format_plan_report(&report);
+        assert!(rendered.contains(
+            "Summary: 3 action(s) [copy=0, move=0, delete=0, mkdir=0, replace_subtree=0, baseline=3], 0 conflict(s), 0 issue(s), 0 safety violation(s), 115 unchanged"
+        ));
     }
 }
