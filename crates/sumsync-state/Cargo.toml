@@ -1,0 +1,20 @@
+[package]
+name = "sumsync-state"
+description = "SQLite WAL persistent state store, migrations, monotonic fencing locks, baseline, and 9-state transfer journal for SumSync"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+
+[dependencies]
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sumsync-model = { path = "../sumsync-model" }
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -4,6 +4,7 @@ members = [
     "crates/sumsync-model",
     "crates/sumsync-engine",
     "crates/sumsync-storage",
+    "crates/sumsync-state",
 ]
 
 [workspace.package]
@@ -23,6 +24,7 @@ globset = "0.4"
 icu_casemap = "2"
 libc = "0.2"
 proptest = "1"
+rusqlite = { version = "0.34", features = ["bundled", "backup"] }
 secrecy = "0.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
