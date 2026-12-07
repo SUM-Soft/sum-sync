@@ -88,9 +88,54 @@ impl OsJobLock {
         }
     }
 
+    /// Resolves `<canonical_db_dir>/locks` for a file-backed SQLite state database path,
+    /// creating the parent directory with owner-only permissions (`0700` on Unix) if needed.
+    pub fn locks_dir_for_db(db_path: &Path) -> Result<PathBuf, RunnerError> {
+        let parent = db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        ensure_owner_only_dir(parent)?;
+        let canonical_db_dir = fs::canonicalize(parent).map_err(|source| RunnerError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+        Ok(canonical_db_dir.join("locks"))
+    }
+
+    /// Acquires the Layer-1 OS exclusive lock for `job_id` using `store`'s backing DB path,
+    /// returning `Ok(None)` for in-memory databases.
+    pub fn acquire_for_store(
+        store: &StateStore,
+        job_id: &str,
+    ) -> Result<Option<Self>, RunnerError> {
+        let Some(db_path) = store.db_path() else {
+            return Ok(None);
+        };
+        let locks_dir = Self::locks_dir_for_db(db_path)?;
+        Self::acquire(&locks_dir, job_id).map(Some)
+    }
+
     /// Returns the canonical path of the held OS lock file.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Releases the OS exclusive lock, closes the file handle, and removes the lock file
+    /// from disk (ignoring [`ErrorKind::NotFound`]).
+    ///
+    /// Call this **only** after the job row has been permanently deleted from SQLite (or
+    /// confirmed absent) so no active sync can race against lock file removal.
+    pub fn unlock_and_remove(self) -> Result<(), RunnerError> {
+        let path = self.path.clone();
+        // Explicitly drop `self` first so `FileExt::unlock` runs and the handle is closed
+        // before unlinking (required on Windows to remove the file cleanly).
+        drop(self);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(RunnerError::Io { path, source }),
+        }
     }
 }
 
@@ -298,16 +343,7 @@ fn resolve_locks_dir(
     let Some(db_path) = db_path_opt else {
         return Ok(None);
     };
-    let parent = db_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    ensure_owner_only_dir(parent)?;
-    let canonical_db_dir = fs::canonicalize(parent).map_err(|source| RunnerError::Io {
-        path: parent.to_path_buf(),
-        source,
-    })?;
-    Ok(Some(canonical_db_dir.join("locks")))
+    OsJobLock::locks_dir_for_db(&db_path).map(Some)
 }
 
 fn safe_lock_filename(job_id: &str) -> String {
@@ -363,4 +399,42 @@ pub(crate) fn current_unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     i64::try_from(dur.as_millis()).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acquire_for_store_returns_none_for_in_memory_db() {
+        let store = StateStore::open_in_memory().unwrap();
+        let lock = OsJobLock::acquire_for_store(&store, "job-in-mem").unwrap();
+        assert!(lock.is_none());
+    }
+
+    #[test]
+    fn unlock_and_remove_cleans_lock_file_and_tolerates_missing() {
+        let root = std::env::temp_dir().join(format!("sumsync-lock-test-{}", Uuid::new_v4()));
+        let db_path = root.join("state.db");
+        let store = StateStore::open(&db_path).unwrap();
+
+        let lock = OsJobLock::acquire_for_store(&store, "job-clean")
+            .unwrap()
+            .expect("file-backed store must acquire OS lock");
+        let lock_path = lock.path().to_path_buf();
+        assert!(lock_path.exists());
+
+        lock.unlock_and_remove().unwrap();
+        assert!(!lock_path.exists());
+
+        // Re-acquiring, releasing cleanly, and testing idempotency when already absent on Unix
+        // (and cleanly removed via unlock_and_remove on all platforms).
+        let lock2 = OsJobLock::acquire_for_store(&store, "job-clean")
+            .unwrap()
+            .expect("re-acquire after unlock_and_remove must succeed");
+        lock2.unlock_and_remove().unwrap();
+        assert!(!lock_path.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

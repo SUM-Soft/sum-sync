@@ -46,6 +46,8 @@ pub enum JobCommand {
     List(JobListArgs),
     /// Show detailed configuration and status for a single job.
     Show(JobShowArgs),
+    /// Delete a configured sync job and its SQLite metadata without touching endpoint files.
+    Delete(JobDeleteArgs),
 }
 
 /// Arguments for `sumsync job create`.
@@ -149,6 +151,26 @@ pub struct JobListArgs {
 pub struct JobShowArgs {
     /// Job name or job ID.
     pub job: String,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `sumsync job delete`.
+#[derive(Debug, Args)]
+pub struct JobDeleteArgs {
+    /// Job name or job ID.
+    pub job: String,
+
+    /// Skip interactive confirmation prompt (required in non-interactive or scripted runs).
+    #[arg(long)]
+    pub yes: bool,
+
+    /// Discard unfinished transfer journal recovery rows (`in_progress`, `reconcile_required`,
+    /// or `resumable`) and proceed with deletion.
+    #[arg(long)]
+    pub force: bool,
 
     /// Emit machine-readable JSON output.
     #[arg(long)]
