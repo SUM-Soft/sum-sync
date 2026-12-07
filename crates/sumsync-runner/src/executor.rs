@@ -2,7 +2,7 @@
 //! two-pass hash planning, safety gating, journaled atomic execution, `PreCommitHook` TOCTOU
 //! guards, `StreamHash`/`VerifyReadBack` verification, collision-free versioning, and audit logging.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -10,28 +10,30 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde::{Deserialize, Serialize};
 use sumsync_engine::{BaselineMap, PlanOptions};
 use sumsync_model::{
-    Action, AuditOutcome, BaselineEntry, ContentHash, DecisionReason, DiffPlan,
+    Action, AuditOutcome, BaselineEntry, Conflict, ContentHash, DecisionReason, DiffPlan,
     EndpointCapabilities, EndpointSnapshot, EntryKind, ExecutionEvent, ExpectedEntryState,
     FileEntry, HashAlgorithm, IssueScope, IssueSeverity, JournalStatus, PlanIssue, RelPath,
     SafetyViolation, Side, VerifyPolicy,
 };
 use sumsync_state::{
     BaselineMutation, DEFAULT_LEASE_TTL_MS, EndpointCursor, JobLease, JobRecord, NewAuditEvent,
-    NewJournalEntry, RunStatus, StateError, StateStore, SyncRun, SyncRunCounters,
+    NewJournalEntry, RetentionPolicy, RunStatus, StateError, StateStore, SyncRun, SyncRunCounters,
 };
 use sumsync_storage::{
-    BoxAsyncRead, CheckpointCallback, PreCommitHook, StorageEndpoint, StorageError, case_file_name,
-    job_prefix,
+    BoxAsyncRead, CheckpointCallback, PreCommitHook, ResumeContext, StorageEndpoint, StorageError,
+    case_file_name, job_prefix,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use crate::crypto::{EnvelopeAadContext, UploadSessionCipher};
 use crate::endpoint_config::EndpointConfig;
 use crate::error::RunnerError;
 use crate::events::EventEmitter;
 use crate::lock::{FencedJobLock, current_unix_ms};
 use crate::planner::{PlanOutcome, plan_endpoints};
+use crate::reconcile::reconcile_startup_state;
 use crate::stream::{HashingProgressStream, StreamHashState};
 use crate::versioning::{ActiveVersioning, move_to_version_folder, prune_local_version_root};
 
@@ -55,6 +57,11 @@ pub struct SyncOptions {
     pub lease_ttl_ms: i64,
     /// Optional deterministic timestamp override (Unix epoch ms) for tests.
     pub now_ms_override: Option<i64>,
+    /// Optional AEAD cipher for encrypting/adopting resumable `upload_session_url_enc` envelopes.
+    pub upload_cipher: Option<Arc<UploadSessionCipher>>,
+    /// Retention policy for pruning historical terminal `sync_runs`, `transfer_journal`, and
+    /// `run_audit_events` after a clean completed sync (default: 90 days / 200 runs).
+    pub history_retention: RetentionPolicy,
     /// Cooperative cancellation token (e.g. wired to `SIGINT`/`SIGTERM`).
     pub cancel: CancellationToken,
     /// Structured [`ExecutionEvent`] sink.
@@ -71,6 +78,8 @@ impl Default for SyncOptions {
             locks_dir_override: None,
             lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
             now_ms_override: None,
+            upload_cipher: None,
+            history_retention: RetentionPolicy::default(),
             cancel: CancellationToken::new(),
             emitter: EventEmitter::noop(),
         }
@@ -105,6 +114,7 @@ pub struct SyncOutcome {
     pub actions_skipped_concurrent: usize,
     pub actions_failed: usize,
     pub versions_pruned: usize,
+    pub history_runs_pruned: usize,
 }
 
 /// Looks up a job by `name` first, then by `job_id`.
@@ -275,26 +285,76 @@ async fn run_under_lease(
     options: &SyncOptions,
 ) -> Result<SyncOutcome, RunnerError> {
     let run_id = Uuid::new_v4().to_string();
-    let job8 = job_prefix(&job.job_id);
-    let active_versioning =
-        ActiveVersioning::from_policy(&job.config.versioning, run_started_ms, &run_id);
 
-    // Startup recovery prep: finalize crashed prior runs & clean interrupted ops/temp files.
-    reconcile_startup_state(
-        store,
-        lease,
-        left.as_ref(),
-        right.as_ref(),
-        run_started_ms,
-        &options.emitter,
-    )
-    .await?;
-
-    // Start new `sync_runs` row stamped with our active fencing_token.
+    // Start new `sync_runs` row in `Reconciling` status stamped with our active fencing_token
+    // BEFORE running Startup Reconciliation so recovery audit events (e.g. Case C) attach cleanly
+    // to this run without colliding with `abort_interrupted_runs` (which only aborts `< token`).
     {
         let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
         guard
-            .start_sync_run(lease, &run_id, RunStatus::Running, run_started_ms)
+            .start_sync_run(lease, &run_id, RunStatus::Reconciling, run_started_ms)
+            .map_err(RunnerError::from_state)?;
+    }
+
+    let mut reconcile_audit_events: Vec<NewAuditEvent> = Vec::new();
+    let mut audit_seq = 1u64;
+
+    // Phase 0b: Full Startup Reconciliation matrix (pre-step swap/case recovery, Cases A/B/C,
+    // compound `action_group_id` recovery, and orphan `.sumsync.tmp.*` cleanup).
+    if let Err(err) = reconcile_startup_state(
+        store,
+        lease,
+        job,
+        left.as_ref(),
+        right.as_ref(),
+        run_started_ms,
+        &options.cancel,
+        &mut reconcile_audit_events,
+        &mut audit_seq,
+        &options.emitter,
+    )
+    .await
+    {
+        let finish_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
+        if !reconcile_audit_events.is_empty() {
+            let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+            let _ = guard.record_audit_events(
+                lease,
+                &run_id,
+                &reconcile_audit_events,
+                options.verbose_decisions,
+            );
+        }
+        let status = if matches!(err, RunnerError::Cancelled) {
+            RunStatus::Aborted
+        } else {
+            RunStatus::Failed
+        };
+        let _ = finalize_run_record(
+            store,
+            lease,
+            &run_id,
+            status,
+            SyncRunCounters::default(),
+            Some(&err.to_string()),
+            finish_ms,
+            &options.emitter,
+        );
+        return Err(err);
+    }
+
+    // Transition `Reconciling -> Running`.
+    {
+        let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+        guard
+            .update_sync_run(
+                lease,
+                &run_id,
+                RunStatus::Running,
+                SyncRunCounters::default(),
+                None,
+                None,
+            )
             .map_err(RunnerError::from_state)?;
     }
 
@@ -322,6 +382,16 @@ async fn run_under_lease(
     let plan_outcome = match plan_res {
         Ok(outcome) => outcome,
         Err(err) => {
+            let finish_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
+            if !reconcile_audit_events.is_empty() {
+                let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = guard.record_audit_events(
+                    lease,
+                    &run_id,
+                    &reconcile_audit_events,
+                    options.verbose_decisions,
+                );
+            }
             let status = if matches!(err, RunnerError::Cancelled) {
                 RunStatus::Aborted
             } else {
@@ -334,20 +404,60 @@ async fn run_under_lease(
                 status,
                 SyncRunCounters::default(),
                 Some(&err.to_string()),
-                options.now_ms_override.unwrap_or_else(current_unix_ms),
+                finish_ms,
                 &options.emitter,
             );
             return Err(err);
         }
     };
 
-    let diff_plan = plan_outcome.diff_plan;
     options.emitter.emit(ExecutionEvent::PlanReady {
-        actions: diff_plan.actions.len(),
-        conflicts: diff_plan.conflicts.len(),
-        issues: diff_plan.issues.len(),
-        safety_violations: diff_plan.safety_violations.len(),
+        actions: plan_outcome.diff_plan.actions.len(),
+        conflicts: plan_outcome.diff_plan.conflicts.len(),
+        issues: plan_outcome.diff_plan.issues.len(),
+        safety_violations: plan_outcome.diff_plan.safety_violations.len(),
     });
+
+    execute_filtered_plan_under_lease(
+        store,
+        lease,
+        job,
+        &run_id,
+        left,
+        right,
+        local_roots,
+        run_started_ms,
+        plan_outcome,
+        reconcile_audit_events,
+        audit_seq,
+        options.upload_cipher.is_some(),
+        HashMap::new(),
+        options,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) async fn execute_filtered_plan_under_lease(
+    store: &Arc<Mutex<StateStore>>,
+    lease: &JobLease,
+    job: &JobRecord,
+    run_id: &str,
+    left: Arc<dyn StorageEndpoint>,
+    right: Arc<dyn StorageEndpoint>,
+    local_roots: (Option<PathBuf>, Option<PathBuf>),
+    run_started_ms: i64,
+    plan_outcome: PlanOutcome,
+    mut initial_audit_events: Vec<NewAuditEvent>,
+    mut audit_seq: u64,
+    prune_unadopted_resumables: bool,
+    fallback_conflicts: HashMap<RelPath, Conflict>,
+    options: &SyncOptions,
+) -> Result<SyncOutcome, RunnerError> {
+    let job8 = job_prefix(&job.job_id);
+    let active_versioning =
+        ActiveVersioning::from_policy(&job.config.versioning, run_started_ms, run_id);
+    let diff_plan = plan_outcome.diff_plan;
 
     // Record endpoint root fingerprints / full-scan timestamps.
     record_endpoint_cursors(
@@ -365,7 +475,6 @@ async fn run_under_lease(
         });
 
         let finish_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
-        let mut audit_seq = 1u64;
         let blocked_events = build_plan_audit_events(
             &diff_plan,
             &mut audit_seq,
@@ -373,12 +482,13 @@ async fn run_under_lease(
             true,
             options.verbose_decisions,
         );
-        if !blocked_events.is_empty() {
+        initial_audit_events.extend(blocked_events);
+        if !initial_audit_events.is_empty() {
             let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
             let _ = guard.record_audit_events(
                 lease,
-                &run_id,
-                &blocked_events,
+                run_id,
+                &initial_audit_events,
                 options.verbose_decisions,
             );
         }
@@ -391,7 +501,7 @@ async fn run_under_lease(
         let _ = finalize_run_record(
             store,
             lease,
-            &run_id,
+            run_id,
             RunStatus::Aborted,
             counters,
             Some(&reason),
@@ -405,7 +515,8 @@ async fn run_under_lease(
         });
     }
 
-    // Phase 4: Pre-execution transfer journal materialization (`Pending`).
+    // Phase 4: Pre-execution transfer journal materialization (`Pending`) + clean
+    // `resumable` -> `superseded` adoption into this run via `resumed_from_op_id` (§7.4).
     let planned_ops: Vec<(usize, String, Action)> = diff_plan
         .actions
         .iter()
@@ -413,26 +524,130 @@ async fn run_under_lease(
         .map(|(idx, action)| (idx, Uuid::new_v4().to_string(), action.clone()))
         .collect();
 
-    if !planned_ops.is_empty() {
-        let journal_rows: Vec<NewJournalEntry> = planned_ops
-            .iter()
-            .map(|(idx, op_id, action)| {
-                build_pending_journal_entry(
-                    &run_id,
-                    *idx as u64,
-                    op_id,
-                    action,
-                    &plan_outcome.left_snapshot,
-                    &plan_outcome.right_snapshot,
-                    run_started_ms,
-                )
-            })
-            .collect();
+    let mut adopted_resumes: HashMap<String, ResumeContext> = HashMap::new();
+    let mut non_adopted_entries: Vec<NewJournalEntry> = Vec::new();
 
+    for (idx, op_id, action) in &planned_ops {
+        let mut entry = build_pending_journal_entry(
+            run_id,
+            *idx as u64,
+            op_id,
+            action,
+            &plan_outcome.left_snapshot,
+            &plan_outcome.right_snapshot,
+            run_started_ms,
+        );
+
+        let mut adopted = false;
+        if let (Action::Copy { from, to, path, .. }, Some(cipher)) =
+            (action, options.upload_cipher.as_ref())
+        {
+            let prior = {
+                let guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.find_latest_resumable_upload(&job.job_id, path)?
+            };
+            if let Some(old_op) = prior {
+                let same_dir = matches!(
+                    old_op.action,
+                    Action::Copy { from: f, to: t, .. } if f == *from && t == *to
+                );
+                let src_matches = old_op.source_pre_state.is_some()
+                    && old_op.source_pre_state == entry.source_pre_state
+                    && old_op.source_pre_state.as_ref().is_some_and(|s| s.exists);
+                let unexpired = old_op
+                    .session_expires_ms
+                    .is_some_and(|exp| exp > run_started_ms);
+
+                if same_dir && src_matches && unexpired {
+                    if let (Some(old_enc), Some(exp)) = (
+                        old_op.upload_session_url_enc.as_deref(),
+                        old_op.session_expires_ms,
+                    ) {
+                        let old_aad =
+                            EnvelopeAadContext::new(&job.job_id, &old_op.run_id, &old_op.op_id);
+                        let new_aad = EnvelopeAadContext::new(&job.job_id, run_id, op_id);
+                        match cipher.reencrypt_for_adoption(old_enc, &old_aad, &new_aad) {
+                            Ok((secret_url, fresh_enc)) => {
+                                entry.resumed_from_op_id = Some(old_op.op_id.clone());
+                                entry.upload_session_url_enc = Some(fresh_enc);
+                                entry.session_expires_ms = Some(exp);
+                                entry.bytes_transferred = old_op.bytes_transferred;
+                                let mut guard =
+                                    store.lock().unwrap_or_else(PoisonError::into_inner);
+                                guard
+                                    .adopt_resumable_upload(
+                                        lease,
+                                        &old_op.op_id,
+                                        &entry,
+                                        run_started_ms,
+                                    )
+                                    .map_err(RunnerError::from_state)?;
+                                adopted_resumes.insert(
+                                    op_id.clone(),
+                                    ResumeContext {
+                                        upload_session_url: secret_url,
+                                        bytes_transferred: old_op.bytes_transferred,
+                                        session_expires_ms: exp,
+                                    },
+                                );
+                                adopted = true;
+                            }
+                            Err(err) => {
+                                warn!(
+                                    old_op_id = %old_op.op_id,
+                                    path = %path,
+                                    error = %err,
+                                    "failed to decrypt resumable upload envelope; aborting stale session"
+                                );
+                                transition_journal(
+                                    store,
+                                    lease,
+                                    &old_op.op_id,
+                                    JournalStatus::Aborted,
+                                    Some("could not decrypt resumable upload session envelope"),
+                                    run_started_ms,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !adopted {
+            non_adopted_entries.push(entry);
+        }
+    }
+
+    if !non_adopted_entries.is_empty() {
         let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
         guard
-            .insert_journal_entries(lease, &journal_rows)
+            .insert_journal_entries(lease, &non_adopted_entries)
             .map_err(RunnerError::from_state)?;
+    }
+
+    // Abort any remaining prior `resumable` rows that are expired, OR (only on a full run with an
+    // active `upload_cipher`) no longer needed in the fresh plan, clearing `upload_session_url_enc`
+    // (§7.4). Filtered conflict-only runs and runs without an `upload_cipher` NEVER wipe valid
+    // unexpired resumable sessions (B5).
+    let stale_resumables = {
+        let guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.list_journal_entries_by_status(&job.job_id, JournalStatus::Resumable)?
+    };
+    for old_res in stale_resumables {
+        let expired = old_res
+            .session_expires_ms
+            .is_none_or(|exp| exp <= run_started_ms);
+        if expired || prune_unadopted_resumables {
+            transition_journal(
+                store,
+                lease,
+                &old_res.op_id,
+                JournalStatus::Aborted,
+                Some("aborted expired, source-changed, or unneeded resumable upload session"),
+                run_started_ms,
+            )?;
+        }
     }
 
     // Group accounting for atomic `action_group_id` baseline commits and count-tracked follow-up
@@ -467,6 +682,7 @@ async fn run_under_lease(
         store,
         lease,
         job,
+        run_id,
         job8: &job8,
         left,
         right,
@@ -477,6 +693,7 @@ async fn run_under_lease(
         live_baseline: plan_outcome.baseline,
         versioning: active_versioning.as_ref(),
         options,
+        adopted_resumes,
         group_remaining,
         group_mutations: HashMap::new(),
         failed_groups: HashSet::new(),
@@ -494,19 +711,58 @@ async fn run_under_lease(
         actions_skipped_concurrent: 0,
         actions_failed: 0,
         first_error: None,
-        audit_events: Vec::new(),
-        audit_seq: 1,
+        audit_events: initial_audit_events,
+        audit_seq,
         action_reasons: map_action_reasons(&diff_plan),
     };
 
     // Execute planned actions in deterministic 5-stage + baseline order.
     let mut cancelled = false;
+    let mut unresolved_fallback_roots: HashSet<RelPath> = HashSet::new();
+    let record_unresolved_fallback =
+        |action: &Action,
+         fallback_conflicts: &HashMap<RelPath, Conflict>,
+         unresolved: &mut HashSet<RelPath>| {
+            let p = action.primary_path();
+            for root in fallback_conflicts.keys() {
+                if p == root || p.is_descendant_of(root) {
+                    unresolved.insert(root.clone());
+                }
+            }
+        };
     for (op_index, op_id, action) in planned_ops {
         ctx.consume_pending_op(&action);
 
         if options.cancel.is_cancelled() {
             cancelled = true;
+            record_unresolved_fallback(
+                &action,
+                &fallback_conflicts,
+                &mut unresolved_fallback_roots,
+            );
             let now_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
+            // B5: If this unstarted `Pending` op adopted a valid unexpired resumable upload
+            // session in Phase 4, preserve it as `Resumable` instead of wiping its session URL!
+            if let Some(cp) = ctx.adopted_resumes.remove(&op_id) {
+                if cp.session_expires_ms > now_ms {
+                    let res = {
+                        let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+                        guard.mark_journal_resumable(
+                            lease,
+                            &op_id,
+                            None,
+                            cp.session_expires_ms,
+                            cp.bytes_transferred,
+                            Some("preserved adopted resumable session on pre-start cancellation"),
+                            now_ms,
+                        )
+                    };
+                    if let Err(err @ StateError::LeaseLost { .. }) = res {
+                        return Err(RunnerError::from_state(err));
+                    }
+                    continue;
+                }
+            }
             if let Err(err @ RunnerError::LeaseLost { .. }) = transition_journal(
                 store,
                 lease,
@@ -522,6 +778,11 @@ async fn run_under_lease(
 
         if let Some(gid) = action.action_group_id() {
             if ctx.failed_groups.contains(gid) {
+                record_unresolved_fallback(
+                    &action,
+                    &fallback_conflicts,
+                    &mut unresolved_fallback_roots,
+                );
                 let now_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
                 if let Err(err @ RunnerError::LeaseLost { .. }) = transition_journal(
                     store,
@@ -576,9 +837,50 @@ async fn run_under_lease(
                     path: action.primary_path().clone(),
                 });
             }
+            Ok(OpOutcome::PausedResumable {
+                cancelled: was_cancelled,
+                reason,
+            }) => {
+                // Journal row was ALREADY transitioned to `JournalStatus::Resumable` preserving
+                // its encrypted upload session; do NOT overwrite with `Aborted` or `Failed`!
+                ctx.mark_group_failed(&action);
+                record_unresolved_fallback(
+                    &action,
+                    &fallback_conflicts,
+                    &mut unresolved_fallback_roots,
+                );
+                let now_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
+                if was_cancelled {
+                    cancelled = true;
+                    ctx.push_action_audit(
+                        op_index,
+                        &action,
+                        AuditOutcome::Skipped,
+                        Some(&reason),
+                        now_ms,
+                    );
+                } else {
+                    ctx.actions_failed += 1;
+                    if ctx.first_error.is_none() {
+                        ctx.first_error = Some(reason.clone());
+                    }
+                    ctx.push_action_audit(
+                        op_index,
+                        &action,
+                        AuditOutcome::Failed,
+                        Some(&reason),
+                        now_ms,
+                    );
+                }
+            }
             Ok(OpOutcome::SkippedConcurrent { side, reason }) => {
                 ctx.actions_skipped_concurrent += 1;
                 ctx.mark_group_failed(&action);
+                record_unresolved_fallback(
+                    &action,
+                    &fallback_conflicts,
+                    &mut unresolved_fallback_roots,
+                );
                 let now_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
                 transition_journal(
                     store,
@@ -609,6 +911,11 @@ async fn run_under_lease(
             Err(RunnerError::Cancelled) => {
                 cancelled = true;
                 ctx.mark_group_failed(&action);
+                record_unresolved_fallback(
+                    &action,
+                    &fallback_conflicts,
+                    &mut unresolved_fallback_roots,
+                );
                 let now_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
                 if let Err(err @ RunnerError::LeaseLost { .. }) = transition_journal(
                     store,
@@ -631,19 +938,31 @@ async fn run_under_lease(
             Err(err) => {
                 ctx.actions_failed += 1;
                 ctx.mark_group_failed(&action);
+                record_unresolved_fallback(
+                    &action,
+                    &fallback_conflicts,
+                    &mut unresolved_fallback_roots,
+                );
                 let err_msg = err.to_string();
                 if ctx.first_error.is_none() {
                     ctx.first_error = Some(err_msg.clone());
                 }
                 let now_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
-                transition_journal(
-                    store,
-                    lease,
-                    &op_id,
-                    JournalStatus::Failed,
-                    Some(&err_msg),
-                    now_ms,
-                )?;
+                // Uncertain-outcome errors (`Transient` / `Throttled`, including dual-write
+                // `crash_after_write_before_ack` and post-commit timeouts) MUST transition to
+                // `ReconcileRequired` so Startup Reconciliation inspects target state on the next
+                // run (`docs/specs/state.md` §7.4). Deterministic failures transition to `Failed`.
+                let next_status = if matches!(
+                    err,
+                    RunnerError::Storage(
+                        StorageError::Transient(_) | StorageError::Throttled { .. }
+                    )
+                ) {
+                    JournalStatus::ReconcileRequired
+                } else {
+                    JournalStatus::Failed
+                };
+                transition_journal(store, lease, &op_id, next_status, Some(&err_msg), now_ms)?;
                 if matches!(
                     err,
                     RunnerError::Storage(StorageError::VerificationMismatch { .. })
@@ -681,10 +1000,33 @@ async fn run_under_lease(
     );
     ctx.audit_events.extend(plan_events);
 
+    // B4: Re-record any targeted conflict whose resolution failed, skipped, or was cancelled so
+    // `sumsync conflicts list` never hides still-unresolved conflicts.
+    if !unresolved_fallback_roots.is_empty() {
+        let mut sorted_roots: Vec<RelPath> = unresolved_fallback_roots.into_iter().collect();
+        sorted_roots.sort();
+        for root in sorted_roots {
+            if let Some(conflict) = fallback_conflicts.get(&root) {
+                let seq = ctx.audit_seq;
+                ctx.audit_seq += 1;
+                ctx.counters.conflicts_count += 1;
+                ctx.audit_events.push(NewAuditEvent {
+                    seq,
+                    rel_path: conflict.path.clone(),
+                    decision_reason: DecisionReason::ConflictDetected(conflict.kind.clone()),
+                    action_summary: None,
+                    outcome: AuditOutcome::Conflict,
+                    detail_json: serde_json::to_string(conflict).ok(),
+                    timestamp_ms: finish_ms,
+                });
+            }
+        }
+    }
+
     if !ctx.audit_events.is_empty() {
         let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
         guard
-            .record_audit_events(lease, &run_id, &ctx.audit_events, options.verbose_decisions)
+            .record_audit_events(lease, run_id, &ctx.audit_events, options.verbose_decisions)
             .map_err(RunnerError::from_state)?;
     }
 
@@ -705,7 +1047,7 @@ async fn run_under_lease(
     let run = finalize_run_record(
         store,
         lease,
-        &run_id,
+        run_id,
         final_status,
         ctx.counters,
         error_summary.as_deref(),
@@ -713,9 +1055,10 @@ async fn run_under_lease(
         &options.emitter,
     )?;
 
-    // Retention cleanup runs ONLY after a sync finishes with status `'completed'` and zero errors (§8.4),
-    // and only while our fencing lease is still held (Invariant I12).
+    // Retention cleanup (versions + SQLite journal/audit history) runs ONLY after a sync finishes
+    // with status `'completed'` and zero errors (§8.4 & §13), while our fencing lease is still held (I12).
     let mut versions_pruned = 0usize;
+    let mut history_runs_pruned = 0usize;
     if final_status == RunStatus::Completed
         && ctx.actions_failed == 0
         && ctx.verify_lease_held().is_ok()
@@ -738,6 +1081,20 @@ async fn run_under_lease(
                         warn!(root = %root.display(), error = %join_err, "version retention cleanup task failed");
                     }
                 }
+            }
+        }
+
+        // Prune expired historical terminal `sync_runs` (cascading journal & audit rows),
+        // NEVER pruning active, `reconcile_required`, or `resumable` rows (`StateStore::prune_history`).
+        let prune_res = {
+            let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.prune_history(lease, &options.history_retention, finish_ms)
+        };
+        match prune_res {
+            Ok(stats) => history_runs_pruned = stats.runs_deleted,
+            Err(err @ StateError::LeaseLost { .. }) => return Err(RunnerError::from_state(err)),
+            Err(err) => {
+                warn!(job_id = %job.job_id, error = %err, "journal/audit history retention pruning failed");
             }
         }
     }
@@ -763,18 +1120,21 @@ async fn run_under_lease(
         actions_skipped_concurrent: ctx.actions_skipped_concurrent,
         actions_failed: ctx.actions_failed,
         versions_pruned,
+        history_runs_pruned,
     })
 }
 
 enum OpOutcome {
     Executed,
     SkippedConcurrent { side: Side, reason: String },
+    PausedResumable { cancelled: bool, reason: String },
 }
 
 struct ExecutionContext<'a> {
     store: &'a Arc<Mutex<StateStore>>,
     lease: &'a JobLease,
     job: &'a JobRecord,
+    run_id: &'a str,
     job8: &'a str,
     left: Arc<dyn StorageEndpoint>,
     right: Arc<dyn StorageEndpoint>,
@@ -785,6 +1145,7 @@ struct ExecutionContext<'a> {
     live_baseline: BaselineMap,
     versioning: Option<&'a ActiveVersioning>,
     options: &'a SyncOptions,
+    adopted_resumes: HashMap<String, ResumeContext>,
     group_remaining: HashMap<String, usize>,
     group_mutations: HashMap<String, Vec<BaselineMutation>>,
     failed_groups: HashSet<String>,
@@ -1099,6 +1460,7 @@ impl ExecutionContext<'_> {
         side: Side,
         path: &RelPath,
     ) -> Result<OpOutcome, RunnerError> {
+        self.verify_lease_held()?;
         let ep = self.endpoint(side);
         if let Err(err) = ep.create_dir_all(path).await {
             if let StorageError::PreconditionFailed { reason, .. } = err {
@@ -1190,6 +1552,7 @@ impl ExecutionContext<'_> {
 
         if refreshed_target.exists {
             if let Some(versioning) = self.versioning {
+                self.verify_lease_held()?;
                 match move_to_version_folder(
                     ep.as_ref(),
                     versioning,
@@ -1213,6 +1576,7 @@ impl ExecutionContext<'_> {
             }
         }
 
+        self.verify_lease_held()?;
         let created = match ep.create_symlink(path, target, &effective_expected).await {
             Ok(entry) => entry,
             Err(StorageError::PreconditionFailed { reason, .. }) => {
@@ -1297,6 +1661,7 @@ impl ExecutionContext<'_> {
         let mut versioned_victim: Option<RelPath> = None;
         if refreshed_target.exists {
             if let Some(versioning) = self.versioning {
+                self.verify_lease_held()?;
                 match move_to_version_folder(
                     target_ep.as_ref(),
                     versioning,
@@ -1325,7 +1690,14 @@ impl ExecutionContext<'_> {
         let stream_hash_alg = select_transfer_hash_alg(verify_policy, &source_caps, &target_caps);
         let stream_state = StreamHashState::new(stream_hash_alg);
 
-        let raw_stream = match source_ep.read_stream(path, 0).await {
+        // Adopt any valid resumable upload context carried forward from a prior run (§7.4).
+        let adopted_resume = self.adopted_resumes.remove(op_id);
+        let resume_offset = adopted_resume
+            .as_ref()
+            .map_or(0, |ctx| ctx.bytes_transferred);
+        let expected_stream_bytes = source_pre.size.saturating_sub(resume_offset);
+
+        let raw_stream = match source_ep.read_stream(path, resume_offset).await {
             Ok(s) => s,
             Err(err) => {
                 self.best_effort_restore_victim(
@@ -1343,10 +1715,62 @@ impl ExecutionContext<'_> {
             Arc::clone(&stream_state),
             op_id.to_owned(),
             path.clone(),
-            source_pre.size,
+            expected_stream_bytes,
             self.options.emitter.clone(),
             self.options.cancel.clone(),
         ));
+
+        // Wire encrypted chunk checkpoint callback when an `UploadSessionCipher` is configured.
+        let latest_checkpoint: Arc<Mutex<Option<ResumeContext>>> =
+            Arc::new(Mutex::new(adopted_resume.clone()));
+        let on_checkpoint = if let Some(cipher) = self.options.upload_cipher.as_ref() {
+            let cipher = Arc::clone(cipher);
+            let cp_store = Arc::clone(self.store);
+            let cp_lease = self.lease.clone();
+            let cp_job_id = self.job.job_id.clone();
+            let cp_run_id = self.run_id.to_owned();
+            let cp_op_id = op_id.to_owned();
+            let cp_now_override = self.options.now_ms_override;
+            let cp_latest = Arc::clone(&latest_checkpoint);
+
+            CheckpointCallback::new(move |resume: ResumeContext| {
+                let cipher = Arc::clone(&cipher);
+                let cp_store = Arc::clone(&cp_store);
+                let cp_lease = cp_lease.clone();
+                let cp_job_id = cp_job_id.clone();
+                let cp_run_id = cp_run_id.clone();
+                let cp_op_id = cp_op_id.clone();
+                let cp_latest = Arc::clone(&cp_latest);
+
+                async move {
+                    let aad = EnvelopeAadContext::new(&cp_job_id, &cp_run_id, &cp_op_id);
+                    let enc = cipher
+                        .encrypt(&resume.upload_session_url, &aad)
+                        .map_err(|err| StorageError::Permanent(err.to_string()))?;
+                    let now_ms = cp_now_override.unwrap_or_else(current_unix_ms);
+                    {
+                        let mut guard = cp_store.lock().unwrap_or_else(PoisonError::into_inner);
+                        guard
+                            .checkpoint_upload_progress(
+                                &cp_lease,
+                                &cp_op_id,
+                                resume.bytes_transferred,
+                                Some(&enc),
+                                Some(resume.session_expires_ms),
+                                now_ms,
+                            )
+                            .map_err(|err| StorageError::Transient(err.to_string()))?;
+                    }
+                    {
+                        let mut guard = cp_latest.lock().unwrap_or_else(PoisonError::into_inner);
+                        *guard = Some(resume);
+                    }
+                    Ok(())
+                }
+            })
+        } else {
+            CheckpointCallback::noop()
+        };
 
         // Build PreCommitHook source stability & lease fencing guard (§8.2 & I12).
         let source_mutated = Arc::new(AtomicBool::new(false));
@@ -1361,6 +1785,8 @@ impl ExecutionContext<'_> {
             let cancel_tok = self.options.cancel.clone();
             let lease_store = Arc::clone(self.store);
             let lease_copy = self.lease.clone();
+            let op_id_copy = op_id.to_owned();
+            let now_override = self.options.now_ms_override;
 
             PreCommitHook::new(move || async move {
                 if cancel_tok.is_cancelled() {
@@ -1380,13 +1806,12 @@ impl ExecutionContext<'_> {
                 }
 
                 let read_bytes = st.bytes_read();
-                if read_bytes != src_pre.size {
+                if read_bytes != expected_stream_bytes {
                     mutated_flag.store(true, Ordering::Release);
                     return Err(StorageError::PreconditionFailed {
                         path: src_path,
                         reason: format!(
-                            "source byte count changed mid-read (expected {}, read {})",
-                            src_pre.size, read_bytes
+                            "source byte count changed mid-read (expected {expected_stream_bytes}, read {read_bytes})"
                         ),
                     });
                 }
@@ -1403,7 +1828,39 @@ impl ExecutionContext<'_> {
                     });
                 }
 
-                let computed = st.finalize_hash();
+                // For resumed uploads (`resume_offset > 0`), `StreamHashState` only observed the
+                // tail slice; compute the exact full-file source hash so `VerifyReadBack` and
+                // `StreamHash` verify the complete committed target accurately.
+                let computed = if resume_offset == 0 {
+                    st.finalize_hash()
+                } else if let Some(alg) = stream_hash_alg {
+                    if src_pre.hash.as_ref().is_some_and(|h| h.alg == alg) {
+                        src_pre.hash.clone()
+                    } else if src_ep.capabilities().supported_hashes.contains(&alg) {
+                        Some(src_ep.compute_hash(&src_path, alg).await?)
+                    } else {
+                        src_pre.hash.clone()
+                    }
+                } else {
+                    None
+                };
+
+                // B1: Persist the exact computed source hash into `transfer_journal` strictly
+                // BEFORE target atomic rename so a dual-write crash (`crash_after_write_before_ack`)
+                // followed by a post-crash source edit still reconciles via Case A with zero false
+                // conflicts (**I3**)!
+                if let Some(ref hash) = computed {
+                    let now_ms = now_override.unwrap_or_else(current_unix_ms);
+                    let mut guard = lease_store.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Err(err) =
+                        guard.set_journal_expected_hash(&lease_copy, &op_id_copy, hash, now_ms)
+                    {
+                        return Err(StorageError::Transient(format!(
+                            "failed persisting expected_hash before commit: {err}"
+                        )));
+                    }
+                }
+
                 {
                     let mut guard = hash_out.lock().unwrap_or_else(PoisonError::into_inner);
                     (*guard).clone_from(&computed);
@@ -1412,6 +1869,7 @@ impl ExecutionContext<'_> {
             })
         };
 
+        self.verify_lease_held()?;
         let write_res = target_ep
             .write_stream(
                 op_id,
@@ -1421,8 +1879,8 @@ impl ExecutionContext<'_> {
                 wrapped_stream,
                 Some(&effective_expected_target),
                 verify_policy,
-                None,
-                CheckpointCallback::noop(),
+                adopted_resume,
+                on_checkpoint,
                 before_commit,
             )
             .await;
@@ -1430,28 +1888,14 @@ impl ExecutionContext<'_> {
         let receipt = match write_res {
             Ok(r) => r,
             Err(err) => {
-                // Verify lease BEFORE attempting any victim-restore endpoint mutation (Invariant I12).
+                // Verify lease BEFORE attempting any victim-restore or resumable persistence (I12).
                 self.verify_lease_held()?;
 
-                // Restore any versioned victim on write failure if the target slot is still vacant.
-                self.best_effort_restore_victim(
-                    target_ep.as_ref(),
-                    versioned_victim.as_ref(),
-                    path,
-                )
-                .await;
-
-                if self.options.cancel.is_cancelled() {
-                    return Err(RunnerError::Cancelled);
-                }
-
+                let is_cancelled = self.options.cancel.is_cancelled();
                 let mut is_source_mutated = source_mutated.load(Ordering::Acquire);
-                // On real filesystems (`LocalEndpoint`), a mid-read source size growth/shrink
-                // causes `write_stream` to return `VerificationMismatch` before invoking
-                // `before_commit`. Re-stat source to classify live source edits accurately (I12).
                 if !is_source_mutated
                     && (matches!(err, StorageError::VerificationMismatch { .. })
-                        || stream_state.bytes_read() != source_pre.size)
+                        || stream_state.bytes_read() != expected_stream_bytes)
                 {
                     if let Ok(post_opt) = source_ep.stat(path).await {
                         let stable = post_opt
@@ -1461,6 +1905,94 @@ impl ExecutionContext<'_> {
                             is_source_mutated = true;
                         }
                     }
+                }
+
+                // Preserve valid, unexpired resumable upload sessions on transient failure or
+                // cooperative cancellation (`docs/SPEC.md` §13 & `docs/specs/state.md` §7.4).
+                let resumable_candidate = if !is_source_mutated
+                    && !matches!(
+                        err,
+                        StorageError::PreconditionFailed { .. }
+                            | StorageError::VerificationMismatch { .. }
+                    )
+                    && (is_cancelled
+                        || matches!(
+                            err,
+                            StorageError::Transient(_) | StorageError::Throttled { .. }
+                        )) {
+                    latest_checkpoint
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone()
+                } else {
+                    None
+                };
+
+                if let (Some(cp), Some(cipher)) =
+                    (resumable_candidate, self.options.upload_cipher.as_ref())
+                {
+                    let now_ms = self.now_ms();
+                    if cp.session_expires_ms > now_ms {
+                        let aad = EnvelopeAadContext::new(&self.job.job_id, self.run_id, op_id);
+                        if let Ok(enc) = cipher.encrypt(&cp.upload_session_url, &aad) {
+                            let reason = if is_cancelled {
+                                "upload paused on cancellation; resumable session preserved"
+                                    .to_owned()
+                            } else {
+                                format!("upload interrupted ({err}); resumable session preserved")
+                            };
+                            {
+                                let mut guard =
+                                    self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                                guard
+                                    .mark_journal_resumable(
+                                        self.lease,
+                                        op_id,
+                                        Some(&enc),
+                                        cp.session_expires_ms,
+                                        cp.bytes_transferred,
+                                        Some(&reason),
+                                        now_ms,
+                                    )
+                                    .map_err(RunnerError::from_state)?;
+                            }
+                            self.best_effort_restore_victim(
+                                target_ep.as_ref(),
+                                versioned_victim.as_ref(),
+                                path,
+                            )
+                            .await;
+                            return Ok(OpOutcome::PausedResumable {
+                                cancelled: is_cancelled,
+                                reason,
+                            });
+                        }
+                    }
+                }
+
+                // On non-atomic endpoints, clean up any partial uncommitted bytes left at `path`
+                // before restoring our versioned victim back to `path` (Case C / I4c).
+                if !target_caps.supports_atomic_rename && versioned_victim.is_some() {
+                    if let Ok(Some(partial)) = target_ep.stat(path).await {
+                        let _ = target_ep
+                            .delete_entry_if_unchanged(
+                                path,
+                                &ExpectedEntryState::from_entry(&partial),
+                            )
+                            .await;
+                    }
+                }
+
+                // Restore any versioned victim on write failure if the target slot is still vacant.
+                self.best_effort_restore_victim(
+                    target_ep.as_ref(),
+                    versioned_victim.as_ref(),
+                    path,
+                )
+                .await;
+
+                if is_cancelled {
+                    return Err(RunnerError::Cancelled);
                 }
 
                 if is_source_mutated {
@@ -1711,6 +2243,7 @@ impl ExecutionContext<'_> {
 
         if refreshed_target.exists {
             if let Some(versioning) = self.versioning {
+                self.verify_lease_held()?;
                 match move_to_version_folder(ep.as_ref(), versioning, op_id, to, &refreshed_target)
                     .await
                 {
@@ -1728,6 +2261,7 @@ impl ExecutionContext<'_> {
             }
         }
 
+        self.verify_lease_held()?;
         let moved_entry = if case_only && !caps.supports_case_only_rename {
             // Two-step case-only rename through `.sumsync.case.<job8>.<op_id>` in the same parent.
             let temp_name = case_file_name(self.job8, op_id);
@@ -1760,6 +2294,7 @@ impl ExecutionContext<'_> {
             };
 
             let temp_expected = ExpectedEntryState::from_entry(&step1);
+            self.verify_lease_held()?;
             match ep
                 .move_entry_if_unchanged(&temp_path, to, &temp_expected, &effective_expected_target)
                 .await
@@ -2061,6 +2596,7 @@ impl ExecutionContext<'_> {
 
         if use_versioning {
             if let Some(versioning) = self.versioning {
+                self.verify_lease_held()?;
                 match move_to_version_folder(
                     ep.as_ref(),
                     versioning,
@@ -2079,11 +2615,14 @@ impl ExecutionContext<'_> {
                     Err(err) => return Err(err),
                 }
             }
-        } else if let Err(err) = ep.delete_entry_if_unchanged(path, &refreshed_target).await {
-            if let StorageError::PreconditionFailed { reason, .. } = err {
-                return Ok(OpOutcome::SkippedConcurrent { side, reason });
+        } else {
+            self.verify_lease_held()?;
+            if let Err(err) = ep.delete_entry_if_unchanged(path, &refreshed_target).await {
+                if let StorageError::PreconditionFailed { reason, .. } = err {
+                    return Ok(OpOutcome::SkippedConcurrent { side, reason });
+                }
+                return Err(RunnerError::Storage(err));
             }
-            return Err(RunnerError::Storage(err));
         }
 
         self.snapshot_mut(side).entries.remove(path);
@@ -2129,6 +2668,7 @@ impl ExecutionContext<'_> {
 
         if let Some(versioning) = self.versioning {
             if caps.supports_dir_move {
+                self.verify_lease_held()?;
                 match move_to_version_folder(ep.as_ref(), versioning, op_id, path, &expected_root)
                     .await
                 {
@@ -2147,6 +2687,7 @@ impl ExecutionContext<'_> {
                 // Fallback when directory move is unsupported: version leaf entries individually,
                 // then remove empty directories deepest-first.
                 for (desc_path, desc_kind) in descendants_deepest_first {
+                    self.verify_lease_held()?;
                     let expected_desc = match self.snapshot(target_side).entries.get(desc_path) {
                         Some(entry) => ExpectedEntryState::from_entry(entry),
                         None => continue,
@@ -2188,6 +2729,7 @@ impl ExecutionContext<'_> {
                         }
                     }
                 }
+                self.verify_lease_held()?;
                 if let Err(err) = ep.delete_entry_if_unchanged(path, &expected_root).await {
                     if let StorageError::PreconditionFailed { reason, .. } = err {
                         return Ok(OpOutcome::SkippedConcurrent {
@@ -2201,6 +2743,7 @@ impl ExecutionContext<'_> {
         } else {
             // PermanentDelete: delete descendants deepest-first, then root directory.
             for (desc_path, _) in descendants_deepest_first {
+                self.verify_lease_held()?;
                 let expected_desc = match self.snapshot(target_side).entries.get(desc_path) {
                     Some(entry) => ExpectedEntryState::from_entry(entry),
                     None => continue,
@@ -2218,6 +2761,7 @@ impl ExecutionContext<'_> {
                     return Err(RunnerError::Storage(err));
                 }
             }
+            self.verify_lease_held()?;
             if let Err(err) = ep.delete_entry_if_unchanged(path, &expected_root).await {
                 if let StorageError::PreconditionFailed { reason, .. } = err {
                     return Ok(OpOutcome::SkippedConcurrent {
@@ -2441,86 +2985,6 @@ fn format_safety_violation(violation: &SafetyViolation) -> String {
     }
 }
 
-async fn reconcile_startup_state(
-    store: &Arc<Mutex<StateStore>>,
-    lease: &JobLease,
-    left: &dyn StorageEndpoint,
-    right: &dyn StorageEndpoint,
-    now_ms: i64,
-    emitter: &EventEmitter,
-) -> Result<(), RunnerError> {
-    let (reconcile_ops, stale_pending_ops) = {
-        let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
-        guard
-            .abort_interrupted_runs(lease, now_ms, "interrupted prior run aborted on startup")
-            .map_err(RunnerError::from_state)?;
-        let reconcile = guard
-            .mark_interrupted_ops_for_reconciliation(lease, now_ms)
-            .map_err(RunnerError::from_state)?;
-        let stale_pending: Vec<_> = guard
-            .list_journal_entries_by_status(&lease.job_id, JournalStatus::Pending)
-            .map_err(RunnerError::from_state)?
-            .into_iter()
-            .filter(|op| op.fencing_token < lease.fencing_token)
-            .collect();
-        (reconcile, stale_pending)
-    };
-
-    for op in stale_pending_ops {
-        transition_journal(
-            store,
-            lease,
-            &op.op_id,
-            JournalStatus::Aborted,
-            Some("aborted unstarted pending operation from interrupted prior run"),
-            now_ms,
-        )?;
-    }
-
-    let pending_ops = reconcile_ops;
-
-    if !pending_ops.is_empty() {
-        let mut by_run: BTreeMap<String, usize> = BTreeMap::new();
-        for op in &pending_ops {
-            *by_run.entry(op.run_id.clone()).or_insert(0) += 1;
-        }
-        for (interrupted_run_id, count) in by_run {
-            emitter.emit(ExecutionEvent::ReconciliationStarted {
-                interrupted_run_id,
-                pending_ops: count,
-            });
-        }
-
-        let mut aborted = 0usize;
-        for op in &pending_ops {
-            let _ = left.cleanup_temp_files(Some(&op.op_id)).await;
-            let _ = right.cleanup_temp_files(Some(&op.op_id)).await;
-            transition_journal(
-                store,
-                lease,
-                &op.op_id,
-                JournalStatus::Aborted,
-                Some("aborted interrupted operation during startup cleanup"),
-                now_ms,
-            )?;
-            aborted += 1;
-        }
-
-        emitter.emit(ExecutionEvent::ReconciliationCompleted {
-            reconciled: 0,
-            resumable: 0,
-            aborted,
-            failed: 0,
-        });
-    }
-
-    // Best-effort cleanup of any remaining job-scoped `.sumsync.tmp.<job8>.*` orphans
-    // (never deletes `.sumsync.swap.*` or `.sumsync.case.*`).
-    let _ = left.cleanup_temp_files(None).await;
-    let _ = right.cleanup_temp_files(None).await;
-    Ok(())
-}
-
 fn record_endpoint_cursors(
     store: &Arc<Mutex<StateStore>>,
     lease: &JobLease,
@@ -2719,7 +3183,7 @@ fn source_stable_across_read(before: &FileEntry, after: &FileEntry) -> bool {
         && before.ctag == after.ctag
 }
 
-fn order_pair<'a>(
+pub(crate) fn order_pair<'a>(
     first_side: Side,
     first: &'a FileEntry,
     second: &'a FileEntry,
@@ -2730,7 +3194,7 @@ fn order_pair<'a>(
     }
 }
 
-fn build_baseline_entry(
+pub(crate) fn build_baseline_entry(
     path: &RelPath,
     left: &FileEntry,
     right: &FileEntry,
@@ -2775,7 +3239,7 @@ fn build_baseline_entry(
 /// updating ONLY `moved_side`'s post-move `file_id`/`etag`/`ctag` while preserving the original
 /// baseline `size`, `hash`, and `other_side` metadata so any pending follow-up overwrite/delete
 /// still retries cleanly if aborted or skipped.
-fn remap_baseline_for_moved_side(
+pub(crate) fn remap_baseline_for_moved_side(
     orig: &BaselineEntry,
     new_path: &RelPath,
     moved_side: Side,
@@ -2800,7 +3264,7 @@ fn remap_baseline_for_moved_side(
     remapped
 }
 
-fn is_swap_temp_path(path: &RelPath) -> bool {
+pub(crate) fn is_swap_temp_path(path: &RelPath) -> bool {
     path.segments()
         .any(|seg| seg.starts_with(sumsync_storage::SWAP_PREFIX))
 }
@@ -2836,7 +3300,7 @@ fn default_reason_for_action(action: &Action) -> DecisionReason {
     }
 }
 
-fn summarize_action(action: &Action) -> String {
+pub(crate) fn summarize_action(action: &Action) -> String {
     match action {
         Action::CreateDir { side, path, .. } => format!("create_dir {side:?}:{path}"),
         Action::CreateSymlink {

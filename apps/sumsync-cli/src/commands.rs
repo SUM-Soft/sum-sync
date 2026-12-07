@@ -7,11 +7,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sumsync_engine::PlanOptions;
 use sumsync_model::{
-    FilterRules, JobConfig, JournalStatus, SafetyPolicy, SyncMode, VersioningPolicy,
+    FilterRules, JobConfig, JournalStatus, RelPath, SafetyPolicy, SyncMode, VersioningPolicy,
 };
 use sumsync_runner::{
-    EndpointConfig, EventEmitter, OsJobLock, RunnerError, SyncOptions, plan_job, resolve_job,
-    sync_job,
+    EndpointConfig, EventEmitter, OsJobLock, RunnerError, SyncOptions, VersionRestoreRequest,
+    list_job_conflicts, list_job_versions, plan_job, resolve_job, resolve_job_conflicts,
+    restore_job_version, sync_job,
 };
 use sumsync_state::{NewJob, RunStatus, StateError, StateStore};
 use thiserror::Error;
@@ -19,13 +20,16 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::cli::{
-    AuditArgs, Command, JobCommand, JobCreateArgs, JobDeleteArgs, JobListArgs, JobShowArgs,
-    JobUpdateArgs, PlanArgs, SyncArgs, parse_versioning_spec,
+    AuditArgs, Command, ConflictsCommand, ConflictsListArgs, ConflictsResolveArgs, JobCommand,
+    JobCreateArgs, JobDeleteArgs, JobListArgs, JobShowArgs, JobUpdateArgs, PlanArgs, SyncArgs,
+    VersionsCommand, VersionsListArgs, VersionsRestoreArgs, parse_versioning_spec,
 };
 use crate::format::{
-    AuditJournalRow, AuditReport, JobDeleteReport, JobShowReport, PlanReport, endpoint_uri_display,
-    format_audit_report, format_execution_event, format_job_delete, format_job_list,
-    format_job_show, format_plan_report, format_sync_outcome, summarize_plan,
+    AuditJournalRow, AuditReport, ConflictsListReport, JobDeleteReport, JobShowReport, PlanReport,
+    VersionsListReport, endpoint_uri_display, format_audit_report, format_conflicts_list,
+    format_execution_event, format_job_delete, format_job_list, format_job_show,
+    format_plan_report, format_sync_outcome, format_version_restore, format_versions_list,
+    summarize_plan,
 };
 
 /// Typed errors surfaced by CLI command handlers.
@@ -82,6 +86,18 @@ pub async fn dispatch(
         Command::Plan(args) => cmd_plan(state_db_path, args, cancel).await,
         Command::Sync(args) => cmd_sync(state_db_path, args, cancel).await,
         Command::Audit(args) => cmd_audit(state_db_path, args),
+        Command::Conflicts { action } => match action {
+            ConflictsCommand::List(args) => cmd_conflicts_list(state_db_path, &args),
+            ConflictsCommand::Resolve(args) => {
+                cmd_conflicts_resolve(state_db_path, args, cancel).await
+            }
+        },
+        Command::Versions { action } => match action {
+            VersionsCommand::List(args) => cmd_versions_list(state_db_path, args),
+            VersionsCommand::Restore(args) => {
+                cmd_versions_restore(state_db_path, args, &cancel).await
+            }
+        },
     }
 }
 
@@ -901,6 +917,153 @@ fn cmd_audit(state_db_path: &Path, args: AuditArgs) -> Result<String, CliError> 
         Ok(format!("{}\n", serde_json::to_string_pretty(&report)?))
     } else {
         Ok(format_audit_report(&report))
+    }
+}
+
+fn cmd_conflicts_list(state_db_path: &Path, args: &ConflictsListArgs) -> Result<String, CliError> {
+    let store = StateStore::open(state_db_path)?;
+    let (job, run_id, conflicts) = list_job_conflicts(&store, &args.job, args.run_id.as_deref())?;
+    let report = ConflictsListReport {
+        job_id: job.job_id,
+        job_name: job.name,
+        run_id,
+        conflicts,
+    };
+    if args.json {
+        Ok(format!("{}\n", serde_json::to_string_pretty(&report)?))
+    } else {
+        Ok(format_conflicts_list(&report))
+    }
+}
+
+async fn cmd_conflicts_resolve(
+    state_db_path: &Path,
+    args: ConflictsResolveArgs,
+    cancel: CancellationToken,
+) -> Result<String, CliError> {
+    if args.non_interactive && args.force_delete_override {
+        return Err(CliError::Usage(
+            "--force-delete-override is interactive-only and cannot be combined with --non-interactive"
+                .to_owned(),
+        ));
+    }
+
+    let target_path = if args.all {
+        None
+    } else {
+        let raw = args
+            .path
+            .ok_or_else(|| CliError::Usage("specify a conflict <PATH> or pass --all".to_owned()))?;
+        Some(RelPath::new(raw).map_err(RunnerError::from)?)
+    };
+
+    let store = StateStore::open(state_db_path)?;
+    let job_name = resolve_job(&store, &args.job)?.name;
+    let shared_store = Arc::new(Mutex::new(store));
+
+    let emitter = if args.json {
+        EventEmitter::noop()
+    } else {
+        EventEmitter::from_callback(|event| {
+            if let Some(line) = format_execution_event(&event) {
+                eprintln!("{line}");
+            }
+        })
+    };
+
+    let options = SyncOptions {
+        non_interactive: args.non_interactive,
+        force_delete_override: args.force_delete_override,
+        cancel,
+        emitter,
+        ..SyncOptions::default()
+    };
+
+    let outcome = resolve_job_conflicts(
+        shared_store,
+        &args.job,
+        target_path,
+        args.choose.into(),
+        options,
+    )
+    .await?;
+
+    let rendered = if args.json {
+        format!("{}\n", serde_json::to_string_pretty(&outcome)?)
+    } else {
+        format_sync_outcome(&job_name, &outcome)
+    };
+
+    if outcome.run.status != RunStatus::Completed {
+        print!("{rendered}");
+        return Err(CliError::RunUnsuccessful {
+            status: outcome.run.status.as_str().to_owned(),
+            reason: outcome
+                .run
+                .error_summary
+                .unwrap_or_else(|| "one or more conflict resolution actions failed".to_owned()),
+        });
+    }
+
+    Ok(rendered)
+}
+
+fn cmd_versions_list(state_db_path: &Path, args: VersionsListArgs) -> Result<String, CliError> {
+    let store = StateStore::open(state_db_path)?;
+    let path_filter = args
+        .path
+        .map(RelPath::new)
+        .transpose()
+        .map_err(RunnerError::from)?;
+    let (job, snapshots) = list_job_versions(
+        &store,
+        &args.job,
+        args.side.map(Into::into),
+        path_filter.as_ref(),
+    )?;
+    let report = VersionsListReport {
+        job_id: job.job_id,
+        job_name: job.name,
+        snapshots,
+    };
+    if args.json {
+        Ok(format!("{}\n", serde_json::to_string_pretty(&report)?))
+    } else {
+        Ok(format_versions_list(&report))
+    }
+}
+
+async fn cmd_versions_restore(
+    state_db_path: &Path,
+    args: VersionsRestoreArgs,
+    cancel: &CancellationToken,
+) -> Result<String, CliError> {
+    let store = StateStore::open(state_db_path)?;
+    let rel_path = RelPath::new(args.path).map_err(RunnerError::from)?;
+    let destination = args
+        .to
+        .map(RelPath::new)
+        .transpose()
+        .map_err(RunnerError::from)?;
+    let report = restore_job_version(
+        &store,
+        &args.job,
+        VersionRestoreRequest {
+            rel_path,
+            side: args.side.map(Into::into),
+            run_id: args.run_id,
+            op_id: args.op_id,
+            destination,
+            overwrite: args.overwrite,
+        },
+        cancel,
+    )
+    .await?;
+
+    if args.json {
+        Ok(format!("{}\n", serde_json::to_string_pretty(&report)?))
+    } else {
+        Ok(format_version_restore(&report))
     }
 }
 

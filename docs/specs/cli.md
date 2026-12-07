@@ -30,8 +30,11 @@ sumsync sync "Home-Backup"
 
 # Inspect audit trail, conflicts, and version snapshots (v0.2+)
 sumsync audit <run-id> --json
-sumsync conflicts list "Home-Backup"
-sumsync versions list "Home-Backup"
+sumsync conflicts list "Home-Backup" [--run-id <run-id>] [--json]
+sumsync conflicts resolve "Home-Backup" <path> --choose <left|right|keep-both|newer> [--non-interactive] [--force-delete-override] [--json]
+sumsync conflicts resolve "Home-Backup" --all --choose <left|right|keep-both|newer> [--non-interactive] [--force-delete-override] [--json]
+sumsync versions list "Home-Backup" [--side <left|right>] [--path <rel-path>] [--json]
+sumsync versions restore "Home-Backup" <rel-path> [--side <left|right>] [--run-id <run-id>] [--op-id <op-id>] [--to <dest-rel-path>] [--overwrite] [--json]
 
 # Authenticate Microsoft account (v0.3+: PKCE or --device-code)
 sumsync auth login onedrive --name home
@@ -86,4 +89,25 @@ sumsync job update <job> [options] [--json]
   - **Pre-Write Validation:** Validates `--versioning`, non-empty `--name`, duplicate target name, and `JobConfig::validate()` (glob compilation, size range `min_size <= max_size`, delete percentage `0.0..=100.0`, versioning folder/retention) **before** prompting or persisting.
   - **Destructive Mode Confirmation:** Switching `--mode` from `two-way` or `update` to `mirror` MUST enforce the same confirmation guard as `sumsync job create`: pass `--confirm-mirror-destructive` in non-interactive/scripted usage (or when `--non-interactive` is set, which fails closed without prompting), or confirm interactively on a TTY (`yes`, cooperatively cancellable via `SIGINT`/`SIGTERM`). Updates on a job already in `mirror` mode do not re-prompt.
 - **Structured Output (`--json`):** Emits the updated `JobShowReport` JSON object (same schema as `sumsync job create --json` and `sumsync job show --json`), reflecting the persisted `JobRecord`, endpoint URIs, `baseline_entries`, and `latest_run`.
+
+### 11.3 Conflict Inspection & Resolution (`sumsync conflicts`)
+
+```bash
+sumsync conflicts list <job> [--run-id <run-id>] [--json]
+sumsync conflicts resolve <job> <path> --choose <left|right|keep-both|newer> [--non-interactive] [--force-delete-override] [--json]
+sumsync conflicts resolve <job> --all --choose <left|right|keep-both|newer> [--non-interactive] [--force-delete-override] [--json]
+```
+
+- **Listing (`conflicts list`):** Resolves `<job>` by name or `job_id` and reads persisted `AuditOutcome::Conflict` rows from `run_audit_events` for the latest `sync_runs` record (or `--run-id` after validating it belongs to `<job>`), displaying both sides' metadata.
+- **Targeted Resolution (`conflicts resolve`):** Acquires full two-layer mutual exclusion (`OsJobLock` + fenced SQLite lease), runs Startup Reconciliation, re-scans under lock, verifies `<path>` is currently in conflict (failing with `ConflictNotFound` otherwise), and executes ONLY the actions (plus compound `action_group_id`s / descendants) needed to resolve the selected conflict(s) under the chosen strategy (`left`, `right`, `keep-both`, `newer`) while preserving any other unresolved conflicts in `run_audit_events`.
+
+### 11.4 Version Snapshot Listing & Atomic Restore (`sumsync versions`)
+
+```bash
+sumsync versions list <job> [--side <left|right>] [--path <rel-path>] [--json]
+sumsync versions restore <job> <rel-path> [--side <left|right>] [--run-id <run-id>] [--op-id <op-id>] [--to <dest-rel-path>] [--overwrite] [--json]
+```
+
+- **Listing (`versions list`):** Scans `<version_root>/<YYYY-MM-DD_HH-MM-SS>_<run_id>/<op_id>/<rel_path>` on one or both local endpoints with strict symlink containment, returning snapshots ordered newest-first.
+- **Atomic Restore (`versions restore`):** Acquires the Layer-1 OS exclusive lock and verifies no active SQLite lease before restoring. Files are restored atomically via `StorageEndpoint::write_stream` with `VerifyPolicy::VerifyReadBack` (keeping the original snapshot intact in `.sumsync-versions`). Fails closed when the destination already exists unless `--overwrite` is passed, in which case the existing destination is first preserved into a fresh collision-free version slot. If snapshots exist on both Left and Right and `--side` is omitted, fails closed requesting `--side`.
 

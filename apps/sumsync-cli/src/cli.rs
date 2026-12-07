@@ -5,9 +5,10 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use sumsync_model::policy::DEFAULT_VERSIONS_FOLDER;
 use sumsync_model::{
-    AuditOutcome, CompareMethod, ConflictPolicy, SymlinkPolicy, SyncMode, VerifyPolicy,
+    AuditOutcome, CompareMethod, ConflictPolicy, Side, SymlinkPolicy, SyncMode, VerifyPolicy,
     VersioningPolicy,
 };
+use sumsync_runner::ConflictResolution;
 
 /// SumSync — deterministic, zero-silent-data-loss file synchronization CLI.
 #[derive(Debug, Parser)]
@@ -21,7 +22,7 @@ pub struct Cli {
     pub command: Command,
 }
 
-/// Top-level CLI subcommands (`v0.1` Local <-> Local MVP).
+/// Top-level CLI subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Manage persisted sync job definitions.
@@ -35,6 +36,34 @@ pub enum Command {
     Sync(SyncArgs),
     /// Inspect persisted run summary, audit trail, and transfer journal for a run ID.
     Audit(AuditArgs),
+    /// Inspect and resolve unresolved sync conflicts.
+    Conflicts {
+        #[command(subcommand)]
+        action: ConflictsCommand,
+    },
+    /// List and atomically restore preserved version snapshots.
+    Versions {
+        #[command(subcommand)]
+        action: VersionsCommand,
+    },
+}
+
+/// `sumsync conflicts <subcommand>` actions.
+#[derive(Debug, Subcommand)]
+pub enum ConflictsCommand {
+    /// List unresolved conflicts persisted in the latest (or specified) sync run.
+    List(ConflictsListArgs),
+    /// Resolve one or all active conflicts for a job using an explicit strategy.
+    Resolve(ConflictsResolveArgs),
+}
+
+/// `sumsync versions <subcommand>` actions.
+#[derive(Debug, Subcommand)]
+pub enum VersionsCommand {
+    /// List preserved collision-free version snapshots for a job.
+    List(VersionsListArgs),
+    /// Atomically restore a preserved version snapshot back to an endpoint.
+    Restore(VersionsRestoreArgs),
 }
 
 /// `sumsync job <subcommand>` actions.
@@ -389,6 +418,141 @@ pub struct AuditArgs {
     /// Emit machine-readable JSON output.
     #[arg(long)]
     pub json: bool,
+}
+
+/// Arguments for `sumsync conflicts list`.
+#[derive(Debug, Args)]
+pub struct ConflictsListArgs {
+    /// Job name or job ID.
+    pub job: String,
+
+    /// Inspect conflicts from a specific sync run ID instead of the latest run.
+    #[arg(long, value_name = "RUN_ID")]
+    pub run_id: Option<String>,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `sumsync conflicts resolve`.
+#[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ConflictsResolveArgs {
+    /// Job name or job ID.
+    pub job: String,
+
+    /// Relative path of the single conflict to resolve (omit when `--all` is passed).
+    #[arg(required_unless_present = "all", conflicts_with = "all")]
+    pub path: Option<String>,
+
+    /// Resolve all currently active conflicts for the job.
+    #[arg(long)]
+    pub all: bool,
+
+    /// Explicit resolution strategy (`left`, `right`, `keep-both`, `newer`).
+    #[arg(long, value_enum)]
+    pub choose: ConflictChooseArg,
+
+    /// Run in non-interactive/unattended mode.
+    #[arg(long)]
+    pub non_interactive: bool,
+
+    /// Override delete-count/delete-percent safety thresholds for interactive conflict resolution
+    /// (forbidden with `--non-interactive`).
+    #[arg(long)]
+    pub force_delete_override: bool,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `sumsync versions list`.
+#[derive(Debug, Args)]
+pub struct VersionsListArgs {
+    /// Job name or job ID.
+    pub job: String,
+
+    /// Filter snapshots to a single side (`left` or `right`).
+    #[arg(long, value_enum)]
+    pub side: Option<SideArg>,
+
+    /// Filter snapshots to a specific relative path (or directory prefix).
+    #[arg(long, value_name = "REL_PATH")]
+    pub path: Option<String>,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `sumsync versions restore`.
+#[derive(Debug, Args)]
+pub struct VersionsRestoreArgs {
+    /// Job name or job ID.
+    pub job: String,
+
+    /// Original relative path of the preserved version snapshot to restore.
+    pub path: String,
+
+    /// Endpoint side (`left` or `right`) holding the snapshot (required if both sides have snapshots).
+    #[arg(long, value_enum)]
+    pub side: Option<SideArg>,
+
+    /// Pin restoration to a specific sync run ID bucket.
+    #[arg(long, value_name = "RUN_ID")]
+    pub run_id: Option<String>,
+
+    /// Pin restoration to a specific operation UUID (`op_id`).
+    #[arg(long, value_name = "OP_ID")]
+    pub op_id: Option<String>,
+
+    /// Restore to an alternate relative destination path instead of overwriting the original path.
+    #[arg(long, value_name = "DEST_REL_PATH")]
+    pub to: Option<String>,
+
+    /// Allow replacing an existing entry at the destination (current destination is preserved in `.sumsync-versions` first).
+    #[arg(long)]
+    pub overwrite: bool,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ConflictChooseArg {
+    Left,
+    Right,
+    KeepBoth,
+    Newer,
+}
+
+impl From<ConflictChooseArg> for ConflictResolution {
+    fn from(value: ConflictChooseArg) -> Self {
+        match value {
+            ConflictChooseArg::Left => Self::Left,
+            ConflictChooseArg::Right => Self::Right,
+            ConflictChooseArg::KeepBoth => Self::KeepBoth,
+            ConflictChooseArg::Newer => Self::Newer,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum SideArg {
+    Left,
+    Right,
+}
+
+impl From<SideArg> for Side {
+    fn from(value: SideArg) -> Self {
+        match value {
+            SideArg::Left => Self::Left,
+            SideArg::Right => Self::Right,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

@@ -1280,6 +1280,58 @@ impl StateStore {
         Ok(entries)
     }
 
+    /// Persists a computed content hash (`expected_hash_alg`, `expected_hash_value`) onto an
+    /// actively executing `'in_progress'` journal row owned by `lease`, strictly before target
+    /// atomic commit so dual-write crash recovery (Case A) can verify the exact committed content
+    /// even if the source is mutated after a crash (**I3**).
+    pub fn set_journal_expected_hash(
+        &mut self,
+        lease: &JobLease,
+        op_id: &str,
+        expected_hash: &ContentHash,
+        now_ms: i64,
+    ) -> Result<(), StateError> {
+        expected_hash.validate()?;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_lease_tx(&tx, lease)?;
+
+        let existing = load_journal_for_job_tx(&tx, &lease.job_id, op_id)?;
+        ensure_active_run_for_lease_tx(&tx, &existing.run_id, lease)?;
+        if existing.status != JournalStatus::InProgress {
+            return Err(StateError::InvalidJournalTransition {
+                op_id: op_id.to_owned(),
+                from: existing.status,
+                to: JournalStatus::InProgress,
+            });
+        }
+        if existing.fencing_token != lease.fencing_token {
+            return Err(StateError::LeaseLost {
+                job_id: lease.job_id.clone(),
+                fencing_token: lease.fencing_token,
+            });
+        }
+
+        tx.execute(
+            "UPDATE transfer_journal
+             SET expected_hash_alg = ?2,
+                 expected_hash_value = ?3,
+                 updated_at_ms = ?4
+             WHERE op_id = ?1",
+            params![
+                op_id,
+                hash_alg_to_str(expected_hash.alg),
+                expected_hash.value,
+                now_ms
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Persists a chunk-upload checkpoint (`bytes_transferred`, optional refreshed
     /// `upload_session_url_enc`, and refreshed `session_expires_ms`) for an actively executing
     /// `'in_progress'` row owned by `lease`.

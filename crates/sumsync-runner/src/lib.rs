@@ -12,19 +12,36 @@
 //! - Collision-free versioning before destructive operations and post-run retention cleanup
 //! - Structured [`sumsync_model::ExecutionEvent`] stream
 
+pub mod conflicts;
+pub mod crypto;
 pub mod endpoint_config;
 pub mod error;
 pub mod events;
 pub mod executor;
 pub mod lock;
 pub mod planner;
+pub mod vault;
+pub mod versioning;
 
+mod reconcile;
 mod stream;
-mod versioning;
 
+pub use conflicts::{
+    ConflictRecord, ConflictResolution, list_job_conflicts, resolve_endpoints_conflicts,
+    resolve_job_conflicts,
+};
+pub use crypto::{EnvelopeAadContext, UploadSessionCipher};
 pub use endpoint_config::EndpointConfig;
 pub use error::RunnerError;
 pub use events::{EventCallback, EventEmitter};
 pub use executor::{SyncOptions, SyncOutcome, plan_job, resolve_job, sync_endpoints, sync_job};
 pub use lock::OsJobLock;
 pub use planner::{PlanOutcome, plan_endpoints};
+pub use vault::{
+    DaemonUnlockSource, EncryptedFileSecretStore, load_headless_master_key,
+    load_or_create_upload_cipher, save_upload_cipher,
+};
+pub use versioning::{
+    VersionRestoreReport, VersionRestoreRequest, VersionSnapshot, list_job_versions,
+    list_local_version_snapshots, restore_job_version,
+};

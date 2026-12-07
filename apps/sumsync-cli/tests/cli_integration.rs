@@ -1352,3 +1352,355 @@ fn cli_job_update_refuses_while_os_lock_or_sqlite_lease_is_held() {
     );
     assert!(lock_path.exists());
 }
+
+#[test]
+fn cli_conflicts_list_and_resolve_single_and_all_end_to_end() {
+    let env = CliTestEnv::new("conflicts-cli");
+    write_file(&env.left, "a.txt", b"left-alpha");
+    write_file(&env.right, "a.txt", b"right-alpha");
+    write_file(&env.left, "b.txt", b"left-beta");
+    write_file(&env.right, "b.txt", b"right-beta");
+
+    let left_uri = env.left_uri();
+    let right_uri = env.right_uri();
+    assert!(
+        env.run(&[
+            "job",
+            "create",
+            "Conflict-Job",
+            "--left",
+            &left_uri,
+            "--right",
+            &right_uri,
+            "--conflict",
+            "mark-for-review",
+        ])
+        .status
+        .success()
+    );
+
+    // Sync detects 2 unresolved conflicts and leaves both sides untouched.
+    let sync_out = env.run(&["sync", "Conflict-Job", "--json"]);
+    assert!(sync_out.status.success());
+    let sync_json: Value = serde_json::from_slice(&sync_out.stdout).unwrap();
+    assert_eq!(sync_json["run"]["counters"]["conflicts_count"], 2);
+
+    // `sumsync conflicts list --json` and text output show both conflicts.
+    let list_json_out = env.run(&["conflicts", "list", "Conflict-Job", "--json"]);
+    assert!(list_json_out.status.success());
+    let list_json: Value = serde_json::from_slice(&list_json_out.stdout).unwrap();
+    assert_eq!(list_json["conflicts"].as_array().unwrap().len(), 2);
+
+    let list_text_out = env.run(&["conflicts", "list", "Conflict-Job"]);
+    assert!(list_text_out.status.success());
+    let list_text = String::from_utf8_lossy(&list_text_out.stdout);
+    assert!(list_text.contains("a.txt"));
+    assert!(list_text.contains("b.txt"));
+
+    // Resolve ONLY `a.txt` choosing `--choose left`.
+    let res_a = env.run(&[
+        "conflicts",
+        "resolve",
+        "Conflict-Job",
+        "a.txt",
+        "--choose",
+        "left",
+        "--json",
+    ]);
+    assert!(
+        res_a.status.success(),
+        "resolve a.txt failed: {}",
+        String::from_utf8_lossy(&res_a.stderr)
+    );
+    assert_eq!(fs::read(env.right.join("a.txt")).unwrap(), b"left-alpha");
+    assert_eq!(fs::read(env.left.join("b.txt")).unwrap(), b"left-beta");
+    assert_eq!(fs::read(env.right.join("b.txt")).unwrap(), b"right-beta");
+
+    // `conflicts list` now shows ONLY `b.txt`!
+    let list_after_a = env.run(&["conflicts", "list", "Conflict-Job", "--json"]);
+    assert!(list_after_a.status.success());
+    let list_after_a_json: Value = serde_json::from_slice(&list_after_a.stdout).unwrap();
+    let remaining = list_after_a_json["conflicts"].as_array().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0]["path"], "b.txt");
+
+    // Resolve remaining conflict with `--all --choose right`.
+    let res_all = env.run(&[
+        "conflicts",
+        "resolve",
+        "Conflict-Job",
+        "--all",
+        "--choose",
+        "right",
+    ]);
+    assert!(res_all.status.success());
+    assert_eq!(fs::read(env.left.join("b.txt")).unwrap(), b"right-beta");
+
+    // Now 0 conflicts remain.
+    let list_final = env.run(&["conflicts", "list", "Conflict-Job", "--json"]);
+    assert!(list_final.status.success());
+    let list_final_json: Value = serde_json::from_slice(&list_final.stdout).unwrap();
+    assert_eq!(list_final_json["conflicts"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn cli_versions_list_and_atomic_restore_end_to_end() {
+    let env = CliTestEnv::new("versions-cli");
+    write_file(&env.left, "report.txt", b"v1-original");
+
+    let left_uri = env.left_uri();
+    let right_uri = env.right_uri();
+    assert!(
+        env.run(&[
+            "job",
+            "create",
+            "Ver-Job",
+            "--left",
+            &left_uri,
+            "--right",
+            &right_uri,
+            "--versioning",
+            "trash:30d",
+        ])
+        .status
+        .success()
+    );
+    assert!(env.run(&["sync", "Ver-Job"]).status.success());
+
+    // Overwrite `report.txt` on Left and sync -> v1-original preserved on Right in `.sumsync-versions`.
+    write_file(&env.left, "report.txt", b"v2-updated-content");
+    assert!(env.run(&["sync", "Ver-Job"]).status.success());
+    assert_eq!(
+        fs::read(env.right.join("report.txt")).unwrap(),
+        b"v2-updated-content"
+    );
+
+    // `sumsync versions list --json` and text output show the snapshot on Right.
+    let list_out = env.run(&["versions", "list", "Ver-Job", "--json"]);
+    assert!(list_out.status.success());
+    let list_json: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    let snaps = list_json["snapshots"].as_array().unwrap();
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0]["side"], "right");
+    assert_eq!(snaps[0]["rel_path"], "report.txt");
+
+    // Restoring to original path WITHOUT `--overwrite` fails closed.
+    let denied = env.run(&[
+        "versions",
+        "restore",
+        "Ver-Job",
+        "report.txt",
+        "--side",
+        "right",
+    ]);
+    assert!(!denied.status.success());
+    assert!(
+        String::from_utf8_lossy(&denied.stderr).contains("already exists"),
+        "expected already-exists error, got: {}",
+        String::from_utf8_lossy(&denied.stderr)
+    );
+
+    // Restoring to alternate `--to` destination succeeds atomically.
+    let restore_to = env.run(&[
+        "versions",
+        "restore",
+        "Ver-Job",
+        "report.txt",
+        "--side",
+        "right",
+        "--to",
+        "recovered/report-v1.txt",
+        "--json",
+    ]);
+    assert!(
+        restore_to.status.success(),
+        "restore --to failed: {}",
+        String::from_utf8_lossy(&restore_to.stderr)
+    );
+    assert_eq!(
+        fs::read(env.right.join("recovered/report-v1.txt")).unwrap(),
+        b"v1-original"
+    );
+
+    // Restoring in-place WITH `--overwrite` replaces `report.txt` atomically AND preserves v2 in versions!
+    let restore_ow = env.run(&[
+        "versions",
+        "restore",
+        "Ver-Job",
+        "report.txt",
+        "--side",
+        "right",
+        "--overwrite",
+        "--json",
+    ]);
+    assert!(
+        restore_ow.status.success(),
+        "restore --overwrite failed: {}",
+        String::from_utf8_lossy(&restore_ow.stderr)
+    );
+    let ow_json: Value = serde_json::from_slice(&restore_ow.stdout).unwrap();
+    assert!(ow_json["overwritten_backup"].is_string());
+    assert_eq!(
+        fs::read(env.right.join("report.txt")).unwrap(),
+        b"v1-original"
+    );
+}
+
+#[test]
+fn cli_versions_restore_rejects_both_sides_ambiguity_and_restores_directory_subtree() {
+    let env = CliTestEnv::new("versions-edge");
+    write_file(&env.left, "shared.txt", b"v1");
+    write_file(&env.left, "folder/nested.txt", b"nested-v1");
+    fs::create_dir_all(env.left.join("folder/empty_sub")).unwrap();
+
+    let left_uri = env.left_uri();
+    let right_uri = env.right_uri();
+    assert!(
+        env.run(&[
+            "job",
+            "create",
+            "Ver-Edge",
+            "--left",
+            &left_uri,
+            "--right",
+            &right_uri,
+            "--versioning",
+            "trash:30d",
+        ])
+        .status
+        .success()
+    );
+    assert!(env.run(&["sync", "Ver-Edge"]).status.success());
+
+    // Overwrite `shared.txt` on Left -> snapshot on Right; then overwrite on Right -> snapshot on Left.
+    write_file(&env.left, "shared.txt", b"v2-from-left");
+    assert!(env.run(&["sync", "Ver-Edge"]).status.success());
+    write_file(&env.right, "shared.txt", b"v3-from-right");
+    assert!(env.run(&["sync", "Ver-Edge"]).status.success());
+
+    // Without `--side`, restoring `shared.txt` MUST fail closed due to both-sides ambiguity.
+    let ambig = env.run(&[
+        "versions",
+        "restore",
+        "Ver-Edge",
+        "shared.txt",
+        "--to",
+        "ambig.txt",
+    ]);
+    assert!(!ambig.status.success());
+    assert!(
+        String::from_utf8_lossy(&ambig.stderr).contains("--side"),
+        "expected --side guidance on ambiguity, got: {}",
+        String::from_utf8_lossy(&ambig.stderr)
+    );
+
+    // Replace directory `folder/` with a regular file on Left -> ReplaceSubtree archives `folder/` on Right.
+    fs::remove_dir_all(env.left.join("folder")).unwrap();
+    write_file(&env.left, "folder", b"replaced-by-file");
+    assert!(env.run(&["sync", "Ver-Edge"]).status.success());
+
+    // Restore directory subtree `folder` to `recovered-folder` on Right.
+    let restore_dir = env.run(&[
+        "versions",
+        "restore",
+        "Ver-Edge",
+        "folder",
+        "--side",
+        "right",
+        "--to",
+        "recovered-folder",
+        "--json",
+    ]);
+    assert!(
+        restore_dir.status.success(),
+        "directory subtree restore failed: {}",
+        String::from_utf8_lossy(&restore_dir.stderr)
+    );
+    let report: Value = serde_json::from_slice(&restore_dir.stdout).unwrap();
+    assert_eq!(report["files_restored"], 1);
+    assert_eq!(
+        fs::read(env.right.join("recovered-folder/nested.txt")).unwrap(),
+        b"nested-v1"
+    );
+    assert!(env.right.join("recovered-folder/empty_sub").is_dir());
+}
+
+#[test]
+fn cli_conflicts_resolve_enforces_safety_gates_and_preserves_list_on_not_found() {
+    let env = CliTestEnv::new("conflicts-safety");
+    write_file(&env.left, "keep.txt", b"keep");
+    write_file(&env.left, "victim.txt", b"v1-base");
+
+    let left_uri = env.left_uri();
+    let right_uri = env.right_uri();
+    assert!(
+        env.run(&[
+            "job",
+            "create",
+            "Safe-Conflict",
+            "--left",
+            &left_uri,
+            "--right",
+            &right_uri,
+            "--conflict",
+            "mark-for-review",
+            "--max-delete-count",
+            "0",
+            "--max-delete-percent",
+            "100",
+        ])
+        .status
+        .success()
+    );
+    assert!(env.run(&["sync", "Safe-Conflict"]).status.success());
+
+    // Delete on Left, modify on Right -> ModifyDelete conflict.
+    fs::remove_file(env.left.join("victim.txt")).unwrap();
+    write_file(&env.right, "victim.txt", b"right-modified-longer");
+    assert!(env.run(&["sync", "Safe-Conflict"]).status.success());
+
+    // Resolving a nonexistent conflict path fails AND keeps `victim.txt` visible in `conflicts list`.
+    let missing = env.run(&[
+        "conflicts",
+        "resolve",
+        "Safe-Conflict",
+        "does-not-exist.txt",
+        "--choose",
+        "left",
+    ]);
+    assert!(!missing.status.success());
+    let list_after_missing = env.run(&["conflicts", "list", "Safe-Conflict", "--json"]);
+    assert!(list_after_missing.status.success());
+    let listed: Value = serde_json::from_slice(&list_after_missing.stdout).unwrap();
+    assert_eq!(listed["conflicts"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["conflicts"][0]["path"], "victim.txt");
+
+    // Choosing `--choose left` (which deletes Right:victim.txt) MUST fail when `max_delete_count == 0`.
+    let blocked = env.run(&[
+        "conflicts",
+        "resolve",
+        "Safe-Conflict",
+        "victim.txt",
+        "--choose",
+        "left",
+    ]);
+    assert!(!blocked.status.success());
+    assert!(env.right.join("victim.txt").exists());
+
+    // Passing `--force-delete-override` lifts the delete threshold and resolves cleanly.
+    let allowed = env.run(&[
+        "conflicts",
+        "resolve",
+        "Safe-Conflict",
+        "victim.txt",
+        "--choose",
+        "left",
+        "--force-delete-override",
+    ]);
+    assert!(
+        allowed.status.success(),
+        "resolve with --force-delete-override failed: {}",
+        String::from_utf8_lossy(&allowed.stderr)
+    );
+    assert!(!env.right.join("victim.txt").exists());
+}

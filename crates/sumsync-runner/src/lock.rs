@@ -288,7 +288,10 @@ fn spawn_heartbeat(
     emitter: EventEmitter,
 ) -> JoinHandle<()> {
     let interval_ms = u64::try_from((lease.lease_ttl_ms / 3).max(50)).unwrap_or(10_000);
+    let lease_ttl =
+        Duration::from_millis(u64::try_from(lease.lease_ttl_ms.max(100)).unwrap_or(30_000));
     tokio::spawn(async move {
+        let mut last_ok = std::time::Instant::now();
         let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
         // Skip the immediate first tick so we wait one heartbeat period before refreshing.
         ticker.tick().await;
@@ -302,7 +305,9 @@ fn spawn_heartbeat(
                         guard.heartbeat_lease(&lease, now_ms)
                     };
                     match res {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            last_ok = std::time::Instant::now();
+                        }
                         Err(StateError::LeaseLost { job_id, fencing_token }) => {
                             {
                                 let mut lost_guard = lease_lost
@@ -321,6 +326,20 @@ fn spawn_heartbeat(
                                 error = %err,
                                 "transient lease heartbeat error"
                             );
+                            if last_ok.elapsed() >= lease_ttl {
+                                {
+                                    let mut lost_guard = lease_lost
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner);
+                                    *lost_guard = Some((lease.job_id.clone(), lease.fencing_token));
+                                }
+                                emitter.emit(ExecutionEvent::LeaseLost {
+                                    job_id: lease.job_id.clone(),
+                                    fencing_token: lease.fencing_token,
+                                });
+                                run_cancel.cancel();
+                                break;
+                            }
                         }
                     }
                 }

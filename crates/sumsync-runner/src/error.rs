@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use sumsync_model::{ConfigError, PathError, SafetyViolation};
+use sumsync_model::{ConfigError, PathError, RelPath, SafetyViolation};
 use sumsync_state::StateError;
 use sumsync_storage::StorageError;
 use thiserror::Error;
@@ -31,7 +31,7 @@ pub enum RunnerError {
     InvalidEndpointUri { uri: String, reason: String },
 
     /// Endpoint scheme or kind is not supported in this build.
-    #[error("unsupported endpoint '{0}' (v0.1 supports local:// endpoints only)")]
+    #[error("unsupported endpoint '{0}' (local:// endpoints are currently supported)")]
     UnsupportedEndpoint(String),
 
     /// Execution was blocked by one or more run-level safety violations or run-blocking issues.
@@ -44,6 +44,30 @@ pub enum RunnerError {
     /// Required content hashes could not be resolved during the two-pass planning loop.
     #[error("failed to resolve required content hashes: {0}")]
     HashResolutionFailed(String),
+
+    /// AEAD envelope encryption, decryption, AAD validation, or CSPRNG error.
+    #[error("envelope cryptography error: {0}")]
+    Crypto(String),
+
+    /// Keyfile or credential file has overly permissive filesystem permissions.
+    #[error("insecure keyfile permissions on {path}: mode {mode:#o} allows non-owner access")]
+    InsecureKeyfilePermissions { path: PathBuf, mode: u32 },
+
+    /// Headless vault/daemon unlock credentials were not available or could not be loaded.
+    #[error("headless vault unlock failed: {0}")]
+    VaultUnlock(String),
+
+    /// Requested conflict path does not currently have an unresolved conflict.
+    #[error("no unresolved conflict found for path '{0}'")]
+    ConflictNotFound(RelPath),
+
+    /// Requested version snapshot could not be found or was ambiguous.
+    #[error("version snapshot not found: {0}")]
+    VersionNotFound(String),
+
+    /// Version restore target already exists and `overwrite` was not enabled.
+    #[error("restore destination '{0}' already exists (pass --overwrite to replace safely)")]
+    RestoreTargetExists(RelPath),
 
     /// Execution was cooperatively cancelled via [`tokio_util::sync::CancellationToken`].
     #[error("sync cancelled")]

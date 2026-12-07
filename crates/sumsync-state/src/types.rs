@@ -88,7 +88,11 @@ pub const fn is_valid_journal_transition(from: JournalStatus, to: JournalStatus)
         (from, to),
         (
             JournalStatus::Pending,
-            JournalStatus::InProgress | JournalStatus::Aborted | JournalStatus::Failed
+            JournalStatus::InProgress
+                | JournalStatus::ReconcileRequired
+                | JournalStatus::Resumable
+                | JournalStatus::Aborted
+                | JournalStatus::Failed
         ) | (
             JournalStatus::InProgress,
             JournalStatus::Done

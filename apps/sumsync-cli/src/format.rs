@@ -4,7 +4,9 @@ use std::fmt::Write as _;
 
 use serde::Serialize;
 use sumsync_model::{Action, DiffPlan, ExecutionEvent, JournalStatus, RelPath, SyncMode};
-use sumsync_runner::{EndpointConfig, SyncOutcome};
+use sumsync_runner::{
+    ConflictRecord, EndpointConfig, SyncOutcome, VersionRestoreReport, VersionSnapshot,
+};
 use sumsync_state::{JobRecord, RunAuditEvent, SyncRun, TransferJournalEntry};
 
 /// Structured JSON payload for `sumsync job show --json`, `job create --json`, and `job update --json`.
@@ -98,6 +100,23 @@ pub struct AuditReport {
     pub run: SyncRun,
     pub events: Vec<RunAuditEvent>,
     pub journal: Vec<AuditJournalRow>,
+}
+
+/// Structured JSON payload for `sumsync conflicts list --json`.
+#[derive(Debug, Serialize)]
+pub struct ConflictsListReport {
+    pub job_id: String,
+    pub job_name: String,
+    pub run_id: Option<String>,
+    pub conflicts: Vec<ConflictRecord>,
+}
+
+/// Structured JSON payload for `sumsync versions list --json`.
+#[derive(Debug, Serialize)]
+pub struct VersionsListReport {
+    pub job_id: String,
+    pub job_name: String,
+    pub snapshots: Vec<VersionSnapshot>,
 }
 
 pub fn summarize_plan(plan: &DiffPlan) -> PlanSummary {
@@ -321,8 +340,102 @@ pub fn format_sync_outcome(job_name: &str, outcome: &SyncOutcome) -> String {
     if outcome.versions_pruned > 0 {
         let _ = writeln!(out, "  pruned_version_buckets={}", outcome.versions_pruned);
     }
+    if outcome.history_runs_pruned > 0 {
+        let _ = writeln!(out, "  pruned_history_runs={}", outcome.history_runs_pruned);
+    }
     if let Some(ref err) = run.error_summary {
         let _ = writeln!(out, "  error_summary={err}");
+    }
+    out
+}
+
+pub fn format_conflicts_list(report: &ConflictsListReport) -> String {
+    let mut out = String::new();
+    let run_label = report.run_id.as_deref().unwrap_or("none");
+    let _ = writeln!(
+        out,
+        "Conflicts for '{}' (id={}, run={}): {}",
+        report.job_name,
+        report.job_id,
+        run_label,
+        report.conflicts.len()
+    );
+    if report.conflicts.is_empty() {
+        let _ = writeln!(out, "  No unresolved conflicts.");
+        return out;
+    }
+    for rec in &report.conflicts {
+        if let Some(ref c) = rec.conflict {
+            let left_desc = c.left.as_ref().map_or_else(
+                || "absent".to_owned(),
+                |e| format!("{:?} ({}B)", e.kind, e.size),
+            );
+            let right_desc = c.right.as_ref().map_or_else(
+                || "absent".to_owned(),
+                |e| format!("{:?} ({}B)", e.kind, e.size),
+            );
+            let _ = writeln!(
+                out,
+                "  ! {} | {:?} | left={} | right={}",
+                rec.path, c.kind, left_desc, right_desc
+            );
+        } else {
+            let _ = writeln!(out, "  ! {} | (no detail metadata)", rec.path);
+        }
+    }
+    out
+}
+
+pub fn format_versions_list(report: &VersionsListReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Version snapshots for '{}' (id={}): {}",
+        report.job_name,
+        report.job_id,
+        report.snapshots.len()
+    );
+    if report.snapshots.is_empty() {
+        let _ = writeln!(out, "  No version snapshots found.");
+        return out;
+    }
+    let _ = writeln!(
+        out,
+        "  {:<6} {:<10} {:<10} {:<36} {:<36} PATH",
+        "SIDE", "KIND", "SIZE", "RUN ID", "OP ID"
+    );
+    for snap in &report.snapshots {
+        let _ = writeln!(
+            out,
+            "  {:<6} {:<10} {:<10} {:<36} {:<36} {}",
+            format!("{:?}", snap.side).to_lowercase(),
+            format!("{:?}", snap.kind).to_lowercase(),
+            snap.size,
+            snap.run_id,
+            snap.op_id,
+            snap.rel_path
+        );
+    }
+    out
+}
+
+pub fn format_version_restore(report: &VersionRestoreReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Restored '{}' on {:?} for job '{}' (files_restored={}).",
+        report.restored_to, report.side, report.job_name, report.files_restored
+    );
+    let _ = writeln!(
+        out,
+        "  source_snapshot={}/{}/{}/{}",
+        report.snapshot.version_folder,
+        report.snapshot.run_bucket,
+        report.snapshot.op_id,
+        report.snapshot.rel_path
+    );
+    if let Some(ref backup) = report.overwritten_backup {
+        let _ = writeln!(out, "  previous_destination_preserved_at={backup}");
     }
     out
 }
