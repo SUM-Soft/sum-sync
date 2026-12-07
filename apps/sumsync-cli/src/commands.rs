@@ -6,9 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sumsync_engine::PlanOptions;
-use sumsync_model::{FilterRules, JobConfig, SafetyPolicy, SyncMode};
+use sumsync_model::{FilterRules, JobConfig, JournalStatus, SafetyPolicy, SyncMode};
 use sumsync_runner::{
-    EndpointConfig, EventEmitter, RunnerError, SyncOptions, plan_job, resolve_job, sync_job,
+    EndpointConfig, EventEmitter, OsJobLock, RunnerError, SyncOptions, plan_job, resolve_job,
+    sync_job,
 };
 use sumsync_state::{NewJob, RunStatus, StateError, StateStore};
 use thiserror::Error;
@@ -16,13 +17,13 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::cli::{
-    AuditArgs, Command, JobCommand, JobCreateArgs, JobListArgs, JobShowArgs, PlanArgs, SyncArgs,
-    parse_versioning_spec,
+    AuditArgs, Command, JobCommand, JobCreateArgs, JobDeleteArgs, JobListArgs, JobShowArgs,
+    PlanArgs, SyncArgs, parse_versioning_spec,
 };
 use crate::format::{
-    AuditJournalRow, AuditReport, JobShowReport, PlanReport, endpoint_uri_display,
-    format_audit_report, format_execution_event, format_job_list, format_job_show,
-    format_plan_report, format_sync_outcome, summarize_plan,
+    AuditJournalRow, AuditReport, JobDeleteReport, JobShowReport, PlanReport, endpoint_uri_display,
+    format_audit_report, format_execution_event, format_job_delete, format_job_list,
+    format_job_show, format_plan_report, format_sync_outcome, summarize_plan,
 };
 
 /// Typed errors surfaced by CLI command handlers.
@@ -33,6 +34,15 @@ pub enum CliError {
 
     #[error("mirror confirmation required: {0}")]
     MirrorConfirmationRequired(String),
+
+    #[error("job deletion confirmation required: {0}")]
+    DeleteConfirmationRequired(String),
+
+    #[error("refusing to delete job with unfinished recovery state: {0}")]
+    RecoveryStatePresent(String),
+
+    #[error("operation cancelled")]
+    Cancelled,
 
     #[error("run not found: {0}")]
     RunNotFound(String),
@@ -64,6 +74,7 @@ pub async fn dispatch(
             JobCommand::Create(args) => cmd_job_create(state_db_path, args),
             JobCommand::List(args) => cmd_job_list(state_db_path, &args),
             JobCommand::Show(args) => cmd_job_show(state_db_path, &args),
+            JobCommand::Delete(args) => cmd_job_delete(state_db_path, &args, &cancel).await,
         },
         Command::Plan(args) => cmd_plan(state_db_path, args, cancel).await,
         Command::Sync(args) => cmd_sync(state_db_path, args, cancel).await,
@@ -214,6 +225,294 @@ fn cmd_job_show(state_db_path: &Path, args: &JobShowArgs) -> Result<String, CliE
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct RecoveryJournalSummary {
+    in_progress: usize,
+    reconcile_required: usize,
+    resumable: usize,
+}
+
+impl RecoveryJournalSummary {
+    const fn total(self) -> usize {
+        self.in_progress + self.reconcile_required + self.resumable
+    }
+
+    const fn is_empty(self) -> bool {
+        self.total() == 0
+    }
+}
+
+fn inspect_recovery_journal(
+    store: &StateStore,
+    job_id: &str,
+) -> Result<RecoveryJournalSummary, StateError> {
+    Ok(RecoveryJournalSummary {
+        in_progress: store.count_journal_entries_by_status(job_id, JournalStatus::InProgress)?,
+        reconcile_required: store
+            .count_journal_entries_by_status(job_id, JournalStatus::ReconcileRequired)?,
+        resumable: store.count_journal_entries_by_status(job_id, JournalStatus::Resumable)?,
+    })
+}
+
+fn format_recovery_guard_error(
+    job_name: &str,
+    job_id: &str,
+    recovery: RecoveryJournalSummary,
+) -> String {
+    format!(
+        "job '{job_name}' (id={job_id}) has {} unfinished transfer journal recovery row(s) \
+         (in_progress={}, reconcile_required={}, resumable={}). \
+         Deleting this job discards recovery state for potentially stranded \
+         '.sumsync.swap.*' / '.sumsync.case.*' files or resumable upload sessions. \
+         Run `sumsync sync \"{job_name}\"` first to reconcile/recover, or re-run with `--force` to discard recovery state and delete anyway.",
+        recovery.total(),
+        recovery.in_progress,
+        recovery.reconcile_required,
+        recovery.resumable,
+    )
+}
+
+struct DeletePromptContext<'a> {
+    job_name: &'a str,
+    job_id: &'a str,
+    baseline_entries: usize,
+    sync_runs: usize,
+    recovery: RecoveryJournalSummary,
+}
+
+fn non_tty_delete_confirmation_error(ctx: &DeletePromptContext<'_>) -> CliError {
+    let recovery_note = if ctx.recovery.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " With `--force`, {} unfinished recovery journal row(s) (in_progress={}, reconcile_required={}, resumable={}) will also be discarded.",
+            ctx.recovery.total(),
+            ctx.recovery.in_progress,
+            ctx.recovery.reconcile_required,
+            ctx.recovery.resumable,
+        )
+    };
+    CliError::DeleteConfirmationRequired(format!(
+        "deleting job '{}' (id={}) permanently wipes its 3-way baseline ({} entries) and audit history ({} runs) while leaving endpoint files and '.sumsync-versions' snapshots untouched.{recovery_note} Pass `--yes` to confirm in non-interactive or scripted usage.",
+        ctx.job_name, ctx.job_id, ctx.baseline_entries, ctx.sync_runs,
+    ))
+}
+
+fn write_delete_prompt(writer: &mut impl Write, ctx: &DeletePromptContext<'_>) -> io::Result<()> {
+    writeln!(
+        writer,
+        "WARNING: Deleting job '{}' (id={}) permanently wipes its 3-way baseline ({} entries), sync runs ({}), transfer journal, and audit history from SQLite.",
+        ctx.job_name, ctx.job_id, ctx.baseline_entries, ctx.sync_runs,
+    )?;
+    writeln!(
+        writer,
+        "Endpoint files on Left/Right and '.sumsync-versions' snapshots will NOT be modified or deleted."
+    )?;
+    if !ctx.recovery.is_empty() {
+        writeln!(
+            writer,
+            "WARNING (--force): {} unfinished recovery journal row(s) (in_progress={}, reconcile_required={}, resumable={}) will be discarded, potentially leaving stranded '.sumsync.swap.*' / '.sumsync.case.*' files or resumable upload sessions.",
+            ctx.recovery.total(),
+            ctx.recovery.in_progress,
+            ctx.recovery.reconcile_required,
+            ctx.recovery.resumable,
+        )?;
+    }
+    write!(
+        writer,
+        "Type 'yes' to confirm deleting job '{}': ",
+        ctx.job_name
+    )?;
+    writer.flush()
+}
+
+fn evaluate_delete_confirmation_line(line: &str) -> Result<(), CliError> {
+    if line.trim().eq_ignore_ascii_case("yes") {
+        Ok(())
+    } else {
+        Err(CliError::DeleteConfirmationRequired(
+            "Job deletion cancelled by user.".to_owned(),
+        ))
+    }
+}
+
+async fn wait_for_confirmation_line(
+    rx: tokio::sync::oneshot::Receiver<io::Result<String>>,
+    cancel: &CancellationToken,
+) -> Result<String, CliError> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(CliError::Cancelled),
+        res = rx => match res {
+            Ok(Ok(line)) => Ok(line),
+            Ok(Err(err)) => Err(CliError::Io(err)),
+            Err(_) => Err(CliError::DeleteConfirmationRequired(
+                "Job deletion cancelled by user.".to_owned(),
+            )),
+        },
+    }
+}
+
+async fn confirm_job_delete_interactively(
+    ctx: &DeletePromptContext<'_>,
+    cancel: &CancellationToken,
+) -> Result<(), CliError> {
+    if !io::stdin().is_terminal() {
+        return Err(non_tty_delete_confirmation_error(ctx));
+    }
+    if cancel.is_cancelled() {
+        return Err(CliError::Cancelled);
+    }
+
+    {
+        let mut stderr = io::stderr().lock();
+        write_delete_prompt(&mut stderr, ctx)?;
+    }
+
+    // Use a detached OS thread rather than `tokio::task::spawn_blocking` so runtime shutdown on
+    // Ctrl-C / SIGTERM does not hang waiting for a blocked stdin read while holding `OsJobLock`.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let res = io::stdin().lock().read_line(&mut line).map(|_| line);
+        let _ = tx.send(res);
+    });
+
+    let line = wait_for_confirmation_line(rx, cancel).await?;
+    evaluate_delete_confirmation_line(&line)
+}
+
+fn ensure_no_blocking_recovery(
+    job_name: &str,
+    job_id: &str,
+    recovery: RecoveryJournalSummary,
+    force: bool,
+) -> Result<(), CliError> {
+    if !recovery.is_empty() && !force {
+        return Err(CliError::RecoveryStatePresent(format_recovery_guard_error(
+            job_name, job_id, recovery,
+        )));
+    }
+    Ok(())
+}
+
+async fn cmd_job_delete(
+    state_db_path: &Path,
+    args: &JobDeleteArgs,
+    cancel: &CancellationToken,
+) -> Result<String, CliError> {
+    if cancel.is_cancelled() {
+        return Err(CliError::Cancelled);
+    }
+
+    let mut store = StateStore::open(state_db_path)?;
+    let resolved = resolve_job(&store, &args.job)?;
+
+    // Layer 1: acquire the job's OS exclusive lock BEFORE inspecting recovery state,
+    // prompting, or deleting.
+    let os_lock = OsJobLock::acquire_for_store(&store, &resolved.job_id)?;
+
+    // Re-verify job existence under the OS lock in case a concurrent delete just finished.
+    let Some(job) = store.get_job(&resolved.job_id)? else {
+        if let Some(lock) = os_lock {
+            let _ = lock.unlock_and_remove();
+        }
+        return Err(RunnerError::JobNotFound(args.job.clone()).into());
+    };
+
+    // Layer 2: reject immediately if an active SQLite lease is held (never bypassed by `--force`).
+    if let Some(owner_id) = store
+        .get_job_lock(&job.job_id)?
+        .and_then(|record| record.owner_id)
+    {
+        return Err(StateError::JobLocked {
+            job_id: job.job_id,
+            owner_id,
+        }
+        .into());
+    }
+
+    // Crash-recovery guard: refuse deletion when unfinished journal recovery rows exist
+    // unless `--force` is explicitly provided.
+    let recovery = inspect_recovery_journal(&store, &job.job_id)?;
+    ensure_no_blocking_recovery(&job.name, &job.job_id, recovery, args.force)?;
+
+    let baseline_entries = store.count_baseline_entries(&job.job_id)?;
+    let sync_runs = store.count_sync_runs(&job.job_id)?;
+
+    // Confirmation guard: require interactive TTY confirmation unless `--yes` is passed.
+    if !args.yes {
+        let prompt_ctx = DeletePromptContext {
+            job_name: &job.name,
+            job_id: &job.job_id,
+            baseline_entries,
+            sync_runs,
+            recovery,
+        };
+        confirm_job_delete_interactively(&prompt_ctx, cancel).await?;
+    }
+
+    if cancel.is_cancelled() {
+        return Err(CliError::Cancelled);
+    }
+
+    // Re-check recovery rows & metadata counts if we paused for interactive confirmation.
+    let (final_recovery, final_baseline_entries, final_sync_runs) = if args.yes {
+        (recovery, baseline_entries, sync_runs)
+    } else {
+        let current_recovery = inspect_recovery_journal(&store, &job.job_id)?;
+        ensure_no_blocking_recovery(&job.name, &job.job_id, current_recovery, args.force)?;
+        (
+            current_recovery,
+            store.count_baseline_entries(&job.job_id)?,
+            store.count_sync_runs(&job.job_id)?,
+        )
+    };
+
+    // Perform metadata-only SQLite cascading delete (atomically re-verifies no active SQLite lease).
+    let deleted = store.delete_job(&job.job_id)?;
+    if !deleted {
+        if let Some(lock) = os_lock {
+            let _ = lock.unlock_and_remove();
+        }
+        return Err(RunnerError::JobNotFound(args.job.clone()).into());
+    }
+
+    // Release OS lock handle and clean up `<canonical_db_dir>/locks/<job_id>.lock`.
+    let lock_file_removed = if let Some(lock) = os_lock {
+        match lock.unlock_and_remove() {
+            Ok(()) => true,
+            Err(err) => {
+                eprintln!(
+                    "warning: job '{}' deleted from state database, but failed to remove lock file: {err}",
+                    job.name
+                );
+                false
+            }
+        }
+    } else {
+        false
+    };
+
+    let report = JobDeleteReport {
+        job_id: job.job_id,
+        job_name: job.name,
+        deleted: true,
+        endpoint_files_touched: false,
+        baseline_entries_removed: final_baseline_entries,
+        sync_runs_removed: final_sync_runs,
+        discarded_recovery_entries: final_recovery.total(),
+        forced: args.force,
+        lock_file_removed,
+    };
+
+    if args.json {
+        Ok(format!("{}\n", serde_json::to_string_pretty(&report)?))
+    } else {
+        Ok(format_job_delete(&report))
+    }
+}
+
 async fn cmd_plan(
     state_db_path: &Path,
     args: PlanArgs,
@@ -360,4 +659,108 @@ fn current_unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     i64::try_from(dur.as_millis()).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio_util::sync::CancellationToken;
+
+    use super::{
+        CliError, DeletePromptContext, RecoveryJournalSummary, evaluate_delete_confirmation_line,
+        format_recovery_guard_error, non_tty_delete_confirmation_error, wait_for_confirmation_line,
+        write_delete_prompt,
+    };
+
+    #[test]
+    fn delete_confirmation_fails_closed_when_not_tty() {
+        let ctx = DeletePromptContext {
+            job_name: "Home-Backup",
+            job_id: "job-123",
+            baseline_entries: 42,
+            sync_runs: 3,
+            recovery: RecoveryJournalSummary {
+                in_progress: 1,
+                reconcile_required: 0,
+                resumable: 2,
+            },
+        };
+
+        let err = non_tty_delete_confirmation_error(&ctx);
+        assert!(matches!(err, CliError::DeleteConfirmationRequired(_)));
+        let msg = err.to_string();
+        assert!(msg.contains("3-way baseline"));
+        assert!(msg.contains("audit history"));
+        assert!(msg.contains("untouched"));
+        assert!(msg.contains("--yes"));
+        assert!(msg.contains("3 unfinished recovery journal row(s)"));
+    }
+
+    #[test]
+    fn delete_confirmation_accepts_yes_and_prints_metadata_and_force_warnings() {
+        let mut output = Vec::new();
+        let ctx = DeletePromptContext {
+            job_name: "Home-Backup",
+            job_id: "job-123",
+            baseline_entries: 10,
+            sync_runs: 2,
+            recovery: RecoveryJournalSummary {
+                in_progress: 1,
+                reconcile_required: 2,
+                resumable: 1,
+            },
+        };
+
+        write_delete_prompt(&mut output, &ctx).unwrap();
+        evaluate_delete_confirmation_line("YES\n").unwrap();
+        let prompt = String::from_utf8(output).unwrap();
+        assert!(prompt.contains("3-way baseline"));
+        assert!(prompt.contains("audit history"));
+        assert!(prompt.contains("will NOT be modified or deleted"));
+        assert!(prompt.contains(".sumsync.swap.*"));
+        assert!(prompt.contains(".sumsync.case.*"));
+        assert!(prompt.contains("resumable upload sessions"));
+    }
+
+    #[test]
+    fn delete_confirmation_rejects_non_yes_or_eof() {
+        let err1 = evaluate_delete_confirmation_line("no\n").unwrap_err();
+        assert!(matches!(err1, CliError::DeleteConfirmationRequired(_)));
+
+        let err2 = evaluate_delete_confirmation_line("").unwrap_err();
+        assert!(matches!(err2, CliError::DeleteConfirmationRequired(_)));
+    }
+
+    #[tokio::test]
+    async fn delete_confirmation_wait_aborts_cleanly_on_cancellation() {
+        let (_tx, rx) = tokio::sync::oneshot::channel();
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            trigger.cancel();
+        });
+
+        let err = wait_for_confirmation_line(rx, &cancel).await.unwrap_err();
+        assert!(matches!(err, CliError::Cancelled));
+    }
+
+    #[test]
+    fn recovery_guard_error_lists_all_recovery_counts_and_guidance() {
+        let msg = format_recovery_guard_error(
+            "Home-Backup",
+            "job-123",
+            RecoveryJournalSummary {
+                in_progress: 1,
+                reconcile_required: 2,
+                resumable: 3,
+            },
+        );
+        assert!(msg.contains("in_progress=1"));
+        assert!(msg.contains("reconcile_required=2"));
+        assert!(msg.contains("resumable=3"));
+        assert!(msg.contains(".sumsync.swap.*"));
+        assert!(msg.contains(".sumsync.case.*"));
+        assert!(msg.contains("resumable upload sessions"));
+        assert!(msg.contains("--force"));
+    }
 }

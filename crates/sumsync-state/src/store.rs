@@ -979,6 +979,16 @@ impl StateStore {
         Ok(runs)
     }
 
+    /// Returns the total number of persisted `sync_runs` rows for `job_id`.
+    pub fn count_sync_runs(&self, job_id: &str) -> Result<usize, StateError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sync_runs WHERE job_id = ?1",
+            [job_id],
+            |row| row.get(0),
+        )?;
+        i64_to_usize("sync_runs.count", count)
+    }
+
     /// Updates an active `sync_runs` row owned by `lease` (matching `lease.fencing_token` and not
     /// yet in a terminal [`RunStatus`]).
     ///
@@ -1183,6 +1193,21 @@ impl StateStore {
             entries.push(row??);
         }
         Ok(entries)
+    }
+
+    /// Returns the count of `transfer_journal` rows matching `(job_id, status)` using
+    /// `idx_journal_resumable`, without decoding row payloads or encrypted session blobs.
+    pub fn count_journal_entries_by_status(
+        &self,
+        job_id: &str,
+        status: JournalStatus,
+    ) -> Result<usize, StateError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM transfer_journal WHERE job_id = ?1 AND status = ?2",
+            params![job_id, journal_status_to_str(status)],
+            |row| row.get(0),
+        )?;
+        i64_to_usize("transfer_journal.count", count)
     }
 
     /// Lists all `transfer_journal` steps belonging to a compound `action_group_id` within `run_id`,

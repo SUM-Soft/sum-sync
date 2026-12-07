@@ -17,6 +17,21 @@ pub struct JobShowReport {
     pub latest_run: Option<SyncRun>,
 }
 
+/// Structured JSON payload for `sumsync job delete --json`.
+#[derive(Debug, Serialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct JobDeleteReport {
+    pub job_id: String,
+    pub job_name: String,
+    pub deleted: bool,
+    pub endpoint_files_touched: bool,
+    pub baseline_entries_removed: usize,
+    pub sync_runs_removed: usize,
+    pub discarded_recovery_entries: usize,
+    pub forced: bool,
+    pub lock_file_removed: bool,
+}
+
 /// Summary counts derived from a [`DiffPlan`].
 #[derive(Debug, Serialize)]
 pub struct PlanSummary {
@@ -182,6 +197,27 @@ pub fn format_job_show(report: &JobShowReport) -> String {
     } else {
         let _ = writeln!(out, "Latest run:       none");
     }
+    out
+}
+
+pub fn format_job_delete(report: &JobDeleteReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Deleted sync job '{}' (id={}).",
+        report.job_name, report.job_id
+    );
+    let _ = writeln!(
+        out,
+        "  SQLite metadata removed: baseline_entries={}, sync_runs={}, discarded_recovery_entries={}",
+        report.baseline_entries_removed,
+        report.sync_runs_removed,
+        report.discarded_recovery_entries
+    );
+    let _ = writeln!(
+        out,
+        "  Endpoint files on Left/Right and '.sumsync-versions' snapshots were left untouched."
+    );
     out
 }
 
