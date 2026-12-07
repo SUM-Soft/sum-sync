@@ -7,7 +7,7 @@ use sumsync_model::{Action, DiffPlan, ExecutionEvent, JournalStatus, RelPath, Sy
 use sumsync_runner::{EndpointConfig, SyncOutcome};
 use sumsync_state::{JobRecord, RunAuditEvent, SyncRun, TransferJournalEntry};
 
-/// Structured JSON payload for `sumsync job show --json` and `job create --json`.
+/// Structured JSON payload for `sumsync job show --json`, `job create --json`, and `job update --json`.
 #[derive(Debug, Serialize)]
 pub struct JobShowReport {
     pub job: JobRecord,

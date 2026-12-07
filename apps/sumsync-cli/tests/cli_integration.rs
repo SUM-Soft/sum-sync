@@ -736,3 +736,619 @@ fn cli_job_delete_recovery_guard_blocks_unfinished_journal_rows_until_forced() {
         b"preserve me"
     );
 }
+
+fn create_rich_two_way_job(env: &CliTestEnv, name: &str) -> Value {
+    let left_uri = env.left_uri();
+    let right_uri = env.right_uri();
+    let create_out = env.run(&[
+        "job",
+        "create",
+        name,
+        "--mode",
+        "two-way",
+        "--left",
+        &left_uri,
+        "--right",
+        &right_uri,
+        "--compare",
+        "content-hash-always",
+        "--conflict",
+        "keep-both-rename",
+        "--symlink",
+        "follow",
+        "--verify",
+        "verify-read-back",
+        "--include",
+        "*.txt",
+        "--exclude",
+        "*.bak",
+        "--min-size",
+        "10",
+        "--max-size",
+        "1000",
+        "--versioning",
+        "trash:.custom-trash:14d",
+        "--max-delete-count",
+        "42",
+        "--max-delete-percent",
+        "12.5",
+        "--allow-unattended-deletes",
+        "--allow-non-atomic-overwrite",
+        "--json",
+    ]);
+    assert!(
+        create_out.status.success(),
+        "job create '{name}' failed: {}",
+        String::from_utf8_lossy(&create_out.stderr)
+    );
+    serde_json::from_slice(&create_out.stdout).unwrap()
+}
+
+#[test]
+fn cli_job_update_partial_patch_semantics_and_json_output() {
+    let env = CliTestEnv::new("update-patch");
+    let created = create_rich_two_way_job(&env, "Patch-Job");
+    let job_id = created["job"]["job_id"].as_str().unwrap().to_owned();
+    let created_at_ms = created["job"]["created_at_ms"].as_i64().unwrap();
+
+    // Partial update by name (`--json`): change only conflict policy & max_delete_count.
+    let update1 = env.run(&[
+        "job",
+        "update",
+        "Patch-Job",
+        "--conflict",
+        "prefer-left",
+        "--max-delete-count",
+        "99",
+        "--json",
+    ]);
+    assert!(
+        update1.status.success(),
+        "update1 failed: {}",
+        String::from_utf8_lossy(&update1.stderr)
+    );
+    let u1: Value = serde_json::from_slice(&update1.stdout).unwrap();
+    assert_eq!(u1["job"]["job_id"], job_id);
+    assert_eq!(u1["job"]["name"], "Patch-Job");
+    assert_eq!(u1["job"]["created_at_ms"], created_at_ms);
+    assert!(u1["job"]["updated_at_ms"].as_i64().unwrap() >= created_at_ms);
+    assert_eq!(
+        u1["job"]["left_endpoint_json"],
+        created["job"]["left_endpoint_json"]
+    );
+    assert_eq!(
+        u1["job"]["right_endpoint_json"],
+        created["job"]["right_endpoint_json"]
+    );
+    assert_eq!(u1["left_uri"], created["left_uri"]);
+    assert_eq!(u1["right_uri"], created["right_uri"]);
+    assert_eq!(u1["baseline_entries"], 0);
+    // Updated fields:
+    assert_eq!(u1["job"]["config"]["conflict_policy"], "prefer_left");
+    assert_eq!(u1["job"]["config"]["safety"]["max_delete_count"], 99);
+    // Untouched fields MUST be preserved:
+    assert_eq!(u1["job"]["config"]["mode"], "two_way");
+    assert_eq!(u1["job"]["config"]["compare_method"], "content_hash_always");
+    assert_eq!(u1["job"]["config"]["symlink_policy"], "follow");
+    assert_eq!(u1["job"]["config"]["verify_policy"], "verify_read_back");
+    assert_eq!(
+        u1["job"]["config"]["versioning"],
+        serde_json::json!({
+            "move_to_trash_folder": {
+                "folder_name": ".custom-trash",
+                "retention_days": 14
+            }
+        })
+    );
+    assert_eq!(u1["job"]["config"]["safety"]["max_delete_percent"], 12.5);
+    assert_eq!(u1["job"]["config"]["safety"]["block_if_root_empty"], true);
+    assert_eq!(
+        u1["job"]["config"]["safety"]["allow_unattended_deletes"],
+        true
+    );
+    assert_eq!(
+        u1["job"]["config"]["safety"]["allow_non_atomic_overwrite"],
+        true
+    );
+    assert_eq!(
+        u1["job"]["config"]["filters"]["include_globs"],
+        serde_json::json!(["*.txt"])
+    );
+    assert_eq!(
+        u1["job"]["config"]["filters"]["exclude_globs"],
+        serde_json::json!(["*.bak"])
+    );
+    assert_eq!(u1["job"]["config"]["filters"]["min_size"], 10);
+    assert_eq!(u1["job"]["config"]["filters"]["max_size"], 1000);
+}
+
+#[test]
+fn cli_job_update_filter_clear_policies_and_safety_toggle_roundtrip() {
+    let env = CliTestEnv::new("update-toggles");
+    let created = create_rich_two_way_job(&env, "Toggle-Job");
+    let job_id = created["job"]["job_id"].as_str().unwrap().to_owned();
+
+    // 1. Update by `job_id` (human-readable): disable safety toggles, clear limits/includes/min-size, update policies.
+    let update1 = env.run(&[
+        "job",
+        "update",
+        &job_id,
+        "--compare",
+        "time-and-size",
+        "--symlink",
+        "preserve-if-supported",
+        "--verify",
+        "size-only",
+        "--versioning",
+        "permanent",
+        "--no-delete-limits",
+        "--no-allow-unattended-deletes",
+        "--no-allow-non-atomic-overwrite",
+        "--clear-includes",
+        "--clear-min-size",
+    ]);
+    assert!(
+        update1.status.success(),
+        "update1 failed: {}",
+        String::from_utf8_lossy(&update1.stderr)
+    );
+    let u1_text = String::from_utf8_lossy(&update1.stdout);
+    assert!(u1_text.contains("Updated sync job 'Toggle-Job'"));
+    assert!(u1_text.contains(&job_id));
+
+    let s1: Value =
+        serde_json::from_slice(&env.run(&["job", "show", &job_id, "--json"]).stdout).unwrap();
+    let cfg1 = &s1["job"]["config"];
+    assert_eq!(cfg1["compare_method"], "time_and_size");
+    assert_eq!(cfg1["symlink_policy"], "preserve_if_supported");
+    assert_eq!(cfg1["verify_policy"], "size_only");
+    assert_eq!(cfg1["versioning"], "permanent_delete");
+    assert_eq!(cfg1["safety"]["max_delete_count"], Value::Null);
+    assert_eq!(cfg1["safety"]["max_delete_percent"], Value::Null);
+    assert_eq!(cfg1["safety"]["block_if_root_empty"], true);
+    assert_eq!(cfg1["safety"]["allow_unattended_deletes"], false);
+    assert_eq!(cfg1["safety"]["allow_non_atomic_overwrite"], false);
+    assert_eq!(cfg1["filters"]["include_globs"], serde_json::json!([]));
+    assert_eq!(
+        cfg1["filters"]["exclude_globs"],
+        serde_json::json!(["*.bak"])
+    );
+    assert_eq!(cfg1["filters"]["min_size"], Value::Null);
+    assert_eq!(cfg1["filters"]["max_size"], 1000);
+
+    // 2. Re-enable safety flags, replace excludes with multiple patterns, clear max-size.
+    let update2 = env.run(&[
+        "job",
+        "update",
+        "Toggle-Job",
+        "--exclude",
+        "*.tmp",
+        "--exclude",
+        "*.log",
+        "--clear-max-size",
+        "--max-delete-percent",
+        "33.5",
+        "--allow-unattended-deletes",
+        "--allow-non-atomic-overwrite",
+        "--json",
+    ]);
+    assert!(
+        update2.status.success(),
+        "update2 failed: {}",
+        String::from_utf8_lossy(&update2.stderr)
+    );
+    let u2: Value = serde_json::from_slice(&update2.stdout).unwrap();
+    let cfg2 = &u2["job"]["config"];
+    assert_eq!(
+        cfg2["filters"]["exclude_globs"],
+        serde_json::json!(["*.tmp", "*.log"])
+    );
+    assert_eq!(cfg2["filters"]["max_size"], Value::Null);
+    assert_eq!(cfg2["safety"]["max_delete_count"], Value::Null);
+    assert_eq!(cfg2["safety"]["max_delete_percent"], 33.5);
+    assert_eq!(cfg2["safety"]["allow_unattended_deletes"], true);
+    assert_eq!(cfg2["safety"]["allow_non_atomic_overwrite"], true);
+
+    // 3. Clear excludes explicitly.
+    let update3 = env.run(&["job", "update", "Toggle-Job", "--clear-excludes", "--json"]);
+    assert!(update3.status.success());
+    let u3: Value = serde_json::from_slice(&update3.stdout).unwrap();
+    assert_eq!(
+        u3["job"]["config"]["filters"]["exclude_globs"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn cli_job_update_rejects_immutable_endpoints_noop_and_invalid_configs() {
+    let env = CliTestEnv::new("update-invalid");
+    let left_uri = env.left_uri();
+    let right_uri = env.right_uri();
+    let created = create_rich_two_way_job(&env, "Guard-Job");
+    let job_id = created["job"]["job_id"].as_str().unwrap().to_owned();
+
+    // 1. Immutable endpoint flags (`--left` / `--right`) MUST be rejected.
+    assert!(
+        !env.run(&["job", "update", "Guard-Job", "--left", &right_uri])
+            .status
+            .success()
+    );
+    assert!(
+        !env.run(&["job", "update", "Guard-Job", "--right", &left_uri])
+            .status
+            .success()
+    );
+
+    // 2. No-op calls without any mutable update flag MUST be rejected.
+    let noop1 = env.run(&["job", "update", "Guard-Job"]);
+    assert!(!noop1.status.success());
+    assert!(String::from_utf8_lossy(&noop1.stderr).contains("no update flags provided"));
+    let noop2 = env.run(&["job", "update", "Guard-Job", "--json"]);
+    assert!(!noop2.status.success());
+    assert!(String::from_utf8_lossy(&noop2.stderr).contains("no update flags provided"));
+
+    // 3. Invalid config updates MUST fail without mutating persisted state.
+    assert!(
+        !env.run(&[
+            "job",
+            "update",
+            "Guard-Job",
+            "--min-size",
+            "500",
+            "--max-size",
+            "100",
+        ])
+        .status
+        .success()
+    );
+    assert!(
+        !env.run(&["job", "update", "Guard-Job", "--exclude", "[unclosed"])
+            .status
+            .success()
+    );
+    assert!(
+        !env.run(&["job", "update", "Guard-Job", "--max-delete-percent", "150"])
+            .status
+            .success()
+    );
+    assert!(
+        !env.run(&["job", "update", "Guard-Job", "--versioning", "trash:0d"])
+            .status
+            .success()
+    );
+
+    // 4. Nonexistent job fails cleanly without creating a lock file.
+    let missing = env.run(&["job", "update", "No-Such-Job", "--compare", "time-and-size"]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("job not found"));
+    let locks_dir = OsJobLock::locks_dir_for_db(&env.state_db).unwrap();
+    assert!(!locks_dir.join("No-Such-Job.lock").exists());
+
+    // Endpoints and config remain strictly unchanged after all rejected calls.
+    let final_show: Value =
+        serde_json::from_slice(&env.run(&["job", "show", &job_id, "--json"]).stdout).unwrap();
+    assert_eq!(
+        final_show["job"]["left_endpoint_json"],
+        created["job"]["left_endpoint_json"]
+    );
+    assert_eq!(
+        final_show["job"]["right_endpoint_json"],
+        created["job"]["right_endpoint_json"]
+    );
+    assert_eq!(final_show["job"]["config"], created["job"]["config"]);
+}
+
+#[test]
+fn cli_job_update_rename_and_reject_duplicate_or_empty_names() {
+    let env = CliTestEnv::new("update-rename");
+    let alpha_id = create_local_two_way_job(&env, "Job-Alpha");
+    let beta_id = create_local_two_way_job(&env, "Job-Beta");
+
+    // Duplicate name MUST be rejected and leave both jobs intact.
+    let dup = env.run(&["job", "update", "Job-Alpha", "--name", "Job-Beta"]);
+    assert!(
+        !dup.status.success(),
+        "renaming to an existing job name should fail"
+    );
+    let dup_err = String::from_utf8_lossy(&dup.stderr);
+    assert!(
+        dup_err.contains("already exists"),
+        "unexpected duplicate-name stderr: {dup_err}"
+    );
+
+    // Empty / whitespace-only name MUST be rejected.
+    let empty = env.run(&["job", "update", "Job-Alpha", "--name", "   "]);
+    assert!(!empty.status.success());
+
+    // Valid rename succeeds and preserves job_id.
+    let renamed = env.run(&[
+        "job",
+        "update",
+        "Job-Alpha",
+        "--name",
+        "Job-Gamma",
+        "--json",
+    ]);
+    assert!(
+        renamed.status.success(),
+        "rename failed: {}",
+        String::from_utf8_lossy(&renamed.stderr)
+    );
+    let renamed_json: Value = serde_json::from_slice(&renamed.stdout).unwrap();
+    assert_eq!(renamed_json["job"]["job_id"], alpha_id);
+    assert_eq!(renamed_json["job"]["name"], "Job-Gamma");
+
+    // Old name is no longer resolvable; new name and job_id both resolve to the renamed job.
+    let old_lookup = env.run(&["job", "show", "Job-Alpha"]);
+    assert!(!old_lookup.status.success());
+    let new_lookup: Value =
+        serde_json::from_slice(&env.run(&["job", "show", "Job-Gamma", "--json"]).stdout).unwrap();
+    assert_eq!(new_lookup["job"]["job_id"], alpha_id);
+
+    // Idempotent rename to its own current name succeeds cleanly.
+    let same_name = env.run(&["job", "update", &alpha_id, "--name", "Job-Gamma", "--json"]);
+    assert!(
+        same_name.status.success(),
+        "idempotent rename to own name failed: {}",
+        String::from_utf8_lossy(&same_name.stderr)
+    );
+
+    // Sibling job remains untouched.
+    let beta_show: Value =
+        serde_json::from_slice(&env.run(&["job", "show", &beta_id, "--json"]).stdout).unwrap();
+    assert_eq!(beta_show["job"]["name"], "Job-Beta");
+}
+
+#[test]
+fn cli_job_update_post_baseline_filter_protects_baseline_under_excluded_by_user_filter() {
+    let env = CliTestEnv::new("update-post-baseline-filter");
+    write_file(&env.left, "keep.txt", b"keep v1");
+    write_file(&env.left, "debug.log", b"important baseline log");
+
+    let job_id = create_local_two_way_job(&env, "Filter-Safety-Job");
+
+    // Initial sync establishes baseline for both `keep.txt` and `debug.log`.
+    let sync1 = env.run(&["sync", "Filter-Safety-Job", "--json"]);
+    assert!(
+        sync1.status.success(),
+        "initial sync failed: {}",
+        String::from_utf8_lossy(&sync1.stderr)
+    );
+    assert_eq!(fs::read(env.right.join("keep.txt")).unwrap(), b"keep v1");
+    assert_eq!(
+        fs::read(env.right.join("debug.log")).unwrap(),
+        b"important baseline log"
+    );
+
+    // Add `--exclude "*.log"` post-baseline.
+    let upd = env.run(&[
+        "job",
+        "update",
+        "Filter-Safety-Job",
+        "--exclude",
+        "*.log",
+        "--json",
+    ]);
+    assert!(
+        upd.status.success(),
+        "filter update failed: {}",
+        String::from_utf8_lossy(&upd.stderr)
+    );
+    let upd_json: Value = serde_json::from_slice(&upd.stdout).unwrap();
+    assert_eq!(upd_json["baseline_entries"], 2);
+    assert_eq!(
+        upd_json["job"]["config"]["filters"]["exclude_globs"],
+        serde_json::json!(["*.log"])
+    );
+
+    // Delete `debug.log` on Left, add a new excluded `new.log` on Left, and edit `keep.txt` on Left.
+    fs::remove_file(env.left.join("debug.log")).unwrap();
+    write_file(&env.left, "new.log", b"never sync me");
+    write_file(&env.left, "keep.txt", b"keep v2 updated");
+
+    // Plan with `--verbose --json` MUST classify `debug.log` and `new.log` as
+    // `excluded_by_user_filter` and plan ZERO deletes (only copying `keep.txt`).
+    let plan_out = env.run(&["plan", "Filter-Safety-Job", "--verbose", "--json"]);
+    assert!(
+        plan_out.status.success(),
+        "plan after filter update failed: {}",
+        String::from_utf8_lossy(&plan_out.stderr)
+    );
+    let plan_json: Value = serde_json::from_slice(&plan_out.stdout).unwrap();
+    assert_eq!(plan_json["summary"]["deletes"], 0);
+    assert_eq!(plan_json["summary"]["copies"], 1);
+    let decisions = plan_json["plan"]["decisions"].as_array().unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d["path"] == "debug.log" && d["reason"] == "excluded_by_user_filter"),
+        "expected debug.log decision to be excluded_by_user_filter, got: {decisions:?}"
+    );
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d["path"] == "new.log" && d["reason"] == "excluded_by_user_filter"),
+        "expected new.log decision to be excluded_by_user_filter, got: {decisions:?}"
+    );
+
+    // Execute sync: `keep.txt` updates on Right, `debug.log` on Right stays intact, `new.log` is skipped,
+    // and baseline row for `debug.log` remains preserved.
+    let sync2 = env.run(&["sync", "Filter-Safety-Job", "--json"]);
+    assert!(
+        sync2.status.success(),
+        "second sync failed: {}",
+        String::from_utf8_lossy(&sync2.stderr)
+    );
+    assert_eq!(
+        fs::read(env.right.join("keep.txt")).unwrap(),
+        b"keep v2 updated"
+    );
+    assert_eq!(
+        fs::read(env.right.join("debug.log")).unwrap(),
+        b"important baseline log"
+    );
+    assert!(!env.right.join("new.log").exists());
+
+    let store = StateStore::open(&env.state_db).unwrap();
+    assert_eq!(store.count_baseline_entries(&job_id).unwrap(), 2);
+}
+
+#[test]
+fn cli_job_update_mirror_mode_requires_confirmation_when_switching_into_mirror() {
+    let env = CliTestEnv::new("update-mirror-guard");
+    let job_id = create_local_two_way_job(&env, "Mode-Guard-Job");
+
+    // 1. Switching from `two-way` -> `mirror` without `--confirm-mirror-destructive` (non-TTY) MUST fail.
+    let denied_tw = env.run(&["job", "update", "Mode-Guard-Job", "--mode", "mirror"]);
+    assert!(
+        !denied_tw.status.success(),
+        "switching two-way -> mirror without confirmation must fail"
+    );
+    assert!(String::from_utf8_lossy(&denied_tw.stderr).contains("--confirm-mirror-destructive"));
+
+    let show_still_tw: Value =
+        serde_json::from_slice(&env.run(&["job", "show", &job_id, "--json"]).stdout).unwrap();
+    assert_eq!(show_still_tw["job"]["config"]["mode"], "two_way");
+
+    // 2. Switching `two-way` -> `update` requires no destructive confirmation.
+    let to_update = env.run(&["job", "update", "Mode-Guard-Job", "--mode", "update"]);
+    assert!(to_update.status.success());
+
+    // 3. Switching from `update` -> `mirror` without `--confirm-mirror-destructive` MUST also fail.
+    let denied_upd = env.run(&["job", "update", "Mode-Guard-Job", "--mode", "mirror"]);
+    assert!(
+        !denied_upd.status.success(),
+        "switching update -> mirror without confirmation must fail"
+    );
+    assert!(String::from_utf8_lossy(&denied_upd.stderr).contains("--confirm-mirror-destructive"));
+
+    // 4. Switching `update` -> `mirror` WITH `--confirm-mirror-destructive` succeeds.
+    let confirmed = env.run(&[
+        "job",
+        "update",
+        "Mode-Guard-Job",
+        "--mode",
+        "mirror",
+        "--confirm-mirror-destructive",
+        "--json",
+    ]);
+    assert!(
+        confirmed.status.success(),
+        "confirmed switch to mirror failed: {}",
+        String::from_utf8_lossy(&confirmed.stderr)
+    );
+    let confirmed_json: Value = serde_json::from_slice(&confirmed.stdout).unwrap();
+    assert_eq!(confirmed_json["job"]["config"]["mode"], "mirror");
+
+    // 5. Updating another field (or re-specifying `--mode mirror`) on an already-Mirror job
+    // does NOT require `--confirm-mirror-destructive`.
+    let already_mirror = env.run(&[
+        "job",
+        "update",
+        "Mode-Guard-Job",
+        "--mode",
+        "mirror",
+        "--exclude",
+        "*.tmp",
+        "--json",
+    ]);
+    assert!(
+        already_mirror.status.success(),
+        "updating already-mirror job should not re-require confirmation: {}",
+        String::from_utf8_lossy(&already_mirror.stderr)
+    );
+}
+
+#[test]
+fn cli_job_update_refuses_while_os_lock_or_sqlite_lease_is_held() {
+    let env = CliTestEnv::new("update-locks");
+    write_file(&env.left, "locked.txt", b"data");
+    let job_id = create_local_two_way_job(&env, "Update-Locked-Job");
+    assert!(env.run(&["sync", "Update-Locked-Job"]).status.success());
+
+    let locks_dir = OsJobLock::locks_dir_for_db(&env.state_db).unwrap();
+    let lock_path = locks_dir.join(format!("{job_id}.lock"));
+
+    // 1. Active Layer-1 OS exclusive lock held -> MUST fail with `already running`.
+    {
+        let _held_os_lock = OsJobLock::acquire(&locks_dir, &job_id).unwrap();
+        let blocked = env.run(&[
+            "job",
+            "update",
+            "Update-Locked-Job",
+            "--conflict",
+            "prefer-left",
+        ]);
+        assert!(
+            !blocked.status.success(),
+            "job update must fail while OS exclusive lock is held"
+        );
+        let stderr = String::from_utf8_lossy(&blocked.stderr);
+        assert!(
+            stderr.contains("already running"),
+            "unexpected stderr for OS lock contention: {stderr}"
+        );
+        assert!(lock_path.exists());
+    }
+
+    // 2. Active Layer-2 SQLite lease held (without OS lock) -> MUST fail with `locked by owner`.
+    let lease = {
+        let mut store = StateStore::open(&env.state_db).unwrap();
+        store
+            .acquire_lease(&job_id, "active-host:9999:lease-uuid", 30_000, 5_000)
+            .unwrap()
+    };
+    {
+        let blocked = env.run(&[
+            "job",
+            "update",
+            "Update-Locked-Job",
+            "--conflict",
+            "prefer-left",
+        ]);
+        assert!(
+            !blocked.status.success(),
+            "job update must fail while active SQLite lease is held"
+        );
+        let stderr = String::from_utf8_lossy(&blocked.stderr);
+        assert!(
+            stderr.contains("locked by owner"),
+            "unexpected stderr for active SQLite lease: {stderr}"
+        );
+        let store = StateStore::open(&env.state_db).unwrap();
+        assert_eq!(
+            store
+                .get_job(&job_id)
+                .unwrap()
+                .unwrap()
+                .config
+                .conflict_policy,
+            sumsync_model::ConflictPolicy::MarkForReview
+        );
+    }
+
+    // 3. Release SQLite lease -> update now succeeds cleanly and keeps lock file intact.
+    {
+        let mut store = StateStore::open(&env.state_db).unwrap();
+        store.release_lease(&lease).unwrap();
+    }
+    let updated = env.run(&[
+        "job",
+        "update",
+        "Update-Locked-Job",
+        "--conflict",
+        "prefer-left",
+        "--json",
+    ]);
+    assert!(
+        updated.status.success(),
+        "job update after releasing locks failed: {}",
+        String::from_utf8_lossy(&updated.stderr)
+    );
+    let updated_json: Value = serde_json::from_slice(&updated.stdout).unwrap();
+    assert_eq!(
+        updated_json["job"]["config"]["conflict_policy"],
+        "prefer_left"
+    );
+    assert!(lock_path.exists());
+}

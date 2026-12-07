@@ -46,6 +46,8 @@ pub enum JobCommand {
     List(JobListArgs),
     /// Show detailed configuration and status for a single job.
     Show(JobShowArgs),
+    /// Update a configured sync job's name, filters, or policies (endpoints remain immutable).
+    Update(JobUpdateArgs),
     /// Delete a configured sync job and its SQLite metadata without touching endpoint files.
     Delete(JobDeleteArgs),
 }
@@ -155,6 +157,152 @@ pub struct JobShowArgs {
     /// Emit machine-readable JSON output.
     #[arg(long)]
     pub json: bool,
+}
+
+/// Arguments for `sumsync job update`.
+#[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct JobUpdateArgs {
+    /// Job name or job ID.
+    pub job: String,
+
+    /// Rename the job to a new unique human-readable name.
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+
+    /// Synchronization mode (`two-way`, `mirror`, `update`).
+    #[arg(long, value_enum)]
+    pub mode: Option<ModeArg>,
+
+    /// File comparison strategy.
+    #[arg(long, value_enum)]
+    pub compare: Option<CompareArg>,
+
+    /// Conflict resolution strategy.
+    #[arg(long, value_enum)]
+    pub conflict: Option<ConflictArg>,
+
+    /// Symbolic link handling strategy.
+    #[arg(long, value_enum)]
+    pub symlink: Option<SymlinkArg>,
+
+    /// Post-copy content verification strategy.
+    #[arg(long, value_enum)]
+    pub verify: Option<VerifyArg>,
+
+    /// Replace include glob patterns (repeatable). Conflicts with `--clear-includes`.
+    #[arg(
+        long = "include",
+        value_name = "GLOB",
+        action = clap::ArgAction::Append,
+        conflicts_with = "clear_includes"
+    )]
+    pub includes: Option<Vec<String>>,
+
+    /// Clear all include glob patterns.
+    #[arg(long, conflicts_with = "includes")]
+    pub clear_includes: bool,
+
+    /// Replace exclude glob patterns (repeatable). Conflicts with `--clear-excludes`.
+    #[arg(
+        long = "exclude",
+        value_name = "GLOB",
+        action = clap::ArgAction::Append,
+        conflicts_with = "clear_excludes"
+    )]
+    pub excludes: Option<Vec<String>>,
+
+    /// Clear all exclude glob patterns.
+    #[arg(long, conflicts_with = "excludes")]
+    pub clear_excludes: bool,
+
+    /// Minimum file size in bytes. Conflicts with `--clear-min-size`.
+    #[arg(long, value_name = "BYTES", conflicts_with = "clear_min_size")]
+    pub min_size: Option<u64>,
+
+    /// Clear the minimum file size filter.
+    #[arg(long, conflicts_with = "min_size")]
+    pub clear_min_size: bool,
+
+    /// Maximum file size in bytes. Conflicts with `--clear-max-size`.
+    #[arg(long, value_name = "BYTES", conflicts_with = "clear_max_size")]
+    pub max_size: Option<u64>,
+
+    /// Clear the maximum file size filter.
+    #[arg(long, conflicts_with = "max_size")]
+    pub clear_max_size: bool,
+
+    /// Backup versioning policy (`trash:<N>d`, `trash:<folder>:<N>d`, `permanent`, `recycle-bin`).
+    #[arg(long, value_name = "SPEC")]
+    pub versioning: Option<String>,
+
+    /// Maximum delete count allowed per run without override.
+    #[arg(long, value_name = "COUNT")]
+    pub max_delete_count: Option<usize>,
+
+    /// Maximum percentage of baseline deleted per run without override.
+    #[arg(long, value_name = "PERCENT")]
+    pub max_delete_percent: Option<f32>,
+
+    /// Disable count and percentage delete circuit breakers for this job.
+    #[arg(long, conflicts_with_all = ["max_delete_count", "max_delete_percent"])]
+    pub no_delete_limits: bool,
+
+    /// Allow deletions during `--non-interactive` / unattended runs.
+    #[arg(long, conflicts_with = "no_allow_unattended_deletes")]
+    pub allow_unattended_deletes: bool,
+
+    /// Disallow deletions during `--non-interactive` / unattended runs.
+    #[arg(long, conflicts_with = "allow_unattended_deletes")]
+    pub no_allow_unattended_deletes: bool,
+
+    /// Allow overwriting existing files on non-atomic endpoints without versioning.
+    #[arg(long, conflicts_with = "no_allow_non_atomic_overwrite")]
+    pub allow_non_atomic_overwrite: bool,
+
+    /// Disallow overwriting existing files on non-atomic endpoints without versioning.
+    #[arg(long, conflicts_with = "allow_non_atomic_overwrite")]
+    pub no_allow_non_atomic_overwrite: bool,
+
+    /// Explicitly confirm switching to destructive `Mirror` mode (required in scripts/non-interactive mode).
+    #[arg(long)]
+    pub confirm_mirror_destructive: bool,
+
+    /// Never prompt for interactive confirmation (fails closed when confirmation is required).
+    #[arg(long)]
+    pub non_interactive: bool,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+impl JobUpdateArgs {
+    /// Returns `true` if at least one mutable field update flag was explicitly supplied.
+    pub const fn has_updates(&self) -> bool {
+        self.name.is_some()
+            || self.mode.is_some()
+            || self.compare.is_some()
+            || self.conflict.is_some()
+            || self.symlink.is_some()
+            || self.verify.is_some()
+            || self.includes.is_some()
+            || self.clear_includes
+            || self.excludes.is_some()
+            || self.clear_excludes
+            || self.min_size.is_some()
+            || self.clear_min_size
+            || self.max_size.is_some()
+            || self.clear_max_size
+            || self.versioning.is_some()
+            || self.max_delete_count.is_some()
+            || self.max_delete_percent.is_some()
+            || self.no_delete_limits
+            || self.allow_unattended_deletes
+            || self.no_allow_unattended_deletes
+            || self.allow_non_atomic_overwrite
+            || self.no_allow_non_atomic_overwrite
+    }
 }
 
 /// Arguments for `sumsync job delete`.
@@ -487,5 +635,159 @@ mod tests {
                 retention_days: 14,
             }
         );
+    }
+
+    #[test]
+    fn parses_job_update_args_and_detects_noop() {
+        let parsed = Cli::try_parse_from([
+            "sumsync",
+            "job",
+            "update",
+            "Home-Backup",
+            "--include",
+            "*.rs",
+            "--include",
+            "*.md",
+            "--clear-excludes",
+            "--min-size",
+            "128",
+            "--clear-max-size",
+            "--allow-unattended-deletes",
+            "--no-allow-non-atomic-overwrite",
+        ])
+        .unwrap();
+
+        let Command::Job {
+            action: JobCommand::Update(args),
+        } = parsed.command
+        else {
+            panic!("expected job update command");
+        };
+        assert!(args.has_updates());
+        assert_eq!(args.job, "Home-Backup");
+        assert_eq!(
+            args.includes,
+            Some(vec!["*.rs".to_owned(), "*.md".to_owned()])
+        );
+        assert!(args.clear_excludes);
+        assert_eq!(args.excludes, None);
+        assert_eq!(args.min_size, Some(128));
+        assert!(args.clear_max_size);
+        assert!(args.allow_unattended_deletes);
+        assert!(args.no_allow_non_atomic_overwrite);
+
+        // No mutable flags -> `has_updates()` is false even with `--json` / `--confirm-mirror-destructive`.
+        let noop = Cli::try_parse_from([
+            "sumsync",
+            "job",
+            "update",
+            "Home-Backup",
+            "--json",
+            "--non-interactive",
+            "--confirm-mirror-destructive",
+        ])
+        .unwrap();
+        let Command::Job {
+            action: JobCommand::Update(noop_args),
+        } = noop.command
+        else {
+            panic!("expected job update command");
+        };
+        assert!(!noop_args.has_updates());
+        assert_eq!(noop_args.includes, None);
+        assert_eq!(noop_args.excludes, None);
+    }
+
+    #[test]
+    fn job_update_rejects_immutable_endpoints_and_conflicting_flags() {
+        // Immutable endpoints (`--left` / `--right`) MUST be rejected by clap.
+        assert!(
+            Cli::try_parse_from(["sumsync", "job", "update", "Home", "--left", "local:///a"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["sumsync", "job", "update", "Home", "--right", "local:///b"])
+                .is_err()
+        );
+
+        // Mutually exclusive flag pairs MUST be rejected by clap.
+        let conflicting_cases: &[&[&str]] = &[
+            &[
+                "sumsync",
+                "job",
+                "update",
+                "Home",
+                "--include",
+                "*.rs",
+                "--clear-includes",
+            ],
+            &[
+                "sumsync",
+                "job",
+                "update",
+                "Home",
+                "--exclude",
+                "*.tmp",
+                "--clear-excludes",
+            ],
+            &[
+                "sumsync",
+                "job",
+                "update",
+                "Home",
+                "--min-size",
+                "10",
+                "--clear-min-size",
+            ],
+            &[
+                "sumsync",
+                "job",
+                "update",
+                "Home",
+                "--max-size",
+                "10",
+                "--clear-max-size",
+            ],
+            &[
+                "sumsync",
+                "job",
+                "update",
+                "Home",
+                "--no-delete-limits",
+                "--max-delete-count",
+                "10",
+            ],
+            &[
+                "sumsync",
+                "job",
+                "update",
+                "Home",
+                "--no-delete-limits",
+                "--max-delete-percent",
+                "25",
+            ],
+            &[
+                "sumsync",
+                "job",
+                "update",
+                "Home",
+                "--allow-unattended-deletes",
+                "--no-allow-unattended-deletes",
+            ],
+            &[
+                "sumsync",
+                "job",
+                "update",
+                "Home",
+                "--allow-non-atomic-overwrite",
+                "--no-allow-non-atomic-overwrite",
+            ],
+        ];
+        for bad_args in conflicting_cases {
+            assert!(
+                Cli::try_parse_from(*bad_args).is_err(),
+                "expected conflict error for {bad_args:?}"
+            );
+        }
     }
 }
