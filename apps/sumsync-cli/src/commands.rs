@@ -6,7 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use sumsync_engine::PlanOptions;
-use sumsync_model::{FilterRules, JobConfig, JournalStatus, SafetyPolicy, SyncMode};
+use sumsync_model::{
+    FilterRules, JobConfig, JournalStatus, SafetyPolicy, SyncMode, VersioningPolicy,
+};
 use sumsync_runner::{
     EndpointConfig, EventEmitter, OsJobLock, RunnerError, SyncOptions, plan_job, resolve_job,
     sync_job,
@@ -18,7 +20,7 @@ use uuid::Uuid;
 
 use crate::cli::{
     AuditArgs, Command, JobCommand, JobCreateArgs, JobDeleteArgs, JobListArgs, JobShowArgs,
-    PlanArgs, SyncArgs, parse_versioning_spec,
+    JobUpdateArgs, PlanArgs, SyncArgs, parse_versioning_spec,
 };
 use crate::format::{
     AuditJournalRow, AuditReport, JobDeleteReport, JobShowReport, PlanReport, endpoint_uri_display,
@@ -74,6 +76,7 @@ pub async fn dispatch(
             JobCommand::Create(args) => cmd_job_create(state_db_path, args),
             JobCommand::List(args) => cmd_job_list(state_db_path, &args),
             JobCommand::Show(args) => cmd_job_show(state_db_path, &args),
+            JobCommand::Update(args) => cmd_job_update(state_db_path, args, &cancel).await,
             JobCommand::Delete(args) => cmd_job_delete(state_db_path, &args, &cancel).await,
         },
         Command::Plan(args) => cmd_plan(state_db_path, args, cancel).await,
@@ -225,6 +228,251 @@ fn cmd_job_show(state_db_path: &Path, args: &JobShowArgs) -> Result<String, CliE
     }
 }
 
+fn apply_job_update_patch(
+    current: &JobConfig,
+    args: &JobUpdateArgs,
+    parsed_versioning: Option<VersioningPolicy>,
+) -> JobConfig {
+    let mut config = current.clone();
+
+    if let Some(mode) = args.mode {
+        config.mode = mode.into();
+    }
+    if let Some(compare) = args.compare {
+        config.compare_method = compare.into();
+    }
+    if let Some(conflict) = args.conflict {
+        config.conflict_policy = conflict.into();
+    }
+    if let Some(symlink) = args.symlink {
+        config.symlink_policy = symlink.into();
+    }
+    if let Some(verify) = args.verify {
+        config.verify_policy = verify.into();
+    }
+    if let Some(versioning) = parsed_versioning {
+        config.versioning = versioning;
+    }
+
+    if args.no_delete_limits {
+        config.safety.max_delete_count = None;
+        config.safety.max_delete_percent = None;
+    } else {
+        if let Some(cnt) = args.max_delete_count {
+            config.safety.max_delete_count = Some(cnt);
+        }
+        if let Some(pct) = args.max_delete_percent {
+            config.safety.max_delete_percent = Some(pct);
+        }
+    }
+    if args.allow_unattended_deletes {
+        config.safety.allow_unattended_deletes = true;
+    } else if args.no_allow_unattended_deletes {
+        config.safety.allow_unattended_deletes = false;
+    }
+    if args.allow_non_atomic_overwrite {
+        config.safety.allow_non_atomic_overwrite = true;
+    } else if args.no_allow_non_atomic_overwrite {
+        config.safety.allow_non_atomic_overwrite = false;
+    }
+
+    if args.clear_includes {
+        config.filters.include_globs.clear();
+    } else if let Some(ref includes) = args.includes {
+        config.filters.include_globs.clone_from(includes);
+    }
+    if args.clear_excludes {
+        config.filters.exclude_globs.clear();
+    } else if let Some(ref excludes) = args.excludes {
+        config.filters.exclude_globs.clone_from(excludes);
+    }
+    if args.clear_min_size {
+        config.filters.min_size = None;
+    } else if let Some(min) = args.min_size {
+        config.filters.min_size = Some(min);
+    }
+    if args.clear_max_size {
+        config.filters.max_size = None;
+    } else if let Some(max) = args.max_size {
+        config.filters.max_size = Some(max);
+    }
+
+    config
+}
+
+fn non_tty_mirror_update_confirmation_error() -> CliError {
+    CliError::MirrorConfirmationRequired(
+        "Mirror mode deletes extraneous files on the Right endpoint that do not exist on Left. Pass --confirm-mirror-destructive to confirm in non-interactive or scripted usage."
+            .to_owned(),
+    )
+}
+
+fn write_mirror_update_prompt(writer: &mut impl Write, job_name: &str) -> io::Result<()> {
+    writeln!(
+        writer,
+        "WARNING: Switching job '{job_name}' to Mirror mode is destructive and will DELETE extraneous files on the Right endpoint that do not exist on Left."
+    )?;
+    write!(
+        writer,
+        "Type 'yes' to confirm switching job '{job_name}' to Mirror mode: "
+    )?;
+    writer.flush()
+}
+
+fn evaluate_mirror_update_confirmation_line(line: &str) -> Result<(), CliError> {
+    if line.trim().eq_ignore_ascii_case("yes") {
+        Ok(())
+    } else {
+        Err(CliError::MirrorConfirmationRequired(
+            "Mirror mode switch cancelled by user.".to_owned(),
+        ))
+    }
+}
+
+async fn confirm_mirror_update_interactively(
+    job_name: &str,
+    non_interactive: bool,
+    cancel: &CancellationToken,
+) -> Result<(), CliError> {
+    if non_interactive || !io::stdin().is_terminal() {
+        return Err(non_tty_mirror_update_confirmation_error());
+    }
+    if cancel.is_cancelled() {
+        return Err(CliError::Cancelled);
+    }
+
+    {
+        let mut stderr = io::stderr().lock();
+        write_mirror_update_prompt(&mut stderr, job_name)?;
+    }
+
+    // Use a detached OS thread rather than `tokio::task::spawn_blocking` so runtime shutdown on
+    // Ctrl-C / SIGTERM does not hang waiting for a blocked stdin read while holding `OsJobLock`.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        let res = io::stdin().lock().read_line(&mut line).map(|_| line);
+        let _ = tx.send(res);
+    });
+
+    let line = wait_for_confirmation_line(rx, cancel, || {
+        CliError::MirrorConfirmationRequired("Mirror mode switch cancelled by user.".to_owned())
+    })
+    .await?;
+    evaluate_mirror_update_confirmation_line(&line)
+}
+
+async fn cmd_job_update(
+    state_db_path: &Path,
+    args: JobUpdateArgs,
+    cancel: &CancellationToken,
+) -> Result<String, CliError> {
+    if cancel.is_cancelled() {
+        return Err(CliError::Cancelled);
+    }
+    if !args.has_updates() {
+        return Err(CliError::Usage(
+            "no update flags provided; specify at least one mutable field to update (run `sumsync job update --help` for options)"
+                .to_owned(),
+        ));
+    }
+
+    if let Some(ref new_name) = args.name {
+        if new_name.trim().is_empty() {
+            return Err(CliError::Usage("job name must not be empty".to_owned()));
+        }
+    }
+
+    let parsed_versioning = args
+        .versioning
+        .as_deref()
+        .map(|spec| parse_versioning_spec(spec).map_err(CliError::Usage))
+        .transpose()?;
+
+    let mut store = StateStore::open(state_db_path)?;
+    let resolved = resolve_job(&store, &args.job)?;
+
+    // Layer 1: acquire the job's OS exclusive lock BEFORE checking leases, prompting, or writing.
+    let os_lock = OsJobLock::acquire_for_store(&store, &resolved.job_id)?;
+
+    // Re-read the job under the OS lock in case a concurrent delete or update just finished.
+    let Some(job) = store.get_job(&resolved.job_id)? else {
+        if let Some(lock) = os_lock {
+            let _ = lock.unlock_and_remove();
+        }
+        return Err(RunnerError::JobNotFound(args.job).into());
+    };
+
+    // Layer 2: reject immediately if an active SQLite lease is held.
+    if let Some(owner_id) = store
+        .get_job_lock(&job.job_id)?
+        .and_then(|record| record.owner_id)
+    {
+        return Err(StateError::JobLocked {
+            job_id: job.job_id,
+            owner_id,
+        }
+        .into());
+    }
+
+    let new_name = args.name.clone().unwrap_or_else(|| job.name.clone());
+    let updated_config = apply_job_update_patch(&job.config, &args, parsed_versioning);
+
+    // Validate updated policies and unique job name BEFORE prompting interactively.
+    let _ = updated_config.validate().map_err(RunnerError::from)?;
+    if new_name != job.name && store.get_job_by_name(&new_name)?.is_some() {
+        return Err(StateError::JobAlreadyExists(new_name).into());
+    }
+
+    let switching_to_mirror =
+        job.config.mode != SyncMode::Mirror && updated_config.mode == SyncMode::Mirror;
+    if switching_to_mirror && !args.confirm_mirror_destructive {
+        confirm_mirror_update_interactively(&job.name, args.non_interactive, cancel).await?;
+    }
+
+    if cancel.is_cancelled() {
+        return Err(CliError::Cancelled);
+    }
+
+    // Endpoints remain strictly immutable; pass persisted endpoint JSON verbatim.
+    let updated = store.update_job(
+        &job.job_id,
+        &new_name,
+        &updated_config,
+        &job.left_endpoint_json,
+        &job.right_endpoint_json,
+        current_unix_ms(),
+    )?;
+
+    let baseline_entries = store.count_baseline_entries(&updated.job_id)?;
+    let latest_run = store
+        .list_sync_runs(&updated.job_id, Some(1))?
+        .into_iter()
+        .next();
+
+    // Release OS lock handle without unlinking the lock file.
+    drop(os_lock);
+
+    let report = JobShowReport {
+        left_uri: endpoint_uri_display(&updated.left_endpoint_json),
+        right_uri: endpoint_uri_display(&updated.right_endpoint_json),
+        baseline_entries,
+        latest_run,
+        job: updated,
+    };
+
+    if args.json {
+        Ok(format!("{}\n", serde_json::to_string_pretty(&report)?))
+    } else {
+        Ok(format!(
+            "Updated sync job '{}' (id={}).\n{}",
+            report.job.name,
+            report.job.job_id,
+            format_job_show(&report)
+        ))
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct RecoveryJournalSummary {
     in_progress: usize,
@@ -339,6 +587,7 @@ fn evaluate_delete_confirmation_line(line: &str) -> Result<(), CliError> {
 async fn wait_for_confirmation_line(
     rx: tokio::sync::oneshot::Receiver<io::Result<String>>,
     cancel: &CancellationToken,
+    on_closed: impl FnOnce() -> CliError,
 ) -> Result<String, CliError> {
     tokio::select! {
         biased;
@@ -346,9 +595,7 @@ async fn wait_for_confirmation_line(
         res = rx => match res {
             Ok(Ok(line)) => Ok(line),
             Ok(Err(err)) => Err(CliError::Io(err)),
-            Err(_) => Err(CliError::DeleteConfirmationRequired(
-                "Job deletion cancelled by user.".to_owned(),
-            )),
+            Err(_) => Err(on_closed()),
         },
     }
 }
@@ -378,7 +625,10 @@ async fn confirm_job_delete_interactively(
         let _ = tx.send(res);
     });
 
-    let line = wait_for_confirmation_line(rx, cancel).await?;
+    let line = wait_for_confirmation_line(rx, cancel, || {
+        CliError::DeleteConfirmationRequired("Job deletion cancelled by user.".to_owned())
+    })
+    .await?;
     evaluate_delete_confirmation_line(&line)
 }
 
@@ -667,8 +917,9 @@ mod tests {
 
     use super::{
         CliError, DeletePromptContext, RecoveryJournalSummary, evaluate_delete_confirmation_line,
-        format_recovery_guard_error, non_tty_delete_confirmation_error, wait_for_confirmation_line,
-        write_delete_prompt,
+        evaluate_mirror_update_confirmation_line, format_recovery_guard_error,
+        non_tty_delete_confirmation_error, non_tty_mirror_update_confirmation_error,
+        wait_for_confirmation_line, write_delete_prompt, write_mirror_update_prompt,
     };
 
     #[test]
@@ -740,8 +991,37 @@ mod tests {
             trigger.cancel();
         });
 
-        let err = wait_for_confirmation_line(rx, &cancel).await.unwrap_err();
+        let err = wait_for_confirmation_line(rx, &cancel, || {
+            CliError::DeleteConfirmationRequired("Job deletion cancelled by user.".to_owned())
+        })
+        .await
+        .unwrap_err();
         assert!(matches!(err, CliError::Cancelled));
+    }
+
+    #[test]
+    fn mirror_update_confirmation_prompt_and_validation() {
+        let err = non_tty_mirror_update_confirmation_error();
+        assert!(matches!(err, CliError::MirrorConfirmationRequired(_)));
+        assert!(err.to_string().contains("--confirm-mirror-destructive"));
+
+        let mut output = Vec::new();
+        write_mirror_update_prompt(&mut output, "Home-Backup").unwrap();
+        let prompt = String::from_utf8(output).unwrap();
+        assert!(prompt.contains("Home-Backup"));
+        assert!(prompt.contains("Mirror mode"));
+        assert!(prompt.contains("DELETE"));
+
+        evaluate_mirror_update_confirmation_line("yes\n").unwrap();
+        evaluate_mirror_update_confirmation_line("YES\r\n").unwrap();
+        assert!(matches!(
+            evaluate_mirror_update_confirmation_line("no\n"),
+            Err(CliError::MirrorConfirmationRequired(_))
+        ));
+        assert!(matches!(
+            evaluate_mirror_update_confirmation_line(""),
+            Err(CliError::MirrorConfirmationRequired(_))
+        ));
     }
 
     #[test]

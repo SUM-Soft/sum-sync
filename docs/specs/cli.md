@@ -8,7 +8,7 @@
 ## 11. CLI Surface (`sumsync-cli`)
 
 ```bash
-# Create, list, inspect, and safely delete local sync jobs
+# Create, list, inspect, update, and safely delete local sync jobs
 # (Mirror requires explicit --confirm-mirror-destructive in scripts)
 sumsync job create "Home-Backup" \
   --mode two-way \
@@ -18,6 +18,7 @@ sumsync job create "Home-Backup" \
   --versioning trash:30d
 sumsync job list
 sumsync job show "Home-Backup"
+sumsync job update "Home-Backup" --exclude "**/node_modules/**" --exclude "**/*.tmp" --max-delete-count 100
 sumsync job delete "Home-Backup" [--yes] [--force] [--json]
 
 # Dry-run diff preview (default safe workflow; supports --json)
@@ -60,4 +61,29 @@ sumsync job delete <job> [--yes] [--force] [--json]
   - Fails closed when stdin is not a TTY and `--yes` is omitted (never bypassed by `--force`).
   - Interrupt signals (`SIGINT`/`SIGTERM`) cancel the interactive prompt cooperatively, releasing the OS lock cleanly without deleting the job or unlinking the lock file.
 - **Structured Output (`--json`):** Emits a `JobDeleteReport` JSON object containing `job_id`, `job_name`, `deleted`, `endpoint_files_touched` (`false`), `baseline_entries_removed`, `sync_runs_removed`, `discarded_recovery_entries`, `forced`, and `lock_file_removed`.
+
+### 11.2 Safe Job Updates (`sumsync job update`)
+
+```bash
+sumsync job update <job> [options] [--json]
+```
+
+- **Target Resolution & Patch Semantics:**
+  - Resolves `<job>` by unique job name first, then by `job_id` (consistent with `job show`, `job delete`, `plan`, and `sync`). Fails with `JobNotFound` without creating a lock file if no matching job exists.
+  - Applies **patch semantics**: only explicitly provided flags are updated; all unspecified policy, safety, and filter fields retain their persisted values.
+  - Rejects no-op invocations where no mutable update flag is supplied before opening the state store or acquiring locks.
+- **Allowed Mutable Fields:**
+  - **Rename:** `--name <new-name>` (non-empty; unique-name validation enforced).
+  - **Sync Policies:** `--mode <two-way|mirror|update>`, `--compare <hash-if-available|time-and-size|content-hash-always>`, `--conflict <mark-for-review|keep-both-rename|prefer-left|prefer-right|prefer-newer-mtime>`, `--symlink <skip|follow|preserve-if-supported>`, `--verify <stream-hash|verify-read-back|size-only>`, `--versioning <trash:<N>d|trash:<folder>:<N>d|permanent|recycle-bin>`.
+  - **Safety Policy:** `--max-delete-count <COUNT>`, `--max-delete-percent <PERCENT>`, `--no-delete-limits` (conflicts with `--max-delete-count` / `--max-delete-percent`), `--allow-unattended-deletes` / `--no-allow-unattended-deletes`, and `--allow-non-atomic-overwrite` / `--no-allow-non-atomic-overwrite`.
+  - **Filter Rules:** `--include <GLOB>` (repeatable; replaces current include list) / `--clear-includes`, `--exclude <GLOB>` (repeatable; replaces current exclude list) / `--clear-excludes`, `--min-size <BYTES>` / `--clear-min-size`, and `--max-size <BYTES>` / `--clear-max-size`. Updating filters post-baseline preserves existing `baseline_entries`; excluded entries remain protected under `ExcludedByUserFilter` (`docs/SPEC.md` §13).
+- **Safety Guards:**
+  - **Immutable Endpoints:** `--left` and `--right` endpoints MUST NOT be accepted or modified by `sumsync job update`. Changing endpoint roots while retaining `baseline_entries` / `endpoint_cursors` would corrupt 3-way diff semantics; users must create a new job instead.
+  - **Mutual Exclusion:**
+    1. Acquires the Layer-1 kernel-enforced OS exclusive lock (`<canonical_db_dir>/locks/<job_id>.lock`) **before** checking active leases, prompting, or updating. Fails immediately with `RunnerError::JobAlreadyRunning` if another process holds the OS lock.
+    2. Re-reads the job row under the OS lock and checks `job_locks.owner_id`: fails cleanly with `StateError::JobLocked` if an active SQLite lease is held (also enforced atomically inside `StateStore::update_job`).
+    3. Releases the OS lock handle on completion without unlinking the lock file (unless the job row was confirmed absent under the lock).
+  - **Pre-Write Validation:** Validates `--versioning`, non-empty `--name`, duplicate target name, and `JobConfig::validate()` (glob compilation, size range `min_size <= max_size`, delete percentage `0.0..=100.0`, versioning folder/retention) **before** prompting or persisting.
+  - **Destructive Mode Confirmation:** Switching `--mode` from `two-way` or `update` to `mirror` MUST enforce the same confirmation guard as `sumsync job create`: pass `--confirm-mirror-destructive` in non-interactive/scripted usage (or when `--non-interactive` is set, which fails closed without prompting), or confirm interactively on a TTY (`yes`, cooperatively cancellable via `SIGINT`/`SIGTERM`). Updates on a job already in `mirror` mode do not re-prompt.
+- **Structured Output (`--json`):** Emits the updated `JobShowReport` JSON object (same schema as `sumsync job create --json` and `sumsync job show --json`), reflecting the persisted `JobRecord`, endpoint URIs, `baseline_entries`, and `latest_run`.
 
