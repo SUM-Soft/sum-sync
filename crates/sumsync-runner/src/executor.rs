@@ -17,12 +17,13 @@ use sumsync_model::{
 };
 use sumsync_state::{
     BaselineMutation, DEFAULT_LEASE_TTL_MS, EndpointCursor, JobLease, JobRecord, NewAuditEvent,
-    NewJournalEntry, RunStatus, StateError, StateStore, SyncRun, SyncRunCounters,
+    NewJournalEntry, RetentionPolicy, RunStatus, StateError, StateStore, SyncRun, SyncRunCounters,
 };
 use sumsync_storage::{
-    BoxAsyncRead, CheckpointCallback, PreCommitHook, StorageEndpoint, StorageError, case_file_name,
-    job_prefix,
+    BoxAsyncRead, CheckpointCallback, ContentHasher, PreCommitHook, StorageEndpoint, StorageError,
+    case_file_name, job_prefix,
 };
+use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -30,7 +31,7 @@ use uuid::Uuid;
 use crate::endpoint_config::EndpointConfig;
 use crate::error::RunnerError;
 use crate::events::EventEmitter;
-use crate::lock::{FencedJobLock, current_unix_ms};
+use crate::lock::{FencedJobLock, LeaseMonitor, current_unix_ms};
 use crate::planner::{PlanOutcome, plan_endpoints};
 use crate::stream::{HashingProgressStream, StreamHashState};
 use crate::versioning::{ActiveVersioning, move_to_version_folder, prune_local_version_root};
@@ -53,6 +54,8 @@ pub struct SyncOptions {
     pub locks_dir_override: Option<PathBuf>,
     /// SQLite lease TTL in milliseconds (defaults to [`DEFAULT_LEASE_TTL_MS`]).
     pub lease_ttl_ms: i64,
+    /// Post-run history retention policy for completed runs (default: 90 days / 200 runs).
+    pub history_retention: RetentionPolicy,
     /// Optional deterministic timestamp override (Unix epoch ms) for tests.
     pub now_ms_override: Option<i64>,
     /// Cooperative cancellation token (e.g. wired to `SIGINT`/`SIGTERM`).
@@ -70,6 +73,7 @@ impl Default for SyncOptions {
             verbose_decisions: false,
             locks_dir_override: None,
             lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
+            history_retention: RetentionPolicy::default(),
             now_ms_override: None,
             cancel: CancellationToken::new(),
             emitter: EventEmitter::noop(),
@@ -105,6 +109,8 @@ pub struct SyncOutcome {
     pub actions_skipped_concurrent: usize,
     pub actions_failed: usize,
     pub versions_pruned: usize,
+    #[serde(default)]
+    pub history_runs_pruned: usize,
 }
 
 /// Looks up a job by `name` first, then by `job_id`.
@@ -219,11 +225,11 @@ async fn sync_endpoints_inner(
         &options.cancel,
         &options.emitter,
     )?;
-    let lease = fenced_lock.lease().clone();
+    let monitor = fenced_lock.monitor();
 
     let exec_result = run_under_lease(
         &store,
-        &lease,
+        &monitor,
         job,
         left,
         right,
@@ -236,6 +242,7 @@ async fn sync_endpoints_inner(
     // Always release Layer-2 SQLite lease before dropping Layer-1 OS lock.
     let (recorded_lease_loss, release_res) = fenced_lock.release(&store).await;
     if let Some((job_id, fencing_token)) = recorded_lease_loss {
+        monitor.mark_lost(job_id.clone(), fencing_token, &options.emitter);
         return Err(RunnerError::LeaseLost {
             job_id,
             fencing_token,
@@ -247,18 +254,14 @@ async fn sync_endpoints_inner(
         (Err(RunnerError::Cancelled), Err(err @ RunnerError::LeaseLost { .. })) => Err(err),
         (Err(exec_err), _) => Err(exec_err),
     };
-    // Emit `ExecutionEvent::LeaseLost` when detected synchronously by a fenced SQLite write
-    // or lease release before the background heartbeat fired (heartbeat already emitted when
-    // `recorded_lease_loss` is `Some`).
+    // Ensure `ExecutionEvent::LeaseLost` is emitted exactly once and `CancellationToken` is
+    // self-fenced when detected synchronously by a fenced SQLite write or lease release.
     if let Err(RunnerError::LeaseLost {
         ref job_id,
         fencing_token,
     }) = final_res
     {
-        options.emitter.emit(ExecutionEvent::LeaseLost {
-            job_id: job_id.clone(),
-            fencing_token,
-        });
+        monitor.mark_lost(job_id.clone(), fencing_token, &options.emitter);
     }
     final_res
 }
@@ -266,7 +269,7 @@ async fn sync_endpoints_inner(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_under_lease(
     store: &Arc<Mutex<StateStore>>,
-    lease: &JobLease,
+    lease_monitor: &LeaseMonitor,
     job: &JobRecord,
     left: Arc<dyn StorageEndpoint>,
     right: Arc<dyn StorageEndpoint>,
@@ -274,28 +277,40 @@ async fn run_under_lease(
     run_started_ms: i64,
     options: &SyncOptions,
 ) -> Result<SyncOutcome, RunnerError> {
+    let lease = lease_monitor.lease();
     let run_id = Uuid::new_v4().to_string();
     let job8 = job_prefix(&job.job_id);
     let active_versioning =
         ActiveVersioning::from_policy(&job.config.versioning, run_started_ms, &run_id);
 
+    lease_monitor.verify(store, &options.emitter)?;
+    if options.cancel.is_cancelled() {
+        return Err(RunnerError::Cancelled);
+    }
+
     // Startup recovery prep: finalize crashed prior runs & clean interrupted ops/temp files.
     reconcile_startup_state(
         store,
-        lease,
+        lease_monitor,
         left.as_ref(),
         right.as_ref(),
         run_started_ms,
+        &options.cancel,
         &options.emitter,
     )
     .await?;
+
+    lease_monitor.verify(store, &options.emitter)?;
+    if options.cancel.is_cancelled() {
+        return Err(RunnerError::Cancelled);
+    }
 
     // Start new `sync_runs` row stamped with our active fencing_token.
     {
         let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
         guard
             .start_sync_run(lease, &run_id, RunStatus::Running, run_started_ms)
-            .map_err(RunnerError::from_state)?;
+            .map_err(|err| lease_monitor.map_state_err(err, &options.emitter))?;
     }
 
     let baseline = {
@@ -322,24 +337,46 @@ async fn run_under_lease(
     let plan_outcome = match plan_res {
         Ok(outcome) => outcome,
         Err(err) => {
+            // If heartbeat self-fencing cancelled planning, abort immediately with LeaseLost
+            // without touching SQLite or emitting RunFinished(aborted).
+            lease_monitor.verify(store, &options.emitter)?;
             let status = if matches!(err, RunnerError::Cancelled) {
                 RunStatus::Aborted
             } else {
                 RunStatus::Failed
             };
-            let _ = finalize_run_record(
+            if let Err(lease_err @ RunnerError::LeaseLost { .. }) = finalize_run_record(
                 store,
-                lease,
+                lease_monitor,
                 &run_id,
                 status,
                 SyncRunCounters::default(),
                 Some(&err.to_string()),
                 options.now_ms_override.unwrap_or_else(current_unix_ms),
                 &options.emitter,
-            );
+            ) {
+                return Err(lease_err);
+            }
             return Err(err);
         }
     };
+
+    // Enforce self-fencing and cooperative cancellation immediately after planning returns
+    // (covering 0-action plans where the action loop would otherwise execute 0 iterations).
+    lease_monitor.verify(store, &options.emitter)?;
+    if options.cancel.is_cancelled() {
+        let _ = finalize_run_record(
+            store,
+            lease_monitor,
+            &run_id,
+            RunStatus::Aborted,
+            SyncRunCounters::default(),
+            Some("sync run cancelled"),
+            options.now_ms_override.unwrap_or_else(current_unix_ms),
+            &options.emitter,
+        )?;
+        return Err(RunnerError::Cancelled);
+    }
 
     let diff_plan = plan_outcome.diff_plan;
     options.emitter.emit(ExecutionEvent::PlanReady {
@@ -352,14 +389,38 @@ async fn run_under_lease(
     // Record endpoint root fingerprints / full-scan timestamps.
     record_endpoint_cursors(
         store,
-        lease,
+        lease_monitor,
         &plan_outcome.left_root,
         &plan_outcome.right_root,
         run_started_ms,
+        &options.emitter,
     )?;
+
+    // Re-check lease & cancellation after `PlanReady` callback and cursor update so a
+    // cancellation fired during `PlanReady` still aborts cleanly (even on 0-action plans).
+    lease_monitor.verify(store, &options.emitter)?;
+    if options.cancel.is_cancelled() {
+        let counters = SyncRunCounters {
+            unchanged_count: diff_plan.unchanged_count as u64,
+            conflicts_count: diff_plan.conflicts.len() as u64,
+            ..SyncRunCounters::default()
+        };
+        let _ = finalize_run_record(
+            store,
+            lease_monitor,
+            &run_id,
+            RunStatus::Aborted,
+            counters,
+            Some("sync run cancelled"),
+            options.now_ms_override.unwrap_or_else(current_unix_ms),
+            &options.emitter,
+        )?;
+        return Err(RunnerError::Cancelled);
+    }
 
     // Phase 3: Safety & Preview Gate.
     if let Some((blocking_violations, reason)) = evaluate_safety_gate(&diff_plan, options) {
+        lease_monitor.verify(store, &options.emitter)?;
         options.emitter.emit(ExecutionEvent::SafetyBlocked {
             violations: blocking_violations.clone(),
         });
@@ -374,13 +435,16 @@ async fn run_under_lease(
             options.verbose_decisions,
         );
         if !blocked_events.is_empty() {
-            let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
-            let _ = guard.record_audit_events(
-                lease,
-                &run_id,
-                &blocked_events,
-                options.verbose_decisions,
-            );
+            lease_monitor.verify(store, &options.emitter)?;
+            let audit_res = {
+                let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+                guard
+                    .record_audit_events(lease, &run_id, &blocked_events, options.verbose_decisions)
+                    .map_err(|err| lease_monitor.map_state_err(err, &options.emitter))
+            };
+            if let Err(lease_err @ RunnerError::LeaseLost { .. }) = audit_res {
+                return Err(lease_err);
+            }
         }
 
         let counters = SyncRunCounters {
@@ -388,16 +452,18 @@ async fn run_under_lease(
             conflicts_count: diff_plan.conflicts.len() as u64,
             ..SyncRunCounters::default()
         };
-        let _ = finalize_run_record(
+        if let Err(lease_err @ RunnerError::LeaseLost { .. }) = finalize_run_record(
             store,
-            lease,
+            lease_monitor,
             &run_id,
             RunStatus::Aborted,
             counters,
             Some(&reason),
             finish_ms,
             &options.emitter,
-        );
+        ) {
+            return Err(lease_err);
+        }
 
         return Err(RunnerError::SafetyBlocked {
             violations: blocking_violations,
@@ -414,6 +480,7 @@ async fn run_under_lease(
         .collect();
 
     if !planned_ops.is_empty() {
+        lease_monitor.verify(store, &options.emitter)?;
         let journal_rows: Vec<NewJournalEntry> = planned_ops
             .iter()
             .map(|(idx, op_id, action)| {
@@ -432,7 +499,7 @@ async fn run_under_lease(
         let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
         guard
             .insert_journal_entries(lease, &journal_rows)
-            .map_err(RunnerError::from_state)?;
+            .map_err(|err| lease_monitor.map_state_err(err, &options.emitter))?;
     }
 
     // Group accounting for atomic `action_group_id` baseline commits and count-tracked follow-up
@@ -465,6 +532,7 @@ async fn run_under_lease(
 
     let mut ctx = ExecutionContext {
         store,
+        lease_monitor,
         lease,
         job,
         job8: &job8,
@@ -500,20 +568,29 @@ async fn run_under_lease(
     };
 
     // Execute planned actions in deterministic 5-stage + baseline order.
-    let mut cancelled = false;
+    let mut cancelled = options.cancel.is_cancelled();
     for (op_index, op_id, action) in planned_ops {
         ctx.consume_pending_op(&action);
 
+        if let Some((job_id, fencing_token)) = lease_monitor.lost_lease() {
+            return Err(RunnerError::LeaseLost {
+                job_id,
+                fencing_token,
+            });
+        }
+
         if options.cancel.is_cancelled() {
+            ctx.verify_lease_held()?;
             cancelled = true;
             let now_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
             if let Err(err @ RunnerError::LeaseLost { .. }) = transition_journal(
                 store,
-                lease,
+                lease_monitor,
                 &op_id,
                 JournalStatus::Aborted,
                 Some("run cancelled before starting operation"),
                 now_ms,
+                &options.emitter,
             ) {
                 return Err(err);
             }
@@ -525,11 +602,12 @@ async fn run_under_lease(
                 let now_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
                 if let Err(err @ RunnerError::LeaseLost { .. }) = transition_journal(
                     store,
-                    lease,
+                    lease_monitor,
                     &op_id,
                     JournalStatus::Aborted,
                     Some("skipped because an earlier step in action_group failed"),
                     now_ms,
+                    &options.emitter,
                 ) {
                     return Err(err);
                 }
@@ -544,15 +622,19 @@ async fn run_under_lease(
             }
         }
 
+        // Verify lease before transitioning Pending -> InProgress (covers self-fenced heartbeat).
+        ctx.verify_lease_held()?;
+
         // Transition Pending -> InProgress inside SQLite (fencing-token check BEFORE endpoint I/O).
         let step_now_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
         match transition_journal(
             store,
-            lease,
+            lease_monitor,
             &op_id,
             JournalStatus::InProgress,
             None,
             step_now_ms,
+            &options.emitter,
         ) {
             Ok(()) => {}
             Err(err @ RunnerError::LeaseLost { .. }) => {
@@ -582,11 +664,12 @@ async fn run_under_lease(
                 let now_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
                 transition_journal(
                     store,
-                    lease,
+                    lease_monitor,
                     &op_id,
                     JournalStatus::Aborted,
                     Some(&reason),
                     now_ms,
+                    &options.emitter,
                 )?;
                 options
                     .emitter
@@ -607,24 +690,37 @@ async fn run_under_lease(
                 return Err(err);
             }
             Err(RunnerError::Cancelled) => {
+                // If cancellation was triggered by heartbeat self-fencing or lease takeover,
+                // immediately surface LeaseLost without touching SQLite or endpoints.
+                ctx.verify_lease_held()?;
+
                 cancelled = true;
                 ctx.mark_group_failed(&action);
                 let now_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
-                if let Err(err @ RunnerError::LeaseLost { .. }) = transition_journal(
+                let preserved_resumable = finalize_cancelled_in_progress_op(
                     store,
-                    lease,
+                    lease_monitor,
                     &op_id,
-                    JournalStatus::Aborted,
-                    Some("cancelled during execution"),
                     now_ms,
-                ) {
-                    return Err(err);
+                    &options.emitter,
+                )?;
+                if !preserved_resumable {
+                    if let Action::Copy { to, .. } = &action {
+                        if ctx.verify_lease_held().is_ok() {
+                            let _ = ctx.endpoint(*to).cleanup_temp_files(Some(&op_id)).await;
+                        }
+                    }
                 }
+                let audit_msg = if preserved_resumable {
+                    "cancelled during execution; valid resumable upload session preserved"
+                } else {
+                    "cancelled during execution"
+                };
                 ctx.push_action_audit(
                     op_index,
                     &action,
                     AuditOutcome::Skipped,
-                    Some("cancelled during execution"),
+                    Some(audit_msg),
                     now_ms,
                 );
             }
@@ -638,11 +734,12 @@ async fn run_under_lease(
                 let now_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
                 transition_journal(
                     store,
-                    lease,
+                    lease_monitor,
                     &op_id,
                     JournalStatus::Failed,
                     Some(&err_msg),
                     now_ms,
+                    &options.emitter,
                 )?;
                 if matches!(
                     err,
@@ -666,9 +763,15 @@ async fn run_under_lease(
         }
     }
 
+    lease_monitor.verify(store, &options.emitter)?;
+
     // Best-effort no-clobber rollback of any `.sumsync.swap.*` entries still evacuated
     // (e.g., if cancellation or a mid-cycle error interrupted a swap cycle before Leg 2 ran).
     ctx.rollback_all_stranded_swaps().await;
+
+    // Re-verify lease after async swap rollbacks so a self-fenced run never writes audits or
+    // emits `RunFinished` after `ExecutionEvent::LeaseLost`.
+    lease_monitor.verify(store, &options.emitter)?;
 
     // Append audit events for conflicts, blocking issues, and non-action path decisions.
     let finish_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
@@ -682,10 +785,11 @@ async fn run_under_lease(
     ctx.audit_events.extend(plan_events);
 
     if !ctx.audit_events.is_empty() {
+        lease_monitor.verify(store, &options.emitter)?;
         let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
         guard
             .record_audit_events(lease, &run_id, &ctx.audit_events, options.verbose_decisions)
-            .map_err(RunnerError::from_state)?;
+            .map_err(|err| lease_monitor.map_state_err(err, &options.emitter))?;
     }
 
     let final_status = if cancelled {
@@ -704,7 +808,7 @@ async fn run_under_lease(
 
     let run = finalize_run_record(
         store,
-        lease,
+        lease_monitor,
         &run_id,
         final_status,
         ctx.counters,
@@ -713,15 +817,19 @@ async fn run_under_lease(
         &options.emitter,
     )?;
 
-    // Retention cleanup runs ONLY after a sync finishes with status `'completed'` and zero errors (§8.4),
-    // and only while our fencing lease is still held (Invariant I12).
+    // Retention cleanup (version folders + SQLite history) runs ONLY after a sync finishes with
+    // status `'completed'`, zero errors, no pending cancellation (§8.4, SPEC.md §13), and only
+    // while our fencing lease is still held (Invariant I12).
     let mut versions_pruned = 0usize;
+    let mut history_runs_pruned = 0usize;
     if final_status == RunStatus::Completed
         && ctx.actions_failed == 0
-        && ctx.verify_lease_held().is_ok()
+        && !options.cancel.is_cancelled()
     {
+        ctx.verify_lease_held()?;
         if let Some(ref active) = active_versioning {
             for root in [&local_roots.0, &local_roots.1].into_iter().flatten() {
+                ctx.verify_lease_held()?;
                 let root_owned = root.clone();
                 let folder_name = active.folder_name.clone();
                 let retention_days = active.retention_days;
@@ -740,6 +848,34 @@ async fn run_under_lease(
                 }
             }
         }
+
+        ctx.verify_lease_held()?;
+        let prune_res = {
+            let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.prune_history(lease, &options.history_retention, finish_ms)
+        };
+        match prune_res {
+            Ok(stats) => {
+                history_runs_pruned = stats.runs_deleted;
+            }
+            Err(StateError::LeaseLost {
+                job_id,
+                fencing_token,
+            }) => {
+                lease_monitor.mark_lost(job_id.clone(), fencing_token, &options.emitter);
+                return Err(RunnerError::LeaseLost {
+                    job_id,
+                    fencing_token,
+                });
+            }
+            Err(err) => {
+                warn!(
+                    job_id = %job.job_id,
+                    error = %err,
+                    "post-run history retention cleanup failed"
+                );
+            }
+        }
     }
 
     info!(
@@ -749,6 +885,8 @@ async fn run_under_lease(
         moved = run.counters.files_moved,
         deleted = run.counters.files_deleted,
         conflicts = run.counters.conflicts_count,
+        versions_pruned,
+        history_runs_pruned,
         "sync run finished"
     );
 
@@ -763,6 +901,7 @@ async fn run_under_lease(
         actions_skipped_concurrent: ctx.actions_skipped_concurrent,
         actions_failed: ctx.actions_failed,
         versions_pruned,
+        history_runs_pruned,
     })
 }
 
@@ -773,6 +912,7 @@ enum OpOutcome {
 
 struct ExecutionContext<'a> {
     store: &'a Arc<Mutex<StateStore>>,
+    lease_monitor: &'a LeaseMonitor,
     lease: &'a JobLease,
     job: &'a JobRecord,
     job8: &'a str,
@@ -891,6 +1031,8 @@ impl ExecutionContext<'_> {
         action: &Action,
         mutations: Vec<BaselineMutation>,
     ) -> Result<(), RunnerError> {
+        // Ensure a heartbeat-self-fenced run never commits baseline or `Done` to SQLite (I12).
+        self.verify_lease_held()?;
         let now_ms = self.now_ms();
         let to_commit = if let Some(gid) = action.action_group_id() {
             self.group_mutations
@@ -920,7 +1062,7 @@ impl ExecutionContext<'_> {
                     &to_commit,
                     now_ms,
                 )
-                .map_err(RunnerError::from_state)?;
+                .map_err(|err| self.lease_monitor.map_state_err(err, &self.options.emitter))?;
         }
 
         // Keep in-memory baseline mirror aligned with committed SQLite mutations.
@@ -1099,8 +1241,10 @@ impl ExecutionContext<'_> {
         side: Side,
         path: &RelPath,
     ) -> Result<OpOutcome, RunnerError> {
+        self.check_lease_and_cancel()?;
         let ep = self.endpoint(side);
         if let Err(err) = ep.create_dir_all(path).await {
+            self.verify_lease_held()?;
             if let StorageError::PreconditionFailed { reason, .. } = err {
                 return Ok(OpOutcome::SkippedConcurrent { side, reason });
             }
@@ -1183,6 +1327,7 @@ impl ExecutionContext<'_> {
         target: &str,
         expected_target: &ExpectedEntryState,
     ) -> Result<OpOutcome, RunnerError> {
+        self.check_lease_and_cancel()?;
         let ep = self.endpoint(side);
         let refreshed_target = self.refresh_expected_state(side, path, expected_target);
         let mut effective_expected = refreshed_target.clone();
@@ -1190,14 +1335,15 @@ impl ExecutionContext<'_> {
 
         if refreshed_target.exists {
             if let Some(versioning) = self.versioning {
-                match move_to_version_folder(
-                    ep.as_ref(),
-                    versioning,
-                    op_id,
-                    path,
-                    &refreshed_target,
-                )
-                .await
+                match self
+                    .move_to_version_folder_fenced(
+                        ep.as_ref(),
+                        versioning,
+                        op_id,
+                        path,
+                        &refreshed_target,
+                    )
+                    .await
                 {
                     Ok(vpath) => {
                         versioned_victim = Some(vpath);
@@ -1213,14 +1359,23 @@ impl ExecutionContext<'_> {
             }
         }
 
+        self.verify_lease_held()?;
+        if self.options.cancel.is_cancelled() {
+            self.best_effort_restore_victim(ep.as_ref(), versioned_victim.as_ref(), path)
+                .await;
+            return Err(RunnerError::Cancelled);
+        }
+
         let created = match ep.create_symlink(path, target, &effective_expected).await {
             Ok(entry) => entry,
             Err(StorageError::PreconditionFailed { reason, .. }) => {
+                self.verify_lease_held()?;
                 self.best_effort_restore_victim(ep.as_ref(), versioned_victim.as_ref(), path)
                     .await;
                 return Ok(OpOutcome::SkippedConcurrent { side, reason });
             }
             Err(err) => {
+                self.verify_lease_held()?;
                 self.best_effort_restore_victim(ep.as_ref(), versioned_victim.as_ref(), path)
                     .await;
                 return Err(RunnerError::Storage(err));
@@ -1261,6 +1416,7 @@ impl ExecutionContext<'_> {
         path: &RelPath,
         expected_target: &ExpectedEntryState,
     ) -> Result<OpOutcome, RunnerError> {
+        self.check_lease_and_cancel()?;
         let source_ep = self.endpoint(from);
         let target_ep = self.endpoint(to);
         let source_caps = self.caps(from).clone();
@@ -1291,20 +1447,24 @@ impl ExecutionContext<'_> {
             }
         }
 
+        // Verify lease & cancellation immediately before any target versioning/mutation (I12).
+        self.check_lease_and_cancel()?;
+
         // Versioning before destructive overwrite (§8.4), refreshing any etag rotated by Stage 2 Move.
         let refreshed_target = self.refresh_expected_state(to, path, expected_target);
         let mut effective_expected_target = refreshed_target.clone();
         let mut versioned_victim: Option<RelPath> = None;
         if refreshed_target.exists {
             if let Some(versioning) = self.versioning {
-                match move_to_version_folder(
-                    target_ep.as_ref(),
-                    versioning,
-                    op_id,
-                    path,
-                    &refreshed_target,
-                )
-                .await
+                match self
+                    .move_to_version_folder_fenced(
+                        target_ep.as_ref(),
+                        versioning,
+                        op_id,
+                        path,
+                        &refreshed_target,
+                    )
+                    .await
                 {
                     Ok(vpath) => {
                         versioned_victim = Some(vpath);
@@ -1325,18 +1485,37 @@ impl ExecutionContext<'_> {
         let stream_hash_alg = select_transfer_hash_alg(verify_policy, &source_caps, &target_caps);
         let stream_state = StreamHashState::new(stream_hash_alg);
 
+        self.verify_lease_held()?;
+        if self.options.cancel.is_cancelled() {
+            self.best_effort_restore_victim(target_ep.as_ref(), versioned_victim.as_ref(), path)
+                .await;
+            return Err(RunnerError::Cancelled);
+        }
+
         let raw_stream = match source_ep.read_stream(path, 0).await {
             Ok(s) => s,
             Err(err) => {
+                self.verify_lease_held()?;
                 self.best_effort_restore_victim(
                     target_ep.as_ref(),
                     versioned_victim.as_ref(),
                     path,
                 )
                 .await;
+                if self.options.cancel.is_cancelled() {
+                    return Err(RunnerError::Cancelled);
+                }
                 return Err(RunnerError::Storage(err));
             }
         };
+
+        // Re-verify lease & cancellation after opening source stream and strictly before write_stream.
+        self.verify_lease_held()?;
+        if self.options.cancel.is_cancelled() {
+            self.best_effort_restore_victim(target_ep.as_ref(), versioned_victim.as_ref(), path)
+                .await;
+            return Err(RunnerError::Cancelled);
+        }
 
         let wrapped_stream: BoxAsyncRead = Box::pin(HashingProgressStream::new(
             raw_stream,
@@ -1347,6 +1526,60 @@ impl ExecutionContext<'_> {
             self.options.emitter.clone(),
             self.options.cancel.clone(),
         ));
+
+        // Build checkpoint callback persisting progress/expiry without wiping encrypted session URLs.
+        let on_checkpoint = {
+            let lease_store = Arc::clone(self.store);
+            let lease_mon = self.lease_monitor.clone();
+            let op_id_owned = op_id.to_owned();
+            let now_override = self.options.now_ms_override;
+            let cancel_tok = self.options.cancel.clone();
+            let emitter = self.options.emitter.clone();
+
+            CheckpointCallback::new(move |resume_ctx| {
+                let lease_store = Arc::clone(&lease_store);
+                let lease_mon = lease_mon.clone();
+                let op_id_owned = op_id_owned.clone();
+                let cancel_tok = cancel_tok.clone();
+                let emitter = emitter.clone();
+                async move {
+                    if lease_mon.verify(&lease_store, &emitter).is_err() {
+                        return Err(StorageError::Transient(
+                            "lease lost during upload checkpoint".to_owned(),
+                        ));
+                    }
+                    let now_ms = now_override.unwrap_or_else(current_unix_ms);
+                    {
+                        let mut guard = lease_store.lock().unwrap_or_else(PoisonError::into_inner);
+                        if let Err(err) = guard.checkpoint_upload_progress(
+                            lease_mon.lease(),
+                            &op_id_owned,
+                            resume_ctx.bytes_transferred,
+                            None,
+                            Some(resume_ctx.session_expires_ms),
+                            now_ms,
+                        ) {
+                            if let StateError::LeaseLost {
+                                ref job_id,
+                                fencing_token,
+                            } = err
+                            {
+                                lease_mon.mark_lost(job_id.clone(), fencing_token, &emitter);
+                            }
+                            return Err(StorageError::Transient(format!(
+                                "failed to checkpoint upload progress: {err}"
+                            )));
+                        }
+                    }
+                    if cancel_tok.is_cancelled() {
+                        return Err(StorageError::Transient(
+                            "cancelled during upload checkpoint".to_owned(),
+                        ));
+                    }
+                    Ok(())
+                }
+            })
+        };
 
         // Build PreCommitHook source stability & lease fencing guard (§8.2 & I12).
         let source_mutated = Arc::new(AtomicBool::new(false));
@@ -1360,23 +1593,21 @@ impl ExecutionContext<'_> {
             let hash_out = Arc::clone(&source_hash_cell);
             let cancel_tok = self.options.cancel.clone();
             let lease_store = Arc::clone(self.store);
-            let lease_copy = self.lease.clone();
+            let lease_mon = self.lease_monitor.clone();
+            let emitter = self.options.emitter.clone();
 
             PreCommitHook::new(move || async move {
+                // Verify active SQLite fencing lease & self-fence monitor before target commit (I12).
+                if lease_mon.verify(&lease_store, &emitter).is_err() {
+                    return Err(StorageError::Transient(
+                        "lease lost before target commit".to_owned(),
+                    ));
+                }
+
                 if cancel_tok.is_cancelled() {
                     return Err(StorageError::Transient(
                         "cancelled before target commit".to_owned(),
                     ));
-                }
-
-                // Verify SQLite fencing lease before committing to the target endpoint (I12).
-                {
-                    let guard = lease_store.lock().unwrap_or_else(PoisonError::into_inner);
-                    if guard.verify_lease(&lease_copy).is_err() {
-                        return Err(StorageError::Transient(
-                            "lease lost before target commit".to_owned(),
-                        ));
-                    }
                 }
 
                 let read_bytes = st.bytes_read();
@@ -1392,6 +1623,19 @@ impl ExecutionContext<'_> {
                 }
 
                 let post_stat = src_ep.stat(&src_path).await?;
+                // Re-verify active lease and cancellation AFTER async source.stat() and strictly
+                // BEFORE returning Ok(hash) into target atomic rename / commit (Invariant I12).
+                if lease_mon.verify(&lease_store, &emitter).is_err() {
+                    return Err(StorageError::Transient(
+                        "lease lost before target commit".to_owned(),
+                    ));
+                }
+                if cancel_tok.is_cancelled() {
+                    return Err(StorageError::Transient(
+                        "cancelled before target commit".to_owned(),
+                    ));
+                }
+
                 let stable = post_stat
                     .as_ref()
                     .is_some_and(|post| source_stable_across_read(&src_pre, post));
@@ -1422,7 +1666,7 @@ impl ExecutionContext<'_> {
                 Some(&effective_expected_target),
                 verify_policy,
                 None,
-                CheckpointCallback::noop(),
+                on_checkpoint,
                 before_commit,
             )
             .await;
@@ -1478,6 +1722,15 @@ impl ExecutionContext<'_> {
 
         // Post-copy defense-in-depth verification (§8.3).
         if receipt.bytes_written != source_pre.size {
+            self.verify_lease_held()?;
+            self.cleanup_unverified_target(
+                target_ep.as_ref(),
+                path,
+                &receipt.entry,
+                refreshed_target.exists,
+                versioned_victim.as_ref(),
+            )
+            .await;
             return Err(RunnerError::Storage(StorageError::VerificationMismatch {
                 path: path.clone(),
                 expected: format!("{} bytes", source_pre.size),
@@ -1491,17 +1744,119 @@ impl ExecutionContext<'_> {
                 .unwrap_or_else(PoisonError::into_inner);
             guard.clone()
         };
+        if verify_policy != VerifyPolicy::SizeOnly && source_hash.is_none() {
+            self.verify_lease_held()?;
+            self.cleanup_unverified_target(
+                target_ep.as_ref(),
+                path,
+                &receipt.entry,
+                refreshed_target.exists,
+                versioned_victim.as_ref(),
+            )
+            .await;
+            return Err(RunnerError::Storage(StorageError::VerificationMismatch {
+                path: path.clone(),
+                expected: "source pre-commit hash".to_owned(),
+                actual: "missing (before_commit did not run)".to_owned(),
+            }));
+        }
+
         let mut target_verified_hash = receipt.verified_hash.clone();
-        if verify_policy == VerifyPolicy::VerifyReadBack && target_verified_hash.is_none() {
+        if verify_policy == VerifyPolicy::VerifyReadBack {
             if let Some(ref src_h) = source_hash {
-                if target_caps.supported_hashes.contains(&src_h.alg) {
-                    target_verified_hash = Some(target_ep.compute_hash(path, src_h.alg).await?);
+                let already_matched_alg = target_verified_hash
+                    .as_ref()
+                    .is_some_and(|tgt_h| tgt_h.alg == src_h.alg);
+                if !already_matched_alg {
+                    let readback_res = if target_caps.supported_hashes.contains(&src_h.alg) {
+                        match target_ep.compute_hash(path, src_h.alg).await {
+                            Ok(h) => Ok(h),
+                            Err(StorageError::Unsupported { .. }) => {
+                                read_back_hash(
+                                    target_ep.as_ref(),
+                                    path,
+                                    src_h.alg,
+                                    &self.options.cancel,
+                                )
+                                .await
+                            }
+                            Err(err) => Err(RunnerError::Storage(err)),
+                        }
+                    } else {
+                        read_back_hash(target_ep.as_ref(), path, src_h.alg, &self.options.cancel)
+                            .await
+                    };
+                    match readback_res {
+                        Ok(h) => {
+                            target_verified_hash = Some(h);
+                        }
+                        Err(err) => {
+                            self.verify_lease_held()?;
+                            self.cleanup_unverified_target(
+                                target_ep.as_ref(),
+                                path,
+                                &receipt.entry,
+                                refreshed_target.exists,
+                                versioned_victim.as_ref(),
+                            )
+                            .await;
+                            if self.options.cancel.is_cancelled() {
+                                return Err(RunnerError::Cancelled);
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+                // Fail closed under `VerifyReadBack`: target read-back hash MUST exist and match
+                // both the exact algorithm and digest of `source_hash` before committing baseline.
+                let matched = target_verified_hash.as_ref() == Some(src_h);
+                if !matched {
+                    self.verify_lease_held()?;
+                    self.cleanup_unverified_target(
+                        target_ep.as_ref(),
+                        path,
+                        &receipt.entry,
+                        refreshed_target.exists,
+                        versioned_victim.as_ref(),
+                    )
+                    .await;
+                    let actual_desc = target_verified_hash.as_ref().map_or_else(
+                        || "missing".to_owned(),
+                        |tgt_h| {
+                            if tgt_h.alg == src_h.alg {
+                                tgt_h.value.clone()
+                            } else {
+                                format!("{:?}:{}", tgt_h.alg, tgt_h.value)
+                            }
+                        },
+                    );
+                    let expected_desc = if target_verified_hash
+                        .as_ref()
+                        .is_some_and(|tgt_h| tgt_h.alg != src_h.alg)
+                    {
+                        format!("{:?}:{}", src_h.alg, src_h.value)
+                    } else {
+                        src_h.value.clone()
+                    };
+                    return Err(RunnerError::Storage(StorageError::VerificationMismatch {
+                        path: path.clone(),
+                        expected: expected_desc,
+                        actual: actual_desc,
+                    }));
                 }
             }
-        }
-        if verify_policy != VerifyPolicy::SizeOnly {
+        } else if verify_policy == VerifyPolicy::StreamHash {
             if let (Some(src_h), Some(tgt_h)) = (&source_hash, &target_verified_hash) {
                 if src_h.alg == tgt_h.alg && src_h.value != tgt_h.value {
+                    self.verify_lease_held()?;
+                    self.cleanup_unverified_target(
+                        target_ep.as_ref(),
+                        path,
+                        &receipt.entry,
+                        refreshed_target.exists,
+                        versioned_victim.as_ref(),
+                    )
+                    .await;
                     return Err(RunnerError::Storage(StorageError::VerificationMismatch {
                         path: path.clone(),
                         expected: src_h.value.clone(),
@@ -1541,6 +1896,9 @@ impl ExecutionContext<'_> {
         let (left_e, right_e) = order_pair(from, &updated_source, &updated_target);
         let baseline_entry = build_baseline_entry(path, left_e, right_e, verified_hash, now_ms);
 
+        // Verify lease before persisting final progress or committing baseline (Invariant I12).
+        self.verify_lease_held()?;
+
         // Persist final `bytes_transferred` on the transfer_journal row before completion.
         {
             let mut guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1553,7 +1911,7 @@ impl ExecutionContext<'_> {
                     None,
                     now_ms,
                 )
-                .map_err(RunnerError::from_state)?;
+                .map_err(|err| self.lease_monitor.map_state_err(err, &self.options.emitter))?;
         }
 
         self.complete_op_and_maybe_commit(
@@ -1565,15 +1923,79 @@ impl ExecutionContext<'_> {
         Ok(OpOutcome::Executed)
     }
 
-    /// Verifies that this run still holds the active SQLite fencing lease.
+    /// Verifies that this run has neither self-fenced nor lost its active SQLite fencing lease.
     ///
-    /// Used before any best-effort endpoint rollback/restore mutation so a stale task
-    /// that lost its lease never mutates endpoints after takeover (Invariant I12).
+    /// Called immediately before every endpoint mutation, versioning step, and rollback/restore
+    /// so a paused or stale task aborts with [`RunnerError::LeaseLost`] before mutating endpoints
+    /// (Invariant I12).
     fn verify_lease_held(&self) -> Result<(), RunnerError> {
-        let guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
-        guard
-            .verify_lease(self.lease)
-            .map_err(RunnerError::from_state)
+        self.lease_monitor.verify(self.store, &self.options.emitter)
+    }
+
+    /// Checks active fencing lease first (surfacing [`RunnerError::LeaseLost`] over cancellation),
+    /// then checks cooperative cancellation.
+    fn check_lease_and_cancel(&self) -> Result<(), RunnerError> {
+        self.verify_lease_held()?;
+        if self.options.cancel.is_cancelled() {
+            return Err(RunnerError::Cancelled);
+        }
+        Ok(())
+    }
+
+    async fn move_to_version_folder_fenced(
+        &self,
+        endpoint: &dyn StorageEndpoint,
+        versioning: &ActiveVersioning,
+        op_id: &str,
+        rel_path: &RelPath,
+        expected_victim: &ExpectedEntryState,
+    ) -> Result<RelPath, RunnerError> {
+        move_to_version_folder(
+            endpoint,
+            versioning,
+            op_id,
+            rel_path,
+            expected_victim,
+            || self.verify_lease_held(),
+        )
+        .await
+    }
+
+    async fn cleanup_unverified_target(
+        &self,
+        target_ep: &dyn StorageEndpoint,
+        path: &RelPath,
+        written_entry: &FileEntry,
+        target_existed_before: bool,
+        versioned_victim: Option<&RelPath>,
+    ) {
+        if self.verify_lease_held().is_err() {
+            debug!(
+                path = %path,
+                "skipping unverified target cleanup after lease loss (Invariant I12)"
+            );
+            return;
+        }
+        // Only remove the unverified file if either the target slot was vacant before this copy
+        // or we have a versioned backup to restore into its place.
+        if !target_existed_before || versioned_victim.is_some() {
+            let expected_written = ExpectedEntryState::from_entry(written_entry);
+            if let Err(err) = target_ep
+                .delete_entry_if_unchanged(path, &expected_written)
+                .await
+            {
+                debug!(
+                    path = %path,
+                    error = %err,
+                    "best-effort cleanup of unverified target skipped"
+                );
+                return;
+            }
+            if versioned_victim.is_some() {
+                self.best_effort_restore_victim(target_ep, versioned_victim, path)
+                    .await;
+            }
+        }
     }
 
     async fn best_effort_restore_victim(
@@ -1594,6 +2016,15 @@ impl ExecutionContext<'_> {
             return;
         }
         if let Ok(Some(v_entry)) = target_ep.stat(vpath).await {
+            // Re-verify lease after async stat and strictly before endpoint mutation (I12).
+            if self.verify_lease_held().is_err() {
+                debug!(
+                    from = %vpath,
+                    to = %original_path,
+                    "skipping victim restore after lease loss during stat (Invariant I12)"
+                );
+                return;
+            }
             let expected_src = ExpectedEntryState::from_entry(&v_entry);
             if let Err(err) = target_ep
                 .move_entry_if_unchanged(
@@ -1631,6 +2062,15 @@ impl ExecutionContext<'_> {
         let Ok(Some(swap_entry)) = ep.stat(swap_path).await else {
             return;
         };
+        // Re-verify lease after async stat and strictly before endpoint mutation (I12).
+        if self.verify_lease_held().is_err() {
+            debug!(
+                from = %swap_path,
+                to = %orig_from,
+                "skipping swap rollback after lease loss during stat (Invariant I12)"
+            );
+            return;
+        }
         let expected_src = ExpectedEntryState::from_entry(&swap_entry);
         match ep
             .move_entry_if_unchanged(
@@ -1701,6 +2141,7 @@ impl ExecutionContext<'_> {
         expected_source: &ExpectedEntryState,
         expected_target: &ExpectedEntryState,
     ) -> Result<OpOutcome, RunnerError> {
+        self.check_lease_and_cancel()?;
         let ep = self.endpoint(side);
         let caps = self.caps(side).clone();
 
@@ -1711,7 +2152,14 @@ impl ExecutionContext<'_> {
 
         if refreshed_target.exists {
             if let Some(versioning) = self.versioning {
-                match move_to_version_folder(ep.as_ref(), versioning, op_id, to, &refreshed_target)
+                match self
+                    .move_to_version_folder_fenced(
+                        ep.as_ref(),
+                        versioning,
+                        op_id,
+                        to,
+                        &refreshed_target,
+                    )
                     .await
                 {
                     Ok(vpath) => {
@@ -1728,6 +2176,13 @@ impl ExecutionContext<'_> {
             }
         }
 
+        self.verify_lease_held()?;
+        if self.options.cancel.is_cancelled() {
+            self.best_effort_restore_victim(ep.as_ref(), versioned_victim.as_ref(), to)
+                .await;
+            return Err(RunnerError::Cancelled);
+        }
+
         let moved_entry = if case_only && !caps.supports_case_only_rename {
             // Two-step case-only rename through `.sumsync.case.<job8>.<op_id>` in the same parent.
             let temp_name = case_file_name(self.job8, op_id);
@@ -1737,6 +2192,7 @@ impl ExecutionContext<'_> {
                 None => temp_seg,
             };
 
+            self.verify_lease_held()?;
             let step1 = match ep
                 .move_entry_if_unchanged(
                     from,
@@ -1748,11 +2204,13 @@ impl ExecutionContext<'_> {
             {
                 Ok(entry) => entry,
                 Err(StorageError::PreconditionFailed { reason, .. }) => {
+                    self.verify_lease_held()?;
                     self.best_effort_restore_victim(ep.as_ref(), versioned_victim.as_ref(), to)
                         .await;
                     return Ok(OpOutcome::SkippedConcurrent { side, reason });
                 }
                 Err(err) => {
+                    self.verify_lease_held()?;
                     self.best_effort_restore_victim(ep.as_ref(), versioned_victim.as_ref(), to)
                         .await;
                     return Err(RunnerError::Storage(err));
@@ -1760,24 +2218,24 @@ impl ExecutionContext<'_> {
             };
 
             let temp_expected = ExpectedEntryState::from_entry(&step1);
+            // Verify lease before Step 2 of two-step case-only rename (Invariant I12).
+            self.verify_lease_held()?;
             match ep
                 .move_entry_if_unchanged(&temp_path, to, &temp_expected, &effective_expected_target)
                 .await
             {
                 Ok(entry) => entry,
                 Err(err) => {
-                    // Best-effort rollback of temp staging path back to `from` and restore victim,
-                    // only while the fencing lease is still held (Invariant I12).
-                    if self.verify_lease_held().is_ok() {
-                        let _ = ep
-                            .move_entry_if_unchanged(
-                                &temp_path,
-                                from,
-                                &temp_expected,
-                                &ExpectedEntryState::absent(),
-                            )
-                            .await;
-                    }
+                    // Verify lease BEFORE attempting rollback/restore endpoint mutations (I12).
+                    self.verify_lease_held()?;
+                    let _ = ep
+                        .move_entry_if_unchanged(
+                            &temp_path,
+                            from,
+                            &temp_expected,
+                            &ExpectedEntryState::absent(),
+                        )
+                        .await;
                     self.best_effort_restore_victim(ep.as_ref(), versioned_victim.as_ref(), to)
                         .await;
                     if let StorageError::PreconditionFailed { reason, .. } = err {
@@ -1787,12 +2245,14 @@ impl ExecutionContext<'_> {
                 }
             }
         } else {
+            self.verify_lease_held()?;
             match ep
                 .move_entry_if_unchanged(from, to, &refreshed_source, &effective_expected_target)
                 .await
             {
                 Ok(entry) => entry,
                 Err(StorageError::PreconditionFailed { reason, .. }) => {
+                    self.verify_lease_held()?;
                     self.best_effort_restore_victim(ep.as_ref(), versioned_victim.as_ref(), to)
                         .await;
                     if is_swap_temp_path(from) {
@@ -1801,6 +2261,7 @@ impl ExecutionContext<'_> {
                     return Ok(OpOutcome::SkippedConcurrent { side, reason });
                 }
                 Err(err) => {
+                    self.verify_lease_held()?;
                     self.best_effort_restore_victim(ep.as_ref(), versioned_victim.as_ref(), to)
                         .await;
                     if is_swap_temp_path(from) {
@@ -2051,6 +2512,7 @@ impl ExecutionContext<'_> {
         expected_target: &ExpectedEntryState,
         pre_replace: bool,
     ) -> Result<OpOutcome, RunnerError> {
+        self.check_lease_and_cancel()?;
         let ep = self.endpoint(side);
         let refreshed_target = self.refresh_expected_state(side, path, expected_target);
 
@@ -2061,14 +2523,15 @@ impl ExecutionContext<'_> {
 
         if use_versioning {
             if let Some(versioning) = self.versioning {
-                match move_to_version_folder(
-                    ep.as_ref(),
-                    versioning,
-                    op_id,
-                    path,
-                    &refreshed_target,
-                )
-                .await
+                match self
+                    .move_to_version_folder_fenced(
+                        ep.as_ref(),
+                        versioning,
+                        op_id,
+                        path,
+                        &refreshed_target,
+                    )
+                    .await
                 {
                     Ok(_) => {}
                     Err(RunnerError::Storage(StorageError::PreconditionFailed {
@@ -2079,11 +2542,15 @@ impl ExecutionContext<'_> {
                     Err(err) => return Err(err),
                 }
             }
-        } else if let Err(err) = ep.delete_entry_if_unchanged(path, &refreshed_target).await {
-            if let StorageError::PreconditionFailed { reason, .. } = err {
-                return Ok(OpOutcome::SkippedConcurrent { side, reason });
+        } else {
+            self.verify_lease_held()?;
+            if let Err(err) = ep.delete_entry_if_unchanged(path, &refreshed_target).await {
+                self.verify_lease_held()?;
+                if let StorageError::PreconditionFailed { reason, .. } = err {
+                    return Ok(OpOutcome::SkippedConcurrent { side, reason });
+                }
+                return Err(RunnerError::Storage(err));
             }
-            return Err(RunnerError::Storage(err));
         }
 
         self.snapshot_mut(side).entries.remove(path);
@@ -2114,6 +2581,7 @@ impl ExecutionContext<'_> {
         path: &RelPath,
         descendants_deepest_first: &[(RelPath, EntryKind)],
     ) -> Result<OpOutcome, RunnerError> {
+        self.check_lease_and_cancel()?;
         let ep = self.endpoint(target_side);
         let caps = self.caps(target_side).clone();
 
@@ -2129,7 +2597,14 @@ impl ExecutionContext<'_> {
 
         if let Some(versioning) = self.versioning {
             if caps.supports_dir_move {
-                match move_to_version_folder(ep.as_ref(), versioning, op_id, path, &expected_root)
+                match self
+                    .move_to_version_folder_fenced(
+                        ep.as_ref(),
+                        versioning,
+                        op_id,
+                        path,
+                        &expected_root,
+                    )
                     .await
                 {
                     Ok(_) => {}
@@ -2147,6 +2622,7 @@ impl ExecutionContext<'_> {
                 // Fallback when directory move is unsupported: version leaf entries individually,
                 // then remove empty directories deepest-first.
                 for (desc_path, desc_kind) in descendants_deepest_first {
+                    self.check_lease_and_cancel()?;
                     let expected_desc = match self.snapshot(target_side).entries.get(desc_path) {
                         Some(entry) => ExpectedEntryState::from_entry(entry),
                         None => continue,
@@ -2156,6 +2632,7 @@ impl ExecutionContext<'_> {
                             .delete_entry_if_unchanged(desc_path, &expected_desc)
                             .await
                         {
+                            self.verify_lease_held()?;
                             if let StorageError::PreconditionFailed { reason, .. } = err {
                                 return Ok(OpOutcome::SkippedConcurrent {
                                     side: target_side,
@@ -2165,14 +2642,15 @@ impl ExecutionContext<'_> {
                             return Err(RunnerError::Storage(err));
                         }
                     } else {
-                        match move_to_version_folder(
-                            ep.as_ref(),
-                            versioning,
-                            op_id,
-                            desc_path,
-                            &expected_desc,
-                        )
-                        .await
+                        match self
+                            .move_to_version_folder_fenced(
+                                ep.as_ref(),
+                                versioning,
+                                op_id,
+                                desc_path,
+                                &expected_desc,
+                            )
+                            .await
                         {
                             Ok(_) => {}
                             Err(RunnerError::Storage(StorageError::PreconditionFailed {
@@ -2188,7 +2666,9 @@ impl ExecutionContext<'_> {
                         }
                     }
                 }
+                self.check_lease_and_cancel()?;
                 if let Err(err) = ep.delete_entry_if_unchanged(path, &expected_root).await {
+                    self.verify_lease_held()?;
                     if let StorageError::PreconditionFailed { reason, .. } = err {
                         return Ok(OpOutcome::SkippedConcurrent {
                             side: target_side,
@@ -2201,6 +2681,7 @@ impl ExecutionContext<'_> {
         } else {
             // PermanentDelete: delete descendants deepest-first, then root directory.
             for (desc_path, _) in descendants_deepest_first {
+                self.check_lease_and_cancel()?;
                 let expected_desc = match self.snapshot(target_side).entries.get(desc_path) {
                     Some(entry) => ExpectedEntryState::from_entry(entry),
                     None => continue,
@@ -2209,6 +2690,7 @@ impl ExecutionContext<'_> {
                     .delete_entry_if_unchanged(desc_path, &expected_desc)
                     .await
                 {
+                    self.verify_lease_held()?;
                     if let StorageError::PreconditionFailed { reason, .. } = err {
                         return Ok(OpOutcome::SkippedConcurrent {
                             side: target_side,
@@ -2218,7 +2700,9 @@ impl ExecutionContext<'_> {
                     return Err(RunnerError::Storage(err));
                 }
             }
+            self.check_lease_and_cancel()?;
             if let Err(err) = ep.delete_entry_if_unchanged(path, &expected_root).await {
+                self.verify_lease_held()?;
                 if let StorageError::PreconditionFailed { reason, .. } = err {
                     return Ok(OpOutcome::SkippedConcurrent {
                         side: target_side,
@@ -2443,23 +2927,26 @@ fn format_safety_violation(violation: &SafetyViolation) -> String {
 
 async fn reconcile_startup_state(
     store: &Arc<Mutex<StateStore>>,
-    lease: &JobLease,
+    lease_monitor: &LeaseMonitor,
     left: &dyn StorageEndpoint,
     right: &dyn StorageEndpoint,
     now_ms: i64,
+    cancel: &CancellationToken,
     emitter: &EventEmitter,
 ) -> Result<(), RunnerError> {
+    lease_monitor.verify(store, emitter)?;
+    let lease = lease_monitor.lease();
     let (reconcile_ops, stale_pending_ops) = {
         let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
         guard
             .abort_interrupted_runs(lease, now_ms, "interrupted prior run aborted on startup")
-            .map_err(RunnerError::from_state)?;
+            .map_err(|err| lease_monitor.map_state_err(err, emitter))?;
         let reconcile = guard
             .mark_interrupted_ops_for_reconciliation(lease, now_ms)
-            .map_err(RunnerError::from_state)?;
+            .map_err(|err| lease_monitor.map_state_err(err, emitter))?;
         let stale_pending: Vec<_> = guard
             .list_journal_entries_by_status(&lease.job_id, JournalStatus::Pending)
-            .map_err(RunnerError::from_state)?
+            .map_err(|err| lease_monitor.map_state_err(err, emitter))?
             .into_iter()
             .filter(|op| op.fencing_token < lease.fencing_token)
             .collect();
@@ -2469,11 +2956,12 @@ async fn reconcile_startup_state(
     for op in stale_pending_ops {
         transition_journal(
             store,
-            lease,
+            lease_monitor,
             &op.op_id,
             JournalStatus::Aborted,
             Some("aborted unstarted pending operation from interrupted prior run"),
             now_ms,
+            emitter,
         )?;
     }
 
@@ -2493,15 +2981,21 @@ async fn reconcile_startup_state(
 
         let mut aborted = 0usize;
         for op in &pending_ops {
+            lease_monitor.verify(store, emitter)?;
+            if cancel.is_cancelled() {
+                return Err(RunnerError::Cancelled);
+            }
             let _ = left.cleanup_temp_files(Some(&op.op_id)).await;
+            lease_monitor.verify(store, emitter)?;
             let _ = right.cleanup_temp_files(Some(&op.op_id)).await;
             transition_journal(
                 store,
-                lease,
+                lease_monitor,
                 &op.op_id,
                 JournalStatus::Aborted,
                 Some("aborted interrupted operation during startup cleanup"),
                 now_ms,
+                emitter,
             )?;
             aborted += 1;
         }
@@ -2515,19 +3009,27 @@ async fn reconcile_startup_state(
     }
 
     // Best-effort cleanup of any remaining job-scoped `.sumsync.tmp.<job8>.*` orphans
-    // (never deletes `.sumsync.swap.*` or `.sumsync.case.*`).
+    // (never deletes `.sumsync.swap.*` or `.sumsync.case.*`), gated by active lease (I12).
+    lease_monitor.verify(store, emitter)?;
+    if cancel.is_cancelled() {
+        return Err(RunnerError::Cancelled);
+    }
     let _ = left.cleanup_temp_files(None).await;
+    lease_monitor.verify(store, emitter)?;
     let _ = right.cleanup_temp_files(None).await;
     Ok(())
 }
 
 fn record_endpoint_cursors(
     store: &Arc<Mutex<StateStore>>,
-    lease: &JobLease,
+    lease_monitor: &LeaseMonitor,
     left_root: &sumsync_model::RootInfo,
     right_root: &sumsync_model::RootInfo,
     now_ms: i64,
+    emitter: &EventEmitter,
 ) -> Result<(), RunnerError> {
+    lease_monitor.verify(store, emitter)?;
+    let lease = lease_monitor.lease();
     let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
     for (side, root) in [(Side::Left, left_root), (Side::Right, right_root)] {
         let existing = guard.get_endpoint_cursor(&lease.job_id, side)?;
@@ -2541,7 +3043,7 @@ fn record_endpoint_cursors(
         };
         guard
             .upsert_endpoint_cursor(lease, &cursor)
-            .map_err(RunnerError::from_state)?;
+            .map_err(|err| lease_monitor.map_state_err(err, emitter))?;
     }
     Ok(())
 }
@@ -2549,7 +3051,7 @@ fn record_endpoint_cursors(
 #[allow(clippy::too_many_arguments)]
 fn finalize_run_record(
     store: &Arc<Mutex<StateStore>>,
-    lease: &JobLease,
+    lease_monitor: &LeaseMonitor,
     run_id: &str,
     status: RunStatus,
     counters: SyncRunCounters,
@@ -2557,6 +3059,8 @@ fn finalize_run_record(
     finished_at_ms: i64,
     emitter: &EventEmitter,
 ) -> Result<SyncRun, RunnerError> {
+    lease_monitor.verify(store, emitter)?;
+    let lease = lease_monitor.lease();
     let run = {
         let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
         guard
@@ -2568,7 +3072,7 @@ fn finalize_run_record(
                 Some(finished_at_ms),
                 error_summary,
             )
-            .map_err(RunnerError::from_state)?
+            .map_err(|err| lease_monitor.map_state_err(err, emitter))?
     };
 
     emitter.emit(ExecutionEvent::RunFinished {
@@ -2585,17 +3089,115 @@ fn finalize_run_record(
 
 fn transition_journal(
     store: &Arc<Mutex<StateStore>>,
-    lease: &JobLease,
+    lease_monitor: &LeaseMonitor,
     op_id: &str,
     status: JournalStatus,
     last_error: Option<&str>,
     now_ms: i64,
+    emitter: &EventEmitter,
 ) -> Result<(), RunnerError> {
+    lease_monitor.verify(store, emitter)?;
+    let lease = lease_monitor.lease();
     let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
     guard
         .transition_journal_status(lease, op_id, status, last_error, now_ms)
-        .map_err(RunnerError::from_state)?;
+        .map_err(|err| lease_monitor.map_state_err(err, emitter))?;
     Ok(())
+}
+
+/// Finalizes an `InProgress` journal row after cooperative cancellation (`docs/SPEC.md` §13).
+///
+/// If the row carries a valid, unexpired encrypted upload session (`upload_session_url_enc` is
+/// non-empty and `session_expires_ms > now_ms`), transitions it to [`JournalStatus::Resumable`]
+/// **without** wiping `upload_session_url_enc` and returns `Ok(true)`.
+/// Otherwise transitions it to [`JournalStatus::Aborted`] and returns `Ok(false)`.
+fn finalize_cancelled_in_progress_op(
+    store: &Arc<Mutex<StateStore>>,
+    lease_monitor: &LeaseMonitor,
+    op_id: &str,
+    now_ms: i64,
+    emitter: &EventEmitter,
+) -> Result<bool, RunnerError> {
+    lease_monitor.verify(store, emitter)?;
+    let lease = lease_monitor.lease();
+    let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+    let current = guard
+        .get_journal_entry(op_id)
+        .map_err(|err| lease_monitor.map_state_err(err, emitter))?;
+    let valid_resumable = current.as_ref().and_then(|row| {
+        let has_enc = row
+            .upload_session_url_enc
+            .as_deref()
+            .is_some_and(|bytes| !bytes.is_empty());
+        let unexpired_exp = row.session_expires_ms.filter(|&exp| exp > now_ms);
+        if has_enc {
+            unexpired_exp.map(|exp| (exp, row.bytes_transferred))
+        } else {
+            None
+        }
+    });
+
+    if let Some((session_expires_ms, bytes_transferred)) = valid_resumable {
+        guard
+            .mark_journal_resumable(
+                lease,
+                op_id,
+                None,
+                session_expires_ms,
+                bytes_transferred,
+                Some("cancelled during execution; resumable session preserved"),
+                now_ms,
+            )
+            .map_err(|err| lease_monitor.map_state_err(err, emitter))?;
+        Ok(true)
+    } else {
+        guard
+            .transition_journal_status(
+                lease,
+                op_id,
+                JournalStatus::Aborted,
+                Some("cancelled during execution"),
+                now_ms,
+            )
+            .map_err(|err| lease_monitor.map_state_err(err, emitter))?;
+        Ok(false)
+    }
+}
+
+/// Streams a target file back from `endpoint` in bounded chunks to verify `VerifyReadBack`
+/// on endpoints that do not support server-side `compute_hash`.
+async fn read_back_hash(
+    endpoint: &dyn StorageEndpoint,
+    path: &RelPath,
+    alg: HashAlgorithm,
+    cancel: &CancellationToken,
+) -> Result<ContentHash, RunnerError> {
+    if cancel.is_cancelled() {
+        return Err(RunnerError::Cancelled);
+    }
+    let mut stream = endpoint.read_stream(path, 0).await?;
+    let mut hasher = ContentHasher::new(alg);
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        if cancel.is_cancelled() {
+            return Err(RunnerError::Cancelled);
+        }
+        let read_res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(RunnerError::Cancelled),
+            res = stream.read(&mut buf) => res,
+        };
+        let n = read_res.map_err(|err| {
+            RunnerError::Storage(StorageError::Transient(format!(
+                "failed reading back target '{path}' for verification: {err}"
+            )))
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize())
 }
 
 fn build_pending_journal_entry(
@@ -2696,6 +3298,7 @@ fn select_transfer_hash_alg(
         VerifyPolicy::StreamHash | VerifyPolicy::VerifyReadBack => source_caps
             .common_hash_algorithm(target_caps)
             .or(target_caps.preferred_hash)
+            .or_else(|| target_caps.supported_hashes.first().copied())
             .or(source_caps.preferred_hash)
             .or(Some(HashAlgorithm::Blake3)),
     }

@@ -148,6 +148,10 @@ pub async fn plan_endpoints(
         })?;
     }
 
+    if cancel.is_cancelled() {
+        return Err(RunnerError::Cancelled);
+    }
+
     Ok(PlanOutcome {
         diff_plan,
         left_snapshot,

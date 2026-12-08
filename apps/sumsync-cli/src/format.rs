@@ -321,6 +321,9 @@ pub fn format_sync_outcome(job_name: &str, outcome: &SyncOutcome) -> String {
     if outcome.versions_pruned > 0 {
         let _ = writeln!(out, "  pruned_version_buckets={}", outcome.versions_pruned);
     }
+    if outcome.history_runs_pruned > 0 {
+        let _ = writeln!(out, "  pruned_history_runs={}", outcome.history_runs_pruned);
+    }
     if let Some(ref err) = run.error_summary {
         let _ = writeln!(out, "  error_summary={err}");
     }

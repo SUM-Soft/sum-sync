@@ -66,18 +66,28 @@ impl ActiveVersioning {
 /// Moves an existing victim at `rel_path` on `endpoint` into its collision-free version slot:
 /// `<version_root>/<YYYY-MM-DD_HH-MM-SS>_<run_id>/<op_id>/<rel_path>`.
 ///
+/// Calls `verify_lease` immediately before each endpoint mutation (`create_dir_all` and
+/// `move_entry_if_unchanged`) so a stale task aborts with [`RunnerError::LeaseLost`] before
+/// mutating endpoints (Invariant I12).
+///
 /// Returns the versioned [`RelPath`] on success.
-pub(crate) async fn move_to_version_folder(
+pub(crate) async fn move_to_version_folder<F>(
     endpoint: &dyn StorageEndpoint,
     versioning: &ActiveVersioning,
     op_id: &str,
     rel_path: &RelPath,
     expected_victim: &ExpectedEntryState,
-) -> Result<RelPath, RunnerError> {
+    mut verify_lease: F,
+) -> Result<RelPath, RunnerError>
+where
+    F: FnMut() -> Result<(), RunnerError>,
+{
     let dest = versioning.version_path_for(op_id, rel_path)?;
     if let Some(parent) = dest.parent() {
+        verify_lease()?;
         endpoint.create_dir_all(&parent).await?;
     }
+    verify_lease()?;
     endpoint
         .move_entry_if_unchanged(
             rel_path,
