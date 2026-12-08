@@ -18,6 +18,7 @@ pub mod events;
 pub mod executor;
 pub mod lock;
 pub mod planner;
+pub mod reconcile;
 
 mod stream;
 mod versioning;
@@ -25,7 +26,11 @@ mod versioning;
 pub use endpoint_config::EndpointConfig;
 pub use error::RunnerError;
 pub use events::{EventCallback, EventEmitter};
-pub use executor::{SyncOptions, SyncOutcome, plan_job, resolve_job, sync_endpoints, sync_job};
+pub use executor::{
+    SyncOptions, SyncOutcome, UploadSessionProtector, plan_job, resolve_job, sync_endpoints,
+    sync_job,
+};
 pub use lock::OsJobLock;
 pub use planner::{PlanOutcome, plan_endpoints};
+pub use reconcile::ReconciliationOutcome;
 pub use sumsync_state::RetentionPolicy;

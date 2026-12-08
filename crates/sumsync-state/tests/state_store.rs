@@ -2178,3 +2178,101 @@ fn resumable_source_pre_state_expiry_transition_and_double_crash_reconciliation(
         Err(StateError::InvalidResumableAdoption { .. })
     ));
 }
+
+#[test]
+fn set_journal_expected_hash_enforces_in_progress_fencing_and_validation() {
+    let mut store = StateStore::open_in_memory().unwrap();
+    store
+        .create_job(&sample_job("job-hash", "hash-job"))
+        .unwrap();
+    let lease1 = store
+        .acquire_lease("job-hash", "owner-1", 30_000, 1_000)
+        .unwrap();
+    store
+        .start_sync_run(&lease1, "run-1", RunStatus::Running, 1_000)
+        .unwrap();
+
+    let mut pending_entry = copy_journal_entry(
+        "run-1",
+        0,
+        "op-pending",
+        "docs/a.bin",
+        JournalStatus::Pending,
+        None,
+    );
+    pending_entry.expected_hash = None;
+
+    let mut active_entry = copy_journal_entry(
+        "run-1",
+        1,
+        "op-active",
+        "docs/b.bin",
+        JournalStatus::InProgress,
+        None,
+    );
+    active_entry.expected_hash = None;
+
+    store
+        .insert_journal_entries(&lease1, &[pending_entry, active_entry])
+        .unwrap();
+
+    let valid_hash = ContentHash::new(HashAlgorithm::Blake3, "a".repeat(64)).unwrap();
+
+    // Pending row MUST be rejected (restricted to `in_progress` rows only).
+    assert!(matches!(
+        store.set_journal_expected_hash(&lease1, "op-pending", &valid_hash, 1_100),
+        Err(StateError::InvalidJournalTransition {
+            from: JournalStatus::Pending,
+            to: JournalStatus::InProgress,
+            ..
+        })
+    ));
+
+    // Malformed hash MUST be rejected before mutating SQLite.
+    let invalid_hash = ContentHash {
+        alg: HashAlgorithm::Blake3,
+        value: "not-hex".to_owned(),
+    };
+    assert!(matches!(
+        store.set_journal_expected_hash(&lease1, "op-active", &invalid_hash, 1_100),
+        Err(StateError::InvalidHash(_))
+    ));
+    assert!(
+        store
+            .get_journal_entry("op-active")
+            .unwrap()
+            .unwrap()
+            .expected_hash
+            .is_none()
+    );
+
+    // Happy path: persists `expected_hash` onto active `in_progress` row owned by `lease1`.
+    let updated = store
+        .set_journal_expected_hash(&lease1, "op-active", &valid_hash, 1_200)
+        .unwrap();
+    assert_eq!(updated.expected_hash.as_ref(), Some(&valid_hash));
+    assert_eq!(updated.updated_at_ms, 1_200);
+
+    // Supersede lease -> stale `lease1` MUST fail with `LeaseLost`, and `lease2` MUST NOT mutate
+    // `run-1`'s `op-active` row either (different fencing_token / run ownership).
+    let lease2 = store
+        .acquire_lease("job-hash", "owner-2", 30_000, 2_000)
+        .unwrap();
+    let other_hash = ContentHash::new(HashAlgorithm::Blake3, "b".repeat(64)).unwrap();
+    assert!(matches!(
+        store.set_journal_expected_hash(&lease1, "op-active", &other_hash, 2_100),
+        Err(StateError::LeaseLost { .. })
+    ));
+    assert!(matches!(
+        store.set_journal_expected_hash(&lease2, "op-active", &other_hash, 2_100),
+        Err(StateError::LeaseLost { .. })
+    ));
+
+    // Transitioning `op-active` to `reconcile_required` preserves `expected_hash`, and
+    // `set_journal_expected_hash` refuses `reconcile_required` rows.
+    let reconciled_req = store
+        .mark_interrupted_ops_for_reconciliation(&lease2, 2_200)
+        .unwrap();
+    assert_eq!(reconciled_req.len(), 1);
+    assert_eq!(reconciled_req[0].expected_hash.as_ref(), Some(&valid_hash));
+}

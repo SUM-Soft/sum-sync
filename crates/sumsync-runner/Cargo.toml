@@ -12,6 +12,7 @@ authors.workspace = true
 [dependencies]
 blake3.workspace = true
 fs4.workspace = true
+secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sumsync-engine = { path = "../sumsync-engine" }
@@ -26,8 +27,8 @@ uuid.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true
+proptest.workspace = true
 rusqlite.workspace = true
-secrecy.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 
 [lints]
