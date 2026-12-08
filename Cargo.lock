@@ -885,6 +885,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "fs4",
+ "proptest",
  "rusqlite",
  "secrecy",
  "serde",

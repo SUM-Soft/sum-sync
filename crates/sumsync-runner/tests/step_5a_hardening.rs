@@ -1948,14 +1948,6 @@ async fn post_run_prune_history_prunes_old_terminal_runs_and_preserves_protected
         );
         seed_run(
             &mut guard,
-            "run-old-resumable",
-            old_ts + 30,
-            RunStatus::Aborted,
-            "op-old-resumable",
-            JournalStatus::Resumable,
-        );
-        seed_run(
-            &mut guard,
             "run-recent-overflow",
             recent_ts,
             RunStatus::Completed,
@@ -1989,10 +1981,10 @@ async fn post_run_prune_history_prunes_old_terminal_runs_and_preserves_protected
 
     let policy = RetentionPolicy {
         retention_days: 90,
-        max_runs: 5,
+        max_runs: 6,
     };
 
-    // 1. Failed run MUST NOT run `prune_history` (all 6 seeded runs stay intact).
+    // 1. Failed run MUST NOT run `prune_history` (all 5 seeded runs stay intact).
     right.fail_on_op_index(0);
     let failed_outcome = sync_endpoints(
         Arc::clone(&store),
@@ -2189,6 +2181,70 @@ async fn post_run_prune_history_prunes_old_terminal_runs_and_preserves_protected
                     Some("still has in_progress row"),
                 )
                 .unwrap();
+            // Seed an old (>90d) terminal run still holding an active `resumable` row
+            // right before `prune_history` runs (Step 5b otherwise aborts no-longer-planned
+            // resumable rows prior to `RunFinished`); `prune_history` MUST NEVER prune it.
+            guard
+                .start_sync_run(
+                    &active_lease,
+                    "run-old-resumable",
+                    RunStatus::Running,
+                    old_ts + 30,
+                )
+                .unwrap();
+            let rp = RelPath::new("run-old-resumable.txt").unwrap();
+            guard
+                .insert_journal_entries(
+                    &active_lease,
+                    &[NewJournalEntry {
+                        run_id: "run-old-resumable".to_owned(),
+                        op_index: 0,
+                        op_id: "op-old-resumable".to_owned(),
+                        action_group_id: None,
+                        resumed_from_op_id: None,
+                        rel_path: rp.clone(),
+                        action: Action::Copy {
+                            from: Side::Left,
+                            to: Side::Right,
+                            path: rp,
+                            expected_target: ExpectedEntryState::absent(),
+                            action_group_id: None,
+                        },
+                        status: JournalStatus::InProgress,
+                        source_pre_state: None,
+                        target_pre_state: Some(ExpectedEntryState::absent()),
+                        expected_size: Some(10),
+                        expected_hash: None,
+                        upload_session_url_enc: Some(b"aead-seeded-envelope".to_vec()),
+                        session_expires_ms: Some(now_ms + 3_600_000),
+                        bytes_transferred: 5,
+                        total_bytes: 10,
+                        last_error: None,
+                        updated_at_ms: old_ts + 30,
+                    }],
+                )
+                .unwrap();
+            guard
+                .mark_journal_resumable(
+                    &active_lease,
+                    "op-old-resumable",
+                    None,
+                    now_ms + 3_600_000,
+                    5,
+                    Some("paused"),
+                    old_ts + 31,
+                )
+                .unwrap();
+            guard
+                .update_sync_run(
+                    &active_lease,
+                    "run-old-resumable",
+                    RunStatus::Aborted,
+                    SyncRunCounters::default(),
+                    Some(old_ts + 35),
+                    Some("still has resumable row"),
+                )
+                .unwrap();
         }
     });
 
@@ -2210,13 +2266,13 @@ async fn post_run_prune_history_prunes_old_terminal_runs_and_preserves_protected
     assert_eq!(completed.run.status, RunStatus::Completed);
     assert!(injected_protected.load(Ordering::Acquire));
     // Terminal runs ordered newest-first by `(fencing_token DESC, started_at_ms DESC, run_id DESC)`:
-    // 1. `completed.run.run_id` (kept: top-5)
-    // 2. `run-reconcile-protected` (PROTECTED: has `reconcile_required` op; also top-5)
-    // 3. `run-in-progress-protected` (PROTECTED: has `in_progress` op; also top-5)
-    // 4. `failed_outcome.run.run_id` (kept: top-5)
-    // 5. `run-recent-kept` (kept: top-5, 2d old)
-    // 6. `run-recent-overflow` (PRUNED: outside max_runs=5)
-    // 7. `run-old-resumable` (PROTECTED: has `resumable` op)
+    // 1. `completed.run.run_id` (kept: top-6)
+    // 2. `run-old-resumable` (PROTECTED: >90d old, saved ONLY by `resumable` op)
+    // 3. `run-reconcile-protected` (PROTECTED: >90d old, saved ONLY by `reconcile_required` op)
+    // 4. `run-in-progress-protected` (PROTECTED: >90d old, saved ONLY by `in_progress` op)
+    // 5. `failed_outcome.run.run_id` (kept: top-6)
+    // 6. `run-recent-kept` (kept: top-6, 2d old)
+    // 7. `run-recent-overflow` (PRUNED: outside max_runs=6)
     // 8. `run-old-superseded` (PRUNED: >90d old + terminal `superseded`)
     // 9. `run-old-aborted` (PRUNED: >90d old + terminal `aborted`)
     // 10. `run-old-completed` (PRUNED: >90d old + terminal `done`)

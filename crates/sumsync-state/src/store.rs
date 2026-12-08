@@ -1340,6 +1340,61 @@ impl StateStore {
         Ok(updated)
     }
 
+    /// Persists the pre-commit verified `expected_hash` onto an actively executing `'in_progress'`
+    /// `transfer_journal` row owned by `lease` strictly before target atomic commit
+    /// (`docs/specs/state.md` §7.4, Invariant I3).
+    ///
+    /// Rejects non-`'in_progress'` rows, stale/superseded fencing leases, non-active runs, and
+    /// malformed [`ContentHash`] digests.
+    pub fn set_journal_expected_hash(
+        &mut self,
+        lease: &JobLease,
+        op_id: &str,
+        expected_hash: &ContentHash,
+        now_ms: i64,
+    ) -> Result<TransferJournalEntry, StateError> {
+        expected_hash.validate()?;
+
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_lease_tx(&tx, lease)?;
+
+        let existing = load_journal_for_job_tx(&tx, &lease.job_id, op_id)?;
+        ensure_active_run_for_lease_tx(&tx, &existing.run_id, lease)?;
+        if existing.status != JournalStatus::InProgress {
+            return Err(StateError::InvalidJournalTransition {
+                op_id: op_id.to_owned(),
+                from: existing.status,
+                to: JournalStatus::InProgress,
+            });
+        }
+        if existing.fencing_token != lease.fencing_token {
+            return Err(StateError::LeaseLost {
+                job_id: lease.job_id.clone(),
+                fencing_token: lease.fencing_token,
+            });
+        }
+
+        tx.execute(
+            "UPDATE transfer_journal
+             SET expected_hash_alg = ?2,
+                 expected_hash_value = ?3,
+                 updated_at_ms = ?4
+             WHERE op_id = ?1",
+            params![
+                op_id,
+                hash_alg_to_str(expected_hash.alg),
+                expected_hash.value,
+                now_ms,
+            ],
+        )?;
+
+        let updated = load_journal_for_job_tx(&tx, &lease.job_id, op_id)?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
     /// Transitions an `'in_progress'` or `'reconcile_required'` upload operation to `'resumable'`,
     /// ensuring an encrypted upload session envelope and expiration timestamp are stored.
     #[allow(clippy::too_many_arguments)]

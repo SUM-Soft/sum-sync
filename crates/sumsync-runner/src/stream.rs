@@ -34,6 +34,20 @@ impl StreamHashState {
         self.bytes_read.load(Ordering::Acquire)
     }
 
+    pub(crate) fn update_prefix(&self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        {
+            let mut guard = self.hasher.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(ref mut hasher) = *guard {
+                hasher.update(chunk);
+            }
+        }
+        self.bytes_read
+            .fetch_add(chunk.len() as u64, Ordering::AcqRel);
+    }
+
     pub(crate) fn finalize_hash(&self) -> Option<ContentHash> {
         let mut guard = self.hasher.lock().unwrap_or_else(PoisonError::into_inner);
         guard.take().map(ContentHasher::finalize)
@@ -63,13 +77,14 @@ impl HashingProgressStream {
         emitter: EventEmitter,
         cancel: CancellationToken,
     ) -> Self {
+        let last_emitted_bytes = state.bytes_read();
         Self {
             inner,
             state,
             op_id,
             path,
             total_bytes,
-            last_emitted_bytes: 0,
+            last_emitted_bytes,
             emitter,
             cancel,
         }
