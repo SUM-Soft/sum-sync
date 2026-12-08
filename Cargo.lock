@@ -885,6 +885,8 @@ dependencies = [
  "async-trait",
  "blake3",
  "fs4",
+ "rusqlite",
+ "secrecy",
  "serde",
  "serde_json",
  "sumsync-engine",

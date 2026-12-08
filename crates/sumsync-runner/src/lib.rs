@@ -28,3 +28,4 @@ pub use events::{EventCallback, EventEmitter};
 pub use executor::{SyncOptions, SyncOutcome, plan_job, resolve_job, sync_endpoints, sync_job};
 pub use lock::OsJobLock;
 pub use planner::{PlanOutcome, plan_endpoints};
+pub use sumsync_state::RetentionPolicy;
