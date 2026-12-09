@@ -33,9 +33,9 @@ pub use error::StateError;
 pub use schema::{BUSY_TIMEOUT_MS, CURRENT_SCHEMA_VERSION};
 pub use store::StateStore;
 pub use types::{
-    AuditInsertStats, BaselineMutation, DEFAULT_LEASE_TTL_MS, EndpointCursor, JobLease,
-    JobLockRecord, JobRecord, NewAuditEvent, NewJob, NewJournalEntry, PruneStats, RemoteItemRecord,
-    RetentionPolicy, RunAuditEvent, RunStatus, SchemaMigrationRecord, SyncRun, SyncRunCounters,
-    TransferJournalEntry, UpsertRemoteItem, is_terminal_journal_status,
-    is_valid_journal_transition,
+    AuditInsertStats, BaselineMutation, DEFAULT_LEASE_TTL_MS, EndpointCursor,
+    IncompleteGroupJournalTransition, JobLease, JobLockRecord, JobRecord, NewAuditEvent, NewJob,
+    NewJournalEntry, PruneStats, RemoteItemRecord, RetentionPolicy, RunAuditEvent, RunStatus,
+    SchemaMigrationRecord, SyncRun, SyncRunCounters, TransferJournalEntry, UpsertRemoteItem,
+    is_terminal_journal_status, is_valid_journal_transition,
 };

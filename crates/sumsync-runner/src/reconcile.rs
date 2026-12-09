@@ -36,7 +36,10 @@ use sumsync_model::{
     EndpointCapabilities, EntryKind, ExecutionEvent, ExpectedEntryState, FileEntry, FilterDecision,
     HashAlgorithm, JournalStatus, RelPath, Side, SymlinkPolicy, VerifyPolicy,
 };
-use sumsync_state::{BaselineMutation, JobRecord, NewAuditEvent, StateStore, TransferJournalEntry};
+use sumsync_state::{
+    BaselineMutation, IncompleteGroupJournalTransition, JobRecord, NewAuditEvent, StateStore,
+    TransferJournalEntry,
+};
 use sumsync_storage::{
     ContentHasher, SWAP_PREFIX, ScanResult, StorageEndpoint, StorageError, case_file_name,
     job_prefix,
@@ -533,8 +536,9 @@ impl<'a> ReconcileCtx<'a> {
                 descendants_deepest_first,
                 ..
             } => {
-                // Standalone ReplaceSubtree without a follow-up op cannot commit baseline;
-                // restore versioned subtree no-clobber and abort.
+                // Standalone ReplaceSubtree without a follow-up op cannot commit replacement
+                // baseline; restore versioned subtree no-clobber and forget any irreversibly
+                // deleted unversioned entries atomically with aborting the op.
                 let prior_ver = self.prior_versioning(&op.run_id);
                 self.restore_replace_subtree_no_clobber(
                     *target_side,
@@ -544,11 +548,34 @@ impl<'a> ReconcileCtx<'a> {
                     descendants_deepest_first,
                 )
                 .await?;
-                self.transition_op(
-                    &op.op_id,
-                    JournalStatus::Aborted,
-                    Some("aborted standalone ReplaceSubtree without follow-up replacement"),
-                )?;
+                let mut irreversible_deletes = BTreeSet::new();
+                self.collect_irreversible_pre_replace_deletes(
+                    op,
+                    prior_ver.as_ref(),
+                    &mut irreversible_deletes,
+                )
+                .await?;
+                let delete_vec: Vec<RelPath> = irreversible_deletes.into_iter().collect();
+                let transition = [IncompleteGroupJournalTransition::Terminal {
+                    op_id: &op.op_id,
+                    status: JournalStatus::Aborted,
+                    last_error: Some(
+                        "aborted standalone ReplaceSubtree without follow-up replacement",
+                    ),
+                }];
+                self.verify_lease()?;
+                {
+                    let lease = self.lease_monitor.lease();
+                    let mut guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                    guard
+                        .finalize_incomplete_group_reconciliation(
+                            lease,
+                            &transition,
+                            &delete_vec,
+                            self.now_ms,
+                        )
+                        .map_err(|err| self.lease_monitor.map_state_err(err, self.emitter))?;
+                }
                 self.outcome.aborted += 1;
                 Ok(())
             }
@@ -1315,12 +1342,58 @@ impl<'a> ReconcileCtx<'a> {
             })
             .collect();
 
-        // Phase 1: Execute ALL endpoint cleanup / victim restore / pre-step rollbacks in reverse
-        // order BEFORE transitioning ANY SQLite journal rows to terminal status. If a transient
-        // storage error, cancellation, or crash interrupts an earlier `Done` pre-step rollback,
-        // the group's `Pending`/`ReconcileRequired` rows remain intact so the next startup retries
-        // cleanly (Invariants I2/I3).
+        // Phase 1a: Roll back any newly created EMPTY `CreateDir` entries (`Done` or
+        // `ReconcileRequired`, deepest-first) BEFORE rolling back `Move` / `PreReplaceDelete`
+        // pre-steps. For `KeepBothRename` directory conflicts (`CreateDir(winner, conflict_dir)`
+        // + `Move(loser, path -> conflict_dir)`), removing the empty `conflict_dir` on the winner
+        // side first prevents orphan conflict directories AND unblocks no-clobber rollback of the
+        // loser `Move` (and `delete_entry_if_unchanged` refuses to remove non-empty directories,
+        // guaranteeing zero data loss if any file already landed inside, I2/I3).
+        let mut created_dirs: Vec<(&TransferJournalEntry, Side, &RelPath)> = members
+            .iter()
+            .filter_map(|m| {
+                if !matches!(
+                    m.status,
+                    JournalStatus::Done | JournalStatus::ReconcileRequired
+                ) {
+                    return None;
+                }
+                let Action::CreateDir { side, path, .. } = &m.action else {
+                    return None;
+                };
+                let was_existing_dir = m
+                    .target_pre_state
+                    .as_ref()
+                    .is_some_and(|pre| pre.exists && pre.kind == Some(EntryKind::Directory));
+                if was_existing_dir {
+                    return None;
+                }
+                Some((m, *side, path))
+            })
+            .collect();
+        created_dirs.sort_by(|a, b| {
+            b.2.depth()
+                .cmp(&a.2.depth())
+                .then_with(|| b.2.as_str().cmp(a.2.as_str()))
+        });
+        for (_m, side, path) in created_dirs {
+            self.check_lease_and_cancel()?;
+            self.rollback_empty_created_dir(side, path).await?;
+        }
+
+        // Phase 1b: Execute ALL remaining endpoint cleanup / victim restore / pre-step rollbacks
+        // in reverse order BEFORE transitioning ANY SQLite journal rows to terminal status. If a
+        // transient storage error, cancellation, or crash interrupts an earlier `Done` pre-step
+        // rollback, the group's `Pending`/`ReconcileRequired` rows remain intact so the next
+        // startup retries cleanly (Invariants I2/I3).
+        //
+        // When `VersioningPolicy::PermanentDelete` (`prior_ver.is_none()`) irreversibly deleted
+        // old target entries during a `PreReplaceDelete` or `ReplaceSubtree` pre-step, record
+        // those confirmed-absent target paths to forget atomically in Phase 2 so the next fresh
+        // scan does not misclassify SumSync's own pre-replace delete as a concurrent target delete
+        // (`ModifyDelete` false conflict or silent deletion of source's replacement, I2/I3).
         let mut deferred_transitions: Vec<DeferredGroupTransition> = Vec::new();
+        let mut irreversible_baseline_deletes: BTreeSet<RelPath> = BTreeSet::new();
         for m in members.iter().rev() {
             self.check_lease_and_cancel()?;
             match m.status {
@@ -1333,6 +1406,12 @@ impl<'a> ReconcileCtx<'a> {
                             &keep_both_loser_moves,
                         )
                         .await?;
+                    self.collect_irreversible_pre_replace_deletes(
+                        m,
+                        prior_ver.as_ref(),
+                        &mut irreversible_baseline_deletes,
+                    )
+                    .await?;
                     deferred_transitions.push(transition);
                 }
                 JournalStatus::Pending => {
@@ -1351,22 +1430,68 @@ impl<'a> ReconcileCtx<'a> {
                         &keep_both_loser_moves,
                     )
                     .await?;
+                    self.collect_irreversible_pre_replace_deletes(
+                        m,
+                        prior_ver.as_ref(),
+                        &mut irreversible_baseline_deletes,
+                    )
+                    .await?;
                 }
                 _ => {}
             }
         }
 
-        // Phase 2: All endpoint rollbacks succeeded — now commit the deferred SQLite transitions.
-        for transition in deferred_transitions {
-            match transition {
+        // Phase 2: All endpoint rollbacks succeeded — atomically commit all deferred SQLite
+        // journal transitions AND any irreversible pre-replace baseline deletes in ONE fenced tx.
+        let tx_transitions: Vec<IncompleteGroupJournalTransition<'_>> = deferred_transitions
+            .iter()
+            .map(|t| match t {
                 DeferredGroupTransition::Transition {
                     op_id,
                     status,
                     last_error,
+                    ..
+                } => IncompleteGroupJournalTransition::Terminal {
+                    op_id: op_id.as_str(),
+                    status: *status,
+                    last_error: Some(*last_error),
+                },
+                DeferredGroupTransition::MarkResumable {
+                    op,
+                    session_expires_ms,
+                    last_error,
+                } => IncompleteGroupJournalTransition::Resumable {
+                    op_id: op.op_id.as_str(),
+                    session_expires_ms: *session_expires_ms,
+                    bytes_transferred: op.bytes_transferred,
+                    last_error: Some(*last_error),
+                },
+            })
+            .collect();
+        let baseline_delete_vec: Vec<RelPath> = irreversible_baseline_deletes.into_iter().collect();
+
+        if !tx_transitions.is_empty() || !baseline_delete_vec.is_empty() {
+            self.verify_lease()?;
+            let lease = self.lease_monitor.lease();
+            let mut guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            guard
+                .finalize_incomplete_group_reconciliation(
+                    lease,
+                    &tx_transitions,
+                    &baseline_delete_vec,
+                    self.now_ms,
+                )
+                .map_err(|err| self.lease_monitor.map_state_err(err, self.emitter))?;
+        }
+
+        for transition in deferred_transitions {
+            match transition {
+                DeferredGroupTransition::Transition {
+                    status,
                     count_in_outcome,
                     recovery_audit,
+                    ..
                 } => {
-                    self.transition_op(&op_id, status, Some(last_error))?;
                     if count_in_outcome {
                         match status {
                             JournalStatus::Aborted => self.outcome.aborted += 1,
@@ -1384,17 +1509,105 @@ impl<'a> ReconcileCtx<'a> {
                         );
                     }
                 }
-                DeferredGroupTransition::MarkResumable {
-                    op,
-                    session_expires_ms,
-                    last_error,
-                } => {
-                    self.mark_op_resumable(&op, session_expires_ms, Some(last_error))?;
+                DeferredGroupTransition::MarkResumable { .. } => {
                     self.outcome.resumable += 1;
                 }
             }
         }
 
+        Ok(())
+    }
+
+    /// Removes an empty directory newly created by an incomplete compound group's `CreateDir`
+    /// step (`KeepBothRename` conflict directory or `PreReplaceDelete + CreateDir`).
+    ///
+    /// Strictly safe: relies on `delete_entry_if_unchanged`'s non-empty directory guard so any
+    /// directory that already holds a landed child or user file is left untouched (`PreconditionFailed`).
+    async fn rollback_empty_created_dir(
+        &self,
+        side: Side,
+        path: &RelPath,
+    ) -> Result<(), RunnerError> {
+        let ep = self.endpoint(side);
+        let Some(entry) = ep.stat(path).await? else {
+            return Ok(());
+        };
+        if entry.kind != EntryKind::Directory {
+            return Ok(());
+        }
+        self.verify_lease()?;
+        match ep
+            .delete_entry_if_unchanged(path, &ExpectedEntryState::from_entry(&entry))
+            .await
+        {
+            Ok(()) | Err(StorageError::PreconditionFailed { .. }) => Ok(()),
+            Err(err) => Err(RunnerError::Storage(err)),
+        }
+    }
+
+    /// Collects baseline paths that were irreversibly removed from their target endpoint by an
+    /// unversioned (`VersioningPolicy::PermanentDelete`) `PreReplaceDelete` or `ReplaceSubtree`
+    /// step inside an incomplete compound group (`docs/specs/state.md` §7.4).
+    ///
+    /// Leaving those stale baseline rows in place while the target entry is permanently absent
+    /// would cause the next fresh scan to misclassify SumSync's own pre-replace delete as an
+    /// independent target deletion (`ModifyDelete` false conflict or silent deletion of source's
+    /// replacement under `PreferLeft`/`PreferRight`, violating Invariants I2 & I3).
+    async fn collect_irreversible_pre_replace_deletes(
+        &self,
+        op: &TransferJournalEntry,
+        prior_ver: Option<&ActiveVersioning>,
+        out: &mut BTreeSet<RelPath>,
+    ) -> Result<(), RunnerError> {
+        match &op.action {
+            Action::Delete {
+                side,
+                path,
+                pre_replace: true,
+                ..
+            } => {
+                if prior_ver.is_none() && self.endpoint(*side).stat(path).await?.is_none() {
+                    out.insert(path.clone());
+                }
+            }
+            Action::ReplaceSubtree {
+                target_side,
+                path,
+                descendants_deepest_first,
+                ..
+            } => {
+                let unversioned_empty_dir_fallback = prior_ver.is_some()
+                    && !self.caps(*target_side).supports_dir_move
+                    && descendants_deepest_first
+                        .iter()
+                        .all(|(_, kind)| *kind == EntryKind::Directory);
+                if prior_ver.is_some() && !unversioned_empty_dir_fallback {
+                    return Ok(());
+                }
+                let ep = self.endpoint(*target_side);
+                let root_absent = ep.stat(path).await?.is_none();
+                if root_absent {
+                    out.insert(path.clone());
+                    let baseline = {
+                        let guard = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+                        guard
+                            .load_baseline(&self.job.job_id)
+                            .map_err(|err| self.lease_monitor.map_state_err(err, self.emitter))?
+                    };
+                    for b_path in baseline.keys() {
+                        if b_path.is_descendant_of(path) {
+                            out.insert(b_path.clone());
+                        }
+                    }
+                }
+                for (desc_path, _) in descendants_deepest_first {
+                    if root_absent || ep.stat(desc_path).await?.is_none() {
+                        out.insert(desc_path.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -2919,9 +3132,10 @@ impl<'a> ReconcileCtx<'a> {
             return Ok(false);
         };
         // Fast path (`supports_dir_move == true`): entire directory was moved to `vpath`.
-        if self
-            .restore_versioned_victim_no_clobber(side, Some(ver), op_id, path)
-            .await?
+        if self.caps(side).supports_dir_move
+            && self
+                .restore_versioned_victim_no_clobber(side, Some(ver), op_id, path)
+                .await?
         {
             return Ok(true);
         }

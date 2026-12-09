@@ -26,6 +26,7 @@
 ### 8.3 Post-Copy Content Verification (`VerifyPolicy`)
 - **`StreamHash` (default):** Compute streaming `Blake3` (integrity hash on local/streaming copies) or `QuickXor` (provider checksum for OneDrive), assert `bytes_written == expected_size`, verify target hash when returned by endpoint, and record verified hash in baseline.
 - **`VerifyReadBack`:** For local/temp-based endpoints, `write_stream` re-reads `.sumsync.tmp.<job8>.<op_id>` from disk and verifies `Blake3` hash against the exact source hash returned by `before_commit` **BEFORE** atomic rename! For remote endpoints, calls `compute_hash` on target before committing baseline.
+- **`SizeOnly` (explicit opt-in):** Asserts `bytes_written == expected_size` without target-side hash verification. When paired with `CompareMethod::ContentHashAlways`, the runner still computes the common streaming source hash while transferring so `baseline_entries.hash` is populated and immediate re-planning stays idempotent (**I1**).
 
 ### 8.4 Collision-Free Versioning Before Destructive Operations
 - When `VersioningPolicy::MoveToTrashFolder` is active, `Delete`, overwriting `Copy`, `PreReplaceDelete`, and `ReplaceSubtree` FIRST move the existing victim (file or entire directory subtree) to:

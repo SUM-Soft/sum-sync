@@ -764,16 +764,19 @@ fn fast_path_matches_both_sides(
     right: &FileEntry,
     base_entry: Option<&BaselineEntry>,
 ) -> bool {
-    if state.compare_ctx.compare_method != CompareMethod::HashIfAvailable {
+    if state.compare_ctx.compare_method == CompareMethod::ContentHashAlways {
         return false;
     }
     let Some(base) = base_entry else {
         return false;
     };
-    // Never bypass live hash comparison when `baseline.hash` is missing but either side
-    // carries a pre-fetched content hash (prevents skipping differing content or mismatched
-    // hash algorithms under Invariants I2 & I7).
-    if base.hash.is_none() && (left.hash.is_some() || right.hash.is_some()) {
+    // Under `HashIfAvailable`, never bypass live hash comparison when `baseline.hash` is missing
+    // but either side carries a pre-fetched content hash (prevents skipping differing content or
+    // mismatched hash algorithms under Invariants I2 & I7).
+    if state.compare_ctx.compare_method == CompareMethod::HashIfAvailable
+        && base.hash.is_none()
+        && (left.hash.is_some() || right.hash.is_some())
+    {
         return false;
     }
     matches_baseline_fast_path(Side::Left, left, base, &state.compare_ctx)
