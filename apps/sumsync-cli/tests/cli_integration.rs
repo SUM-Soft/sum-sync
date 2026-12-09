@@ -2016,3 +2016,398 @@ fn cli_conflicts_resolve_ancestor_createdir_compound_group_and_safety_guards() {
     assert_eq!(plan_json["summary"]["actions"], 0);
     assert_eq!(plan_json["summary"]["conflicts"], 0);
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_versions_list_and_restore_end_to_end() {
+    let env = CliTestEnv::new("versions-e2e");
+    let job_id = create_local_two_way_job(&env, "Versions-CLI");
+
+    // 1. Empty job with no versions yet lists cleanly without creating any lock file.
+    let empty_list = env.run(&["versions", "list", "Versions-CLI", "--json"]);
+    assert!(
+        empty_list.status.success(),
+        "empty versions list failed: {}",
+        String::from_utf8_lossy(&empty_list.stderr)
+    );
+    let empty_json: Value = serde_json::from_slice(&empty_list.stdout).unwrap();
+    assert_eq!(empty_json["job_id"], job_id);
+    assert_eq!(empty_json["job_name"], "Versions-CLI");
+    assert_eq!(empty_json["version_folder"], ".sumsync-versions");
+    assert_eq!(empty_json["snapshots"].as_array().unwrap().len(), 0);
+    assert!(
+        !env.state_db
+            .parent()
+            .unwrap()
+            .join("locks")
+            .join(format!("{job_id}.lock"))
+            .exists(),
+        "read-only versions list must not create OS lock files"
+    );
+
+    // 2. Seed initial synced files, then overwrite & delete to produce real `.sumsync-versions`
+    //    snapshots on BOTH sides, plus deterministic same-second multi-op buckets.
+    write_file(&env.left, "doc.txt", b"doc-v1");
+    write_file(&env.left, "docs/guide.txt", b"guide-v1");
+    let s1 = env.run(&["sync", "Versions-CLI", "--json"]);
+    assert!(
+        s1.status.success(),
+        "{}",
+        String::from_utf8_lossy(&s1.stderr)
+    );
+
+    // Overwrite `doc.txt` on Left -> Right gets a snapshot of `doc-v1`; delete `docs/guide.txt`
+    // on Left -> Right gets a snapshot of `guide-v1`.
+    write_file(&env.left, "doc.txt", b"doc-v2-longer");
+    fs::remove_file(env.left.join("docs/guide.txt")).unwrap();
+    let s2 = env.run(&["sync", "Versions-CLI", "--json"]);
+    assert!(
+        s2.status.success(),
+        "{}",
+        String::from_utf8_lossy(&s2.stderr)
+    );
+    let s2_json: Value = serde_json::from_slice(&s2.stdout).unwrap();
+    let run2_id = s2_json["run"]["run_id"].as_str().unwrap().to_owned();
+
+    // Now overwrite `doc.txt` on Right -> Left gets a snapshot of `doc-v2-longer`!
+    write_file(&env.right, "doc.txt", b"doc-v3-from-right");
+    let s3 = env.run(&["sync", "Versions-CLI", "--json"]);
+    assert!(
+        s3.status.success(),
+        "{}",
+        String::from_utf8_lossy(&s3.stderr)
+    );
+    let s3_json: Value = serde_json::from_slice(&s3.stdout).unwrap();
+    let run3_id = s3_json["run"]["run_id"].as_str().unwrap().to_owned();
+
+    // 3. `versions list` (human-readable + `--json`, resolved by job_id, plus `--side` / `--path`).
+    let list_text = env.run(&["versions", "list", "Versions-CLI"]);
+    assert!(list_text.status.success());
+    let text_out = String::from_utf8_lossy(&list_text.stdout);
+    assert!(text_out.contains("doc.txt"));
+    assert!(text_out.contains("docs/guide.txt"));
+
+    let list_json_out = env.run(&["versions", "list", &job_id, "--json"]);
+    assert!(list_json_out.status.success());
+    let list_json: Value = serde_json::from_slice(&list_json_out.stdout).unwrap();
+    let snaps = list_json["snapshots"].as_array().unwrap();
+    assert_eq!(snaps.len(), 3, "expected 3 snapshots, got {snaps:?}");
+    // Newest-first: Run 3 (`doc.txt` on Left) MUST come before Run 2 snapshots on Right!
+    assert_eq!(snaps[0]["run_id"], run3_id);
+    assert_eq!(snaps[0]["side"], "left");
+    assert_eq!(snaps[0]["rel_path"], "doc.txt");
+    assert_eq!(snaps[0]["kind"], "file");
+    assert_eq!(snaps[0]["size"], b"doc-v2-longer".len());
+
+    // `--side right` and `--path docs` filtering.
+    let filtered = env.run(&[
+        "versions",
+        "list",
+        "Versions-CLI",
+        "--side",
+        "right",
+        "--path",
+        "docs",
+        "--json",
+    ]);
+    assert!(filtered.status.success());
+    let filtered_json: Value = serde_json::from_slice(&filtered.stdout).unwrap();
+    assert_eq!(filtered_json["side_filter"], "right");
+    assert_eq!(filtered_json["path_filter"], "docs");
+    let fsnaps = filtered_json["snapshots"].as_array().unwrap();
+    assert_eq!(fsnaps.len(), 1);
+    assert_eq!(fsnaps[0]["rel_path"], "docs/guide.txt");
+
+    // 4. Fail-closed when `--side` is omitted and `doc.txt` exists on BOTH Left and Right.
+    let ambig = env.run(&["versions", "restore", "Versions-CLI", "doc.txt"]);
+    assert!(!ambig.status.success());
+    let ambig_err = String::from_utf8_lossy(&ambig.stderr);
+    assert!(
+        ambig_err.contains("--side"),
+        "expected --side guidance, got: {ambig_err}"
+    );
+
+    // 5. Atomic restore of deleted `docs/guide.txt` (only on Right -> unambiguous without `--side`).
+    let restore_del = env.run(&[
+        "versions",
+        "restore",
+        "Versions-CLI",
+        "docs/guide.txt",
+        "--json",
+    ]);
+    assert!(
+        restore_del.status.success(),
+        "restore deleted failed: {}",
+        String::from_utf8_lossy(&restore_del.stderr)
+    );
+    let del_json: Value = serde_json::from_slice(&restore_del.stdout).unwrap();
+    assert_eq!(del_json["side"], "right");
+    assert_eq!(del_json["restored_to"], "docs/guide.txt");
+    assert_eq!(del_json["overwritten"], false);
+    assert_eq!(del_json["original_snapshot_intact"], true);
+    assert!(del_json["verified_hash"]["value"].is_string());
+    assert_eq!(
+        fs::read(env.right.join("docs/guide.txt")).unwrap(),
+        b"guide-v1"
+    );
+    // Verify original snapshot still present in `versions list`.
+    let after_del_list = env.run(&[
+        "versions",
+        "list",
+        "Versions-CLI",
+        "--side",
+        "right",
+        "--path",
+        "docs/guide.txt",
+        "--json",
+    ]);
+    let after_del_json: Value = serde_json::from_slice(&after_del_list.stdout).unwrap();
+    assert_eq!(after_del_json["snapshots"].as_array().unwrap().len(), 1);
+
+    // 6. Fail-closed on existing destination `doc.txt` without `--overwrite`.
+    let no_ow = env.run(&[
+        "versions",
+        "restore",
+        "Versions-CLI",
+        "doc.txt",
+        "--side",
+        "right",
+        "--run-id",
+        &run2_id,
+    ]);
+    assert!(!no_ow.status.success());
+    assert!(String::from_utf8_lossy(&no_ow.stderr).contains("--overwrite"));
+    assert_eq!(
+        fs::read(env.right.join("doc.txt")).unwrap(),
+        b"doc-v3-from-right"
+    );
+
+    // 7. With `--overwrite`: preserves `"doc-v3-from-right"` into a fresh version slot and
+    //    restores `"doc-v1"` atomically!
+    let with_ow = env.run(&[
+        "versions",
+        "restore",
+        "Versions-CLI",
+        "doc.txt",
+        "--side",
+        "right",
+        "--run-id",
+        &run2_id,
+        "--overwrite",
+        "--json",
+    ]);
+    assert!(
+        with_ow.status.success(),
+        "restore --overwrite failed: {}",
+        String::from_utf8_lossy(&with_ow.stderr)
+    );
+    let ow_json: Value = serde_json::from_slice(&with_ow.stdout).unwrap();
+    assert_eq!(ow_json["overwritten"], true);
+    assert_eq!(ow_json["original_snapshot_intact"], true);
+    let preserved = ow_json["preserved_existing_path"].as_str().unwrap();
+    assert!(preserved.starts_with(".sumsync-versions/"));
+    assert_eq!(fs::read(env.right.join("doc.txt")).unwrap(), b"doc-v1");
+    assert_eq!(
+        fs::read(env.right.join(preserved)).unwrap(),
+        b"doc-v3-from-right"
+    );
+
+    // 8. Alternate destination `--to`: restores Left's `doc.txt` (`doc-v2-longer`) to `restored/doc_copy.txt`.
+    let with_to = env.run(&[
+        "versions",
+        "restore",
+        "Versions-CLI",
+        "doc.txt",
+        "--side",
+        "left",
+        "--to",
+        "restored/doc_copy.txt",
+    ]);
+    assert!(
+        with_to.status.success(),
+        "restore --to failed: {}",
+        String::from_utf8_lossy(&with_to.stderr)
+    );
+    let to_stdout = String::from_utf8_lossy(&with_to.stdout);
+    assert!(to_stdout.contains("restored/doc_copy.txt"));
+    assert!(to_stdout.contains("VerifyReadBack"));
+    assert_eq!(
+        fs::read(env.left.join("restored/doc_copy.txt")).unwrap(),
+        b"doc-v2-longer"
+    );
+    // Existing `left/doc.txt` untouched!
+    assert_eq!(
+        fs::read(env.left.join("doc.txt")).unwrap(),
+        b"doc-v3-from-right"
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_versions_rejects_traversal_symlinks_and_active_locks_or_leases() {
+    let env = CliTestEnv::new("versions-guards");
+    let job_id = create_local_two_way_job(&env, "Guards-Job");
+
+    // Seed a snapshot on Right directly.
+    let snap_dir = env
+        .right
+        .join(".sumsync-versions/2025-12-06_13-00-00_run-1/op-1");
+    fs::create_dir_all(&snap_dir).unwrap();
+    fs::write(snap_dir.join("file.txt"), b"snap-bytes").unwrap();
+
+    // 1. Path traversal in `--path`, `<rel-path>`, `--to`, `--run-id`, and reserved destination.
+    for bad_args in [
+        vec!["versions", "list", "Guards-Job", "--path", "../outside"],
+        vec!["versions", "restore", "Guards-Job", "../outside.txt"],
+        vec![
+            "versions",
+            "restore",
+            "Guards-Job",
+            "file.txt",
+            "--side",
+            "right",
+            "--to",
+            "../escaped.txt",
+        ],
+        vec![
+            "versions",
+            "restore",
+            "Guards-Job",
+            "file.txt",
+            "--side",
+            "right",
+            "--to",
+            "/etc/passwd",
+        ],
+        vec![
+            "versions",
+            "restore",
+            "Guards-Job",
+            "file.txt",
+            "--side",
+            "right",
+            "--run-id",
+            "../run-1",
+        ],
+        vec![
+            "versions",
+            "restore",
+            "Guards-Job",
+            "file.txt",
+            "--side",
+            "right",
+            "--to",
+            ".sumsync-versions/evil.txt",
+        ],
+    ] {
+        let out = env.run(&bad_args);
+        assert!(
+            !out.status.success(),
+            "expected failure for {bad_args:?}, got stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // 2. Unix symlink escape rejection on destination ancestor and leaf.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let external = env.root.join("outside");
+        fs::create_dir_all(&external).unwrap();
+        let ext_victim = external.join("victim.txt");
+        fs::write(&ext_victim, b"untouched").unwrap();
+
+        symlink(&external, env.right.join("escape_dir")).unwrap();
+        let anc_out = env.run(&[
+            "versions",
+            "restore",
+            "Guards-Job",
+            "file.txt",
+            "--side",
+            "right",
+            "--to",
+            "escape_dir/pwn.txt",
+        ]);
+        assert!(!anc_out.status.success());
+        assert!(!external.join("pwn.txt").exists());
+
+        symlink(&ext_victim, env.right.join("escape_leaf")).unwrap();
+        let leaf_out = env.run(&[
+            "versions",
+            "restore",
+            "Guards-Job",
+            "file.txt",
+            "--side",
+            "right",
+            "--to",
+            "escape_leaf",
+            "--overwrite",
+        ]);
+        assert!(!leaf_out.status.success());
+        assert_eq!(fs::read(&ext_victim).unwrap(), b"untouched");
+    }
+
+    // 3. Refusal while Layer-1 OS lock is held.
+    {
+        let store = StateStore::open(&env.state_db).unwrap();
+        let _os_lock = OsJobLock::acquire_for_store(&store, &job_id)
+            .unwrap()
+            .unwrap();
+        let blocked_os = env.run(&[
+            "versions",
+            "restore",
+            "Guards-Job",
+            "file.txt",
+            "--side",
+            "right",
+        ]);
+        assert!(!blocked_os.status.success());
+        assert!(
+            String::from_utf8_lossy(&blocked_os.stderr).contains("already running"),
+            "unexpected stderr: {}",
+            String::from_utf8_lossy(&blocked_os.stderr)
+        );
+        assert!(!env.right.join("file.txt").exists());
+    }
+
+    // 4. Refusal while an active SQLite `job_locks` lease is held.
+    {
+        let mut store = StateStore::open(&env.state_db).unwrap();
+        let lease = store
+            .acquire_lease(&job_id, "cli-test-owner:1", 30_000, 1_765_026_123_000)
+            .unwrap();
+        let blocked_lease = env.run(&[
+            "versions",
+            "restore",
+            "Guards-Job",
+            "file.txt",
+            "--side",
+            "right",
+        ]);
+        assert!(!blocked_lease.status.success());
+        assert!(
+            String::from_utf8_lossy(&blocked_lease.stderr).contains("locked"),
+            "unexpected stderr: {}",
+            String::from_utf8_lossy(&blocked_lease.stderr)
+        );
+        assert!(!env.right.join("file.txt").exists());
+        store.release_lease(&lease).unwrap();
+    }
+
+    // 5. Once both OS lock and SQLite lease are released, restore succeeds cleanly!
+    let ok = env.run(&[
+        "versions",
+        "restore",
+        "Guards-Job",
+        "file.txt",
+        "--side",
+        "right",
+        "--json",
+    ]);
+    assert!(
+        ok.status.success(),
+        "restore after lock release failed: {}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert_eq!(fs::read(env.right.join("file.txt")).unwrap(), b"snap-bytes");
+}

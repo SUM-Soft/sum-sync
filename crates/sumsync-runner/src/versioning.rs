@@ -15,6 +15,37 @@ use crate::error::RunnerError;
 
 const MS_PER_DAY: i64 = 86_400_000;
 
+/// Resolves the version snapshot root directory name for a [`VersioningPolicy`].
+///
+/// Uses `folder_name` for [`VersioningPolicy::MoveToTrashFolder`] and falls back to
+/// [`DEFAULT_VERSIONS_FOLDER`] (`.sumsync-versions`) for [`VersioningPolicy::OsRecycleBin`]
+/// and [`VersioningPolicy::PermanentDelete`] so historical snapshots remain inspectable and
+/// `--overwrite` restore backups always land in a collision-free version slot.
+pub(crate) fn resolve_version_folder_name(policy: &VersioningPolicy) -> &str {
+    match policy {
+        VersioningPolicy::MoveToTrashFolder { folder_name, .. } => folder_name.as_str(),
+        VersioningPolicy::OsRecycleBin | VersioningPolicy::PermanentDelete => {
+            DEFAULT_VERSIONS_FOLDER
+        }
+    }
+}
+
+/// Returns `true` if `meta` represents a symbolic link or (on Windows) any reparse point
+/// (such as an NTFS junction or directory symlink).
+pub(crate) fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
 /// Active versioning configuration resolved for a sync run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ActiveVersioning {
@@ -48,6 +79,16 @@ impl ActiveVersioning {
                 retention_days: 30,
                 run_bucket: format!("{}_{}", format_utc_timestamp(run_started_at_ms), run_id),
             }),
+        }
+    }
+
+    /// Creates a collision-free version slot configuration for preserving an overwritten
+    /// destination during `sumsync versions restore --overwrite`.
+    pub(crate) fn for_restore_backup(folder_name: &str, now_ms: i64, restore_run_id: &str) -> Self {
+        Self {
+            folder_name: folder_name.to_owned(),
+            retention_days: 30,
+            run_bucket: format!("{}_{}", format_utc_timestamp(now_ms), restore_run_id),
         }
     }
 
@@ -139,16 +180,7 @@ pub(crate) fn prune_local_version_root(
     };
     // Symlink & reparse-point containment guard: NEVER follow a symlinked or NTFS-junction
     // `.sumsync-versions` folder (even if it points to another directory inside `canonical_root`).
-    #[cfg(windows)]
-    let is_reparse_point = {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        (root_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    };
-    #[cfg(not(windows))]
-    let is_reparse_point = false;
-
-    if root_meta.file_type().is_symlink() || is_reparse_point || !root_meta.is_dir() {
+    if is_symlink_or_reparse(&root_meta) || !root_meta.is_dir() {
         return Ok(0);
     }
     let canonical_version_root =
@@ -193,16 +225,7 @@ pub(crate) fn prune_local_version_root(
                     });
                 }
             };
-            #[cfg(windows)]
-            let bucket_is_reparse = {
-                use std::os::windows::fs::MetadataExt;
-                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-                (bucket_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            };
-            #[cfg(not(windows))]
-            let bucket_is_reparse = false;
-
-            if bucket_meta.is_dir() && !bucket_meta.file_type().is_symlink() && !bucket_is_reparse {
+            if bucket_meta.is_dir() && !is_symlink_or_reparse(&bucket_meta) {
                 fs::remove_dir_all(&bucket_path).map_err(|source| RunnerError::Io {
                     path: bucket_path,
                     source,
@@ -227,6 +250,18 @@ pub(crate) fn format_utc_timestamp(unix_ms: i64) -> String {
 
     let (year, month, day) = civil_from_days(days);
     format!("{year:04}-{month:02}-{day:02}_{hour:02}-{minute:02}-{second:02}")
+}
+
+/// Parses a version run bucket directory name `<YYYY-MM-DD_HH-MM-SS>_<run_id>` into
+/// `(timestamp_str, timestamp_ms, run_id)`, enforcing strict UTC calendar validity and a
+/// non-empty, path-safe `run_id`.
+pub(crate) fn parse_run_bucket(bucket_name: &str) -> Option<(&str, i64, &str)> {
+    let timestamp_ms = parse_run_bucket_timestamp_ms(bucket_name)?;
+    let run_id = &bucket_name[20..];
+    if run_id.is_empty() || run_id == "." || run_id == ".." || run_id.contains(['/', '\\', '\0']) {
+        return None;
+    }
+    Some((&bucket_name[..19], timestamp_ms, run_id))
 }
 
 /// Parses the leading `YYYY-MM-DD_HH-MM-SS_` timestamp from a version run bucket directory name.
@@ -267,6 +302,9 @@ pub(crate) fn parse_run_bucket_timestamp_ms(bucket_name: &str) -> Option<i64> {
     }
 
     let days = days_from_civil(year, month, day);
+    if civil_from_days(days) != (year, month, day) {
+        return None;
+    }
     let total_secs = days
         .checked_mul(86_400)?
         .checked_add(hour * 3_600 + minute * 60 + second)?;
@@ -339,5 +377,20 @@ mod tests {
             vpath.as_str(),
             ".sumsync-versions/1970-01-01_00-00-00_run-1/op-42/docs/report.txt"
         );
+    }
+
+    #[test]
+    fn parse_run_bucket_validates_calendar_dates_and_run_id() {
+        assert_eq!(
+            parse_run_bucket("2024-02-29_12-34-56_run-leap"),
+            Some(("2024-02-29_12-34-56", 1_709_210_096_000, "run-leap"))
+        );
+        // Non-leap Feb 29 and April 31 MUST be rejected.
+        assert_eq!(parse_run_bucket("2025-02-29_00-00-00_bad"), None);
+        assert_eq!(parse_run_bucket("2025-04-31_00-00-00_bad"), None);
+        // Empty or traversal run_id MUST be rejected.
+        assert_eq!(parse_run_bucket("2025-12-06_13-02-03_"), None);
+        assert_eq!(parse_run_bucket("2025-12-06_13-02-03_.."), None);
+        assert_eq!(parse_run_bucket("2025-12-06_13-02-03_a/b"), None);
     }
 }

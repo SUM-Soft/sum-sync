@@ -1,0 +1,2134 @@
+//! Collision-free version snapshot enumeration (`list_job_versions`, `list_endpoint_versions`)
+//! and atomic, read-back-verified snapshot restore (`restore_job_version`,
+//! `restore_endpoint_version`) (`docs/specs/cli.md` §11.4, `docs/specs/runner.md` §8.4).
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use sumsync_model::policy::{DEFAULT_VERSIONS_FOLDER, SYSTEM_TEMP_PREFIXES};
+use sumsync_model::{
+    ContentHash, EndpointCapabilities, EntryKind, ExpectedEntryState, FileEntry, HashAlgorithm,
+    RelPath, ScanIssue, Side, SymlinkPolicy, VerifyPolicy, VersioningPolicy,
+};
+use sumsync_state::{JobRecord, StateError, StateStore};
+use sumsync_storage::{
+    BoxAsyncRead, CheckpointCallback, ContentHasher, PreCommitHook, ScanResult, StorageEndpoint,
+    StorageError,
+};
+use tokio::io::AsyncReadExt;
+use tokio_util::sync::CancellationToken;
+use tracing::{debug, warn};
+use uuid::Uuid;
+
+use crate::endpoint_config::EndpointConfig;
+use crate::error::RunnerError;
+use crate::events::EventEmitter;
+use crate::executor::resolve_job;
+use crate::lock::{OsJobLock, current_unix_ms};
+use crate::stream::{HashingProgressStream, StreamHashState};
+use crate::versioning::{
+    ActiveVersioning, is_symlink_or_reparse, move_to_version_folder, parse_run_bucket,
+    resolve_version_folder_name,
+};
+
+/// Single preserved version snapshot discovered under
+/// `<version_root>/<YYYY-MM-DD_HH-MM-SS>_<run_id>/<op_id>/<rel_path>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionSnapshot {
+    /// UTC timestamp string (`YYYY-MM-DD_HH-MM-SS`) from the run bucket directory name.
+    pub timestamp: String,
+    /// UTC Unix epoch timestamp in milliseconds parsed from the run bucket (second precision).
+    pub timestamp_ms: i64,
+    /// Run identifier (`<run_id>` or `restore-<uuid>`) from the run bucket directory name.
+    pub run_id: String,
+    /// Collision-free operation identifier directory containing this snapshot.
+    pub op_id: String,
+    /// Endpoint side (`left` or `right`) where this snapshot is stored.
+    pub side: Side,
+    /// Original canonical NFC relative path of the versioned entry.
+    pub rel_path: RelPath,
+    /// Entry kind (`file`, `directory`, or `symlink`).
+    pub kind: EntryKind,
+    /// File size in bytes (`0` for empty directories and symlinks).
+    pub size: u64,
+    /// Preserved entry modification time in Unix epoch milliseconds.
+    pub mtime_ms: i64,
+}
+
+/// Options controlling [`list_job_versions`] and [`list_endpoint_versions`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListVersionsOptions {
+    /// Optional endpoint side filter (`left` or `right`); scans both sides when `None`.
+    pub side: Option<Side>,
+    /// Optional canonical relative path filter (matches exact path or strict descendants).
+    pub path: Option<RelPath>,
+}
+
+/// Result returned by [`list_job_versions`] and [`list_endpoint_versions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionListOutcome {
+    pub job_id: String,
+    pub job_name: String,
+    /// Version root directory name scanned (e.g. `.sumsync-versions`).
+    pub version_folder: String,
+    pub side_filter: Option<Side>,
+    pub path_filter: Option<RelPath>,
+    /// Preserved snapshots ordered newest-first.
+    pub snapshots: Vec<VersionSnapshot>,
+}
+
+/// Options controlling [`restore_job_version`] and [`restore_endpoint_version`].
+#[derive(Debug, Clone)]
+pub struct RestoreVersionOptions {
+    /// Original canonical relative path of the snapshot to restore.
+    pub rel_path: RelPath,
+    /// Optional endpoint side (`left` or `right`). Required when matching snapshots exist on both sides.
+    pub side: Option<Side>,
+    /// Optional sync run ID filter.
+    pub run_id: Option<String>,
+    /// Optional operation ID filter.
+    pub op_id: Option<String>,
+    /// Optional alternate destination relative path (defaults to `rel_path`).
+    pub to: Option<RelPath>,
+    /// When `true`, preserves an existing destination entry into a fresh collision-free version
+    /// slot before overwriting. When `false`, fails closed if the destination already exists.
+    pub overwrite: bool,
+    /// Optional explicit directory for Layer-1 OS lock files (defaults to `<db_dir>/locks`).
+    pub locks_dir_override: Option<PathBuf>,
+    /// Optional deterministic timestamp override (Unix epoch ms) for `--overwrite` backup slots.
+    pub now_ms_override: Option<i64>,
+    /// Cooperative cancellation token (e.g. wired to `SIGINT`/`SIGTERM`).
+    pub cancel: CancellationToken,
+}
+
+impl RestoreVersionOptions {
+    /// Creates default no-clobber restore options for `rel_path`.
+    pub fn new(rel_path: RelPath) -> Self {
+        Self {
+            rel_path,
+            side: None,
+            run_id: None,
+            op_id: None,
+            to: None,
+            overwrite: false,
+            locks_dir_override: None,
+            now_ms_override: None,
+            cancel: CancellationToken::new(),
+        }
+    }
+
+    /// Validates `--run-id`, `--op-id`, and default reserved destination paths upfront before
+    /// acquiring locks or touching disk.
+    pub fn validate(&self) -> Result<(), RunnerError> {
+        if let Some(ref run_id) = self.run_id {
+            validate_single_segment("--run-id", run_id)?;
+        }
+        if let Some(ref op_id) = self.op_id {
+            validate_single_segment("--op-id", op_id)?;
+        }
+        ensure_destination_not_reserved_basic(self.destination_path(), DEFAULT_VERSIONS_FOLDER)?;
+        Ok(())
+    }
+
+    fn destination_path(&self) -> &RelPath {
+        self.to.as_ref().unwrap_or(&self.rel_path)
+    }
+}
+
+/// Summary returned by [`restore_job_version`] and [`restore_endpoint_version`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionRestoreOutcome {
+    pub job_id: String,
+    pub job_name: String,
+    /// Version root directory name used (e.g. `.sumsync-versions`).
+    pub version_folder: String,
+    /// Endpoint side (`left` or `right`) where the snapshot was restored.
+    pub side: Side,
+    /// Snapshot metadata that was restored (the original remains intact in `version_folder`).
+    pub snapshot: VersionSnapshot,
+    /// Destination relative path written on `side`.
+    pub restored_to: RelPath,
+    /// Number of bytes written and verified via [`VerifyPolicy::VerifyReadBack`].
+    pub bytes_written: u64,
+    /// Content hash verified via disk read-back prior to atomic rename.
+    pub verified_hash: Option<ContentHash>,
+    /// `true` if an existing entry at `restored_to` was preserved before overwriting.
+    pub overwritten: bool,
+    /// Relative path inside `version_folder` where the prior destination was preserved.
+    pub preserved_existing_path: Option<RelPath>,
+    /// Always `true` on success; restoring copies from the snapshot without removing or mutating it.
+    pub original_snapshot_intact: bool,
+}
+
+#[derive(Debug, Clone)]
+struct OrderedSnapshot {
+    snapshot: VersionSnapshot,
+    run_bucket: String,
+    clamped_started_at_ms: i64,
+    run_fencing_token: Option<i64>,
+    journal_op_index: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PathMatchMode<'a> {
+    Any,
+    ExactOrDescendant(&'a RelPath),
+    Exact(&'a RelPath),
+}
+
+impl PathMatchMode<'_> {
+    fn matches(self, candidate: &RelPath) -> bool {
+        match self {
+            Self::Any => true,
+            Self::ExactOrDescendant(filter) => {
+                candidate == filter || candidate.is_descendant_of(filter)
+            }
+            Self::Exact(target) => candidate == target,
+        }
+    }
+}
+
+/// Read-only listing of collision-free version snapshots for a persisted local sync job
+/// (`docs/specs/cli.md` §11.4).
+///
+/// Resolves `name_or_id` by unique job name first, then `job_id`, without acquiring locks or
+/// creating lock files. Enforces strict canonical-root and symlink containment while scanning.
+pub fn list_job_versions(
+    store: &StateStore,
+    name_or_id: &str,
+    options: &ListVersionsOptions,
+) -> Result<VersionListOutcome, RunnerError> {
+    let job = resolve_job(store, name_or_id)?;
+    let version_folder = resolve_nfc_version_folder(&job.config.versioning)?;
+
+    let left_cfg = EndpointConfig::from_json(&job.left_endpoint_json)?;
+    let right_cfg = EndpointConfig::from_json(&job.right_endpoint_json)?;
+
+    let path_mode = options
+        .path
+        .as_ref()
+        .map_or(PathMatchMode::Any, PathMatchMode::ExactOrDescendant);
+
+    let mut raw_snapshots = Vec::new();
+    for side in sides_to_scan(options.side) {
+        let cfg = match side {
+            Side::Left => &left_cfg,
+            Side::Right => &right_cfg,
+        };
+        let local_root = cfg.local_path().ok_or_else(|| {
+            RunnerError::UnsupportedEndpoint(format!(
+                "version listing requires local endpoints (got {})",
+                cfg.display_uri()
+            ))
+        })?;
+        let side_snaps =
+            scan_local_version_root(local_root, &version_folder, side, None, None, path_mode)?;
+        raw_snapshots.extend(side_snaps);
+    }
+
+    let ordered = annotate_and_sort_snapshots(store, &job.job_id, raw_snapshots)?;
+    let snapshots = ordered.into_iter().map(|entry| entry.snapshot).collect();
+
+    Ok(VersionListOutcome {
+        job_id: job.job_id,
+        job_name: job.name,
+        version_folder,
+        side_filter: options.side,
+        path_filter: options.path.clone(),
+        snapshots,
+    })
+}
+
+/// Lists collision-free version snapshots directly from arbitrary [`StorageEndpoint`] instances
+/// (used by `MemoryEndpoint` chaos and property-based test suites).
+pub async fn list_endpoint_versions(
+    store: &Mutex<StateStore>,
+    job: &JobRecord,
+    left: Option<&dyn StorageEndpoint>,
+    right: Option<&dyn StorageEndpoint>,
+    options: &ListVersionsOptions,
+) -> Result<VersionListOutcome, RunnerError> {
+    let version_folder = resolve_nfc_version_folder(&job.config.versioning)?;
+
+    let path_mode = options
+        .path
+        .as_ref()
+        .map_or(PathMatchMode::Any, PathMatchMode::ExactOrDescendant);
+
+    let mut raw_snapshots = Vec::new();
+    for side in sides_to_scan(options.side) {
+        let ep = match side {
+            Side::Left => left,
+            Side::Right => right,
+        };
+        if let Some(endpoint) = ep {
+            let side_snaps =
+                scan_endpoint_version_root(endpoint, &version_folder, side, None, None, path_mode)
+                    .await?;
+            raw_snapshots.extend(side_snaps);
+        }
+    }
+
+    let ordered = {
+        let guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+        annotate_and_sort_snapshots(&guard, &job.job_id, raw_snapshots)?
+    };
+    let snapshots = ordered.into_iter().map(|entry| entry.snapshot).collect();
+
+    Ok(VersionListOutcome {
+        job_id: job.job_id.clone(),
+        job_name: job.name.clone(),
+        version_folder,
+        side_filter: options.side,
+        path_filter: options.path.clone(),
+        snapshots,
+    })
+}
+
+/// Atomically restores a preserved version snapshot for a persisted local sync job
+/// (`docs/specs/cli.md` §11.4).
+///
+/// Acquires Layer-1 [`OsJobLock`] (`locks/<job_id>.lock`), verifies no active SQLite `job_locks`
+/// lease is held, enforces ambiguity/containment/no-clobber guards, preserves any overwritten
+/// destination into a fresh collision-free version slot (rolling back cleanly on write error),
+/// and restores via [`StorageEndpoint::write_stream`] with [`VerifyPolicy::VerifyReadBack`] while
+/// keeping the original snapshot intact.
+#[allow(clippy::too_many_lines)]
+pub async fn restore_job_version(
+    store: Arc<Mutex<StateStore>>,
+    name_or_id: &str,
+    options: RestoreVersionOptions,
+) -> Result<VersionRestoreOutcome, RunnerError> {
+    options.validate()?;
+    if options.cancel.is_cancelled() {
+        return Err(RunnerError::Cancelled);
+    }
+
+    let resolved = {
+        let guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+        resolve_job(&guard, name_or_id)?
+    };
+    let resolved_version_folder = resolve_nfc_version_folder(&resolved.config.versioning)?;
+    ensure_destination_not_reserved_basic(options.destination_path(), &resolved_version_folder)?;
+
+    // Layer 1: acquire the job's kernel-enforced OS exclusive lock BEFORE scanning or modifying
+    // endpoints. Dropped cleanly on return/error without unlinking the lock file while the job exists.
+    let os_lock = acquire_os_lock(
+        &store,
+        options.locks_dir_override.as_deref(),
+        &resolved.job_id,
+    )?;
+
+    // Re-read the job row under the OS lock and verify no active SQLite lease exists.
+    let job = {
+        let guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(job) = guard.get_job(&resolved.job_id)? else {
+            drop(guard);
+            if let Some(lock) = os_lock {
+                let _ = lock.unlock_and_remove();
+            }
+            return Err(RunnerError::JobNotFound(name_or_id.to_owned()));
+        };
+        check_no_active_lease_locked(&guard, &job.job_id)?;
+        job
+    };
+
+    let version_folder = resolve_nfc_version_folder(&job.config.versioning)?;
+    ensure_destination_not_reserved_basic(options.destination_path(), &version_folder)?;
+
+    let left_cfg = EndpointConfig::from_json(&job.left_endpoint_json)?;
+    let right_cfg = EndpointConfig::from_json(&job.right_endpoint_json)?;
+
+    // Scan local version roots (on requested side or both) with strict canonical-root & symlink
+    // containment off the async executor thread.
+    let mut raw_matches = Vec::new();
+    for side in sides_to_scan(options.side) {
+        if options.cancel.is_cancelled() {
+            return Err(RunnerError::Cancelled);
+        }
+        let cfg = match side {
+            Side::Left => &left_cfg,
+            Side::Right => &right_cfg,
+        };
+        let local_root = cfg
+            .local_path()
+            .ok_or_else(|| {
+                RunnerError::UnsupportedEndpoint(format!(
+                    "version restore requires local endpoints (got {})",
+                    cfg.display_uri()
+                ))
+            })?
+            .to_path_buf();
+        let vf = version_folder.clone();
+        let run_id_filter = options.run_id.clone();
+        let op_id_filter = options.op_id.clone();
+        let rel_path_target = options.rel_path.clone();
+
+        let side_snaps = tokio::task::spawn_blocking(move || {
+            scan_local_version_root(
+                &local_root,
+                &vf,
+                side,
+                run_id_filter.as_deref(),
+                op_id_filter.as_deref(),
+                PathMatchMode::Exact(&rel_path_target),
+            )
+        })
+        .await
+        .map_err(|err| {
+            RunnerError::Storage(StorageError::Transient(format!(
+                "version snapshot scan task failed: {err}"
+            )))
+        })??;
+        raw_matches.extend(side_snaps);
+    }
+
+    let ordered = {
+        let guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+        check_no_active_lease_locked(&guard, &job.job_id)?;
+        annotate_and_sort_snapshots(&guard, &job.job_id, raw_matches)?
+    };
+
+    let selected = select_snapshot_to_restore(ordered, &options)?;
+    let target_side = selected.snapshot.side;
+    let target_cfg = match target_side {
+        Side::Left => &left_cfg,
+        Side::Right => &right_cfg,
+    };
+    let target_local_root = target_cfg
+        .local_path()
+        .ok_or_else(|| RunnerError::UnsupportedEndpoint(target_cfg.display_uri()))?
+        .to_path_buf();
+
+    // Always instantiate restore endpoints with `SymlinkPolicy::Skip` (strict no-follow) regardless
+    // of the job's sync symlink policy so restore can never dereference symlinks on source or dest.
+    let endpoint_id = match target_side {
+        Side::Left => "left",
+        Side::Right => "right",
+    };
+    let endpoint = target_cfg.build_endpoint(endpoint_id, &job.job_id, SymlinkPolicy::Skip)?;
+
+    let outcome = execute_atomic_restore(
+        &store,
+        &job,
+        &version_folder,
+        endpoint,
+        Some(&target_local_root),
+        selected,
+        &options,
+    )
+    .await;
+
+    drop(os_lock);
+    outcome
+}
+
+/// Atomically restores a preserved version snapshot directly on arbitrary [`StorageEndpoint`]
+/// instances (used by `MemoryEndpoint` chaos, case-aliasing, and `proptest` verification suites).
+pub async fn restore_endpoint_version(
+    store: Arc<Mutex<StateStore>>,
+    job: &JobRecord,
+    left: Option<Arc<dyn StorageEndpoint>>,
+    right: Option<Arc<dyn StorageEndpoint>>,
+    options: RestoreVersionOptions,
+) -> Result<VersionRestoreOutcome, RunnerError> {
+    options.validate()?;
+    if options.cancel.is_cancelled() {
+        return Err(RunnerError::Cancelled);
+    }
+
+    let version_folder = resolve_nfc_version_folder(&job.config.versioning)?;
+    ensure_destination_not_reserved_basic(options.destination_path(), &version_folder)?;
+
+    let os_lock = acquire_os_lock(&store, options.locks_dir_override.as_deref(), &job.job_id)?;
+
+    verify_no_active_lease(&store, &job.job_id)?;
+
+    let mut raw_matches = Vec::new();
+    for side in sides_to_scan(options.side) {
+        if options.cancel.is_cancelled() {
+            return Err(RunnerError::Cancelled);
+        }
+        let ep_opt = match side {
+            Side::Left => left.as_deref(),
+            Side::Right => right.as_deref(),
+        };
+        if let Some(ep) = ep_opt {
+            let side_snaps = scan_endpoint_version_root(
+                ep,
+                &version_folder,
+                side,
+                options.run_id.as_deref(),
+                options.op_id.as_deref(),
+                PathMatchMode::Exact(&options.rel_path),
+            )
+            .await?;
+            raw_matches.extend(side_snaps);
+        }
+    }
+
+    let ordered = {
+        let guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+        check_no_active_lease_locked(&guard, &job.job_id)?;
+        annotate_and_sort_snapshots(&guard, &job.job_id, raw_matches)?
+    };
+
+    let selected = select_snapshot_to_restore(ordered, &options)?;
+    let target_side = selected.snapshot.side;
+    let target_ep = match target_side {
+        Side::Left => left,
+        Side::Right => right,
+    }
+    .ok_or_else(|| {
+        RunnerError::InvalidFlags(format!(
+            "target endpoint for {target_side:?} was not provided"
+        ))
+    })?;
+
+    let outcome = execute_atomic_restore(
+        &store,
+        job,
+        &version_folder,
+        target_ep,
+        None,
+        selected,
+        &options,
+    )
+    .await;
+
+    drop(os_lock);
+    outcome
+}
+
+#[allow(clippy::too_many_lines)]
+async fn execute_atomic_restore(
+    store: &Arc<Mutex<StateStore>>,
+    job: &JobRecord,
+    version_folder: &str,
+    endpoint: Arc<dyn StorageEndpoint>,
+    local_root: Option<&Path>,
+    selected: OrderedSnapshot,
+    options: &RestoreVersionOptions,
+) -> Result<VersionRestoreOutcome, RunnerError> {
+    let snapshot = selected.snapshot;
+    let target_side = snapshot.side;
+    let dest_path = options.destination_path().clone();
+
+    if snapshot.kind != EntryKind::File {
+        return Err(RunnerError::UnsupportedSnapshotKind {
+            rel_path: snapshot.rel_path,
+            kind: snapshot.kind,
+        });
+    }
+
+    // Probe target root first to confirm root availability and refresh dynamic case sensitivity
+    // capabilities (e.g. macOS APFS).
+    let _ = endpoint.probe_root().await?;
+    let caps = endpoint.capabilities();
+
+    // Enforce reserved destination path check using endpoint's exact case folding mode.
+    ensure_destination_not_reserved(&dest_path, version_folder, &caps)?;
+
+    verify_no_active_lease(store, &job.job_id)?;
+    if options.cancel.is_cancelled() {
+        return Err(RunnerError::Cancelled);
+    }
+
+    // Pre-flight destination containment & case-aliasing checks BEFORE creating any parent
+    // directories or moving any existing destination into a version slot.
+    if let Some(root) = local_root {
+        let root_owned = root.to_path_buf();
+        let dest_owned = dest_path.clone();
+        let caps_owned = caps.clone();
+        tokio::task::spawn_blocking(move || {
+            check_local_destination_containment(&root_owned, &dest_owned, &caps_owned)
+        })
+        .await
+        .map_err(|err| {
+            RunnerError::Storage(StorageError::Transient(format!(
+                "destination containment check task failed: {err}"
+            )))
+        })??;
+    } else {
+        check_endpoint_destination_containment(endpoint.as_ref(), &dest_path, &caps).await?;
+    }
+
+    let snapshot_storage_path = RelPath::from_segments([
+        version_folder,
+        selected.run_bucket.as_str(),
+        snapshot.op_id.as_str(),
+    ])?
+    .join_path(&snapshot.rel_path);
+
+    let Some(snap_entry) = endpoint.stat(&snapshot_storage_path).await? else {
+        return Err(RunnerError::VersionNotFound {
+            rel_path: snapshot.rel_path,
+            side: Some(target_side),
+            run_id: Some(snapshot.run_id),
+            op_id: Some(snapshot.op_id),
+        });
+    };
+    if snap_entry.kind != EntryKind::File {
+        return Err(RunnerError::UnsupportedSnapshotKind {
+            rel_path: snapshot.rel_path,
+            kind: snap_entry.kind,
+        });
+    }
+
+    // Inspect live destination (no-follow via `SymlinkPolicy::Skip`) and enforce no-clobber /
+    // safe `--overwrite` preservation.
+    let existing_dest = endpoint.stat(&dest_path).await?;
+    let mut preserved_victim: Option<(RelPath, String)> = None;
+
+    if let Some(existing) = existing_dest {
+        if existing.kind == EntryKind::Symlink {
+            return Err(RunnerError::Storage(StorageError::PermissionDenied(
+                format!("refusing to restore onto symlink destination '{dest_path}'"),
+            )));
+        }
+        if !options.overwrite {
+            return Err(RunnerError::DestinationExists {
+                path: dest_path,
+                side: target_side,
+            });
+        }
+        if existing.kind == EntryKind::Directory && !caps.supports_dir_move {
+            return Err(RunnerError::Storage(StorageError::PreconditionFailed {
+                path: dest_path,
+                reason:
+                    "cannot overwrite existing directory on endpoint without directory move support"
+                        .to_owned(),
+            }));
+        }
+
+        verify_no_active_lease(store, &job.job_id)?;
+        if options.cancel.is_cancelled() {
+            return Err(RunnerError::Cancelled);
+        }
+
+        let backup_ts_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
+        let backup_run_id = format!("restore-{}", Uuid::new_v4());
+        let backup_op_id = Uuid::new_v4().to_string();
+        let backup_versioning =
+            ActiveVersioning::for_restore_backup(version_folder, backup_ts_ms, &backup_run_id);
+        let expected_victim = ExpectedEntryState::from_entry(&existing);
+
+        let vpath = move_to_version_folder(
+            endpoint.as_ref(),
+            &backup_versioning,
+            &backup_op_id,
+            &dest_path,
+            &expected_victim,
+            || verify_no_active_lease(store, &job.job_id),
+        )
+        .await?;
+        preserved_victim = Some((vpath, backup_versioning.run_bucket));
+    } else if let Some(parent) = dest_path.parent() {
+        verify_no_active_lease(store, &job.job_id)?;
+        if options.cancel.is_cancelled() {
+            return Err(RunnerError::Cancelled);
+        }
+        endpoint.create_dir_all(&parent).await?;
+    }
+
+    // Perform the atomic, read-back-verified streaming restore write.
+    let restore_op_id = Uuid::new_v4().to_string();
+    let hash_alg = caps.preferred_hash.unwrap_or(HashAlgorithm::Blake3);
+    let stream_state = StreamHashState::new(Some(hash_alg));
+    let lease_err_cell: Arc<Mutex<Option<StateError>>> = Arc::new(Mutex::new(None));
+    let source_hash_cell: Arc<Mutex<Option<ContentHash>>> = Arc::new(Mutex::new(None));
+    let mut write_stream_started = false;
+
+    let write_res: Result<(u64, Option<ContentHash>), RunnerError> = async {
+        verify_no_active_lease(store, &job.job_id)?;
+        if options.cancel.is_cancelled() {
+            return Err(RunnerError::Cancelled);
+        }
+
+        let raw_stream = endpoint.read_stream(&snapshot_storage_path, 0).await?;
+        // Re-verify active SQLite lease and cancellation after opening source stream and strictly
+        // BEFORE invoking `write_stream` so no temp file or non-atomic write occurs after lease
+        // contention (Invariant I12).
+        verify_no_active_lease(store, &job.job_id)?;
+        if options.cancel.is_cancelled() {
+            return Err(RunnerError::Cancelled);
+        }
+
+        let wrapped_stream: BoxAsyncRead = Box::pin(HashingProgressStream::new(
+            raw_stream,
+            Arc::clone(&stream_state),
+            restore_op_id.clone(),
+            dest_path.clone(),
+            snap_entry.size,
+            EventEmitter::noop(),
+            options.cancel.clone(),
+        ));
+
+        let before_commit = {
+            let ep = Arc::clone(&endpoint);
+            let src_path = snapshot_storage_path.clone();
+            let src_pre = snap_entry.clone();
+            let st = Arc::clone(&stream_state);
+            let cancel_tok = options.cancel.clone();
+            let store_c = Arc::clone(store);
+            let job_id_c = job.job_id.clone();
+            let lease_err_c = Arc::clone(&lease_err_cell);
+            let hash_out = Arc::clone(&source_hash_cell);
+
+            PreCommitHook::new(move || async move {
+                if let Err(state_err) = check_no_active_lease_state(&store_c, &job_id_c) {
+                    *lease_err_c.lock().unwrap_or_else(PoisonError::into_inner) = Some(state_err);
+                    return Err(StorageError::Transient(
+                        "active SQLite job lease detected before restore commit".to_owned(),
+                    ));
+                }
+                if cancel_tok.is_cancelled() {
+                    return Err(StorageError::Transient(
+                        "restore cancelled before atomic commit".to_owned(),
+                    ));
+                }
+
+                let read_bytes = st.bytes_read();
+                if read_bytes != src_pre.size {
+                    return Err(StorageError::PreconditionFailed {
+                        path: src_path,
+                        reason: format!(
+                            "version snapshot byte count changed mid-read (expected {}, read {})",
+                            src_pre.size, read_bytes
+                        ),
+                    });
+                }
+
+                let post_stat = ep.stat(&src_path).await?;
+                if let Err(state_err) = check_no_active_lease_state(&store_c, &job_id_c) {
+                    *lease_err_c.lock().unwrap_or_else(PoisonError::into_inner) = Some(state_err);
+                    return Err(StorageError::Transient(
+                        "active SQLite job lease detected before restore commit".to_owned(),
+                    ));
+                }
+                if cancel_tok.is_cancelled() {
+                    return Err(StorageError::Transient(
+                        "restore cancelled before atomic commit".to_owned(),
+                    ));
+                }
+
+                let stable = post_stat
+                    .as_ref()
+                    .is_some_and(|post| source_stable_across_read(&src_pre, post));
+                if !stable {
+                    return Err(StorageError::PreconditionFailed {
+                        path: src_path,
+                        reason: "version snapshot was modified or removed mid-read".to_owned(),
+                    });
+                }
+
+                let computed = st.finalize_hash();
+                hash_out
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone_from(&computed);
+                Ok(computed)
+            })
+        };
+
+        write_stream_started = true;
+        let receipt = endpoint
+            .write_stream(
+                &restore_op_id,
+                &dest_path,
+                snap_entry.size,
+                snap_entry.mtime_ms,
+                wrapped_stream,
+                Some(&ExpectedEntryState::absent()),
+                VerifyPolicy::VerifyReadBack,
+                None,
+                CheckpointCallback::noop(),
+                before_commit,
+            )
+            .await?;
+
+        if receipt.bytes_written != snap_entry.size {
+            cleanup_unverified_restored_target(
+                store,
+                &job.job_id,
+                endpoint.as_ref(),
+                &dest_path,
+                &receipt.entry,
+            )
+            .await;
+            return Err(RunnerError::Storage(StorageError::VerificationMismatch {
+                path: dest_path.clone(),
+                expected: format!("{} bytes", snap_entry.size),
+                actual: format!("{} bytes", receipt.bytes_written),
+            }));
+        }
+
+        let source_hash = source_hash_cell
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(src_h) = source_hash else {
+            cleanup_unverified_restored_target(
+                store,
+                &job.job_id,
+                endpoint.as_ref(),
+                &dest_path,
+                &receipt.entry,
+            )
+            .await;
+            return Err(RunnerError::Storage(StorageError::VerificationMismatch {
+                path: dest_path.clone(),
+                expected: "source pre-commit hash".to_owned(),
+                actual: "missing (before_commit did not run)".to_owned(),
+            }));
+        };
+
+        let mut target_verified_hash = receipt.verified_hash;
+        let already_matched_alg = target_verified_hash
+            .as_ref()
+            .is_some_and(|tgt_h| tgt_h.alg == src_h.alg);
+        if !already_matched_alg {
+            let readback_res = if caps.supported_hashes.contains(&src_h.alg) {
+                match endpoint.compute_hash(&dest_path, src_h.alg).await {
+                    Ok(h) => Ok(h),
+                    Err(StorageError::Unsupported { .. }) => {
+                        read_back_hash(endpoint.as_ref(), &dest_path, src_h.alg, &options.cancel)
+                            .await
+                    }
+                    Err(err) => Err(RunnerError::Storage(err)),
+                }
+            } else {
+                read_back_hash(endpoint.as_ref(), &dest_path, src_h.alg, &options.cancel).await
+            };
+            match readback_res {
+                Ok(h) => {
+                    target_verified_hash = Some(h);
+                }
+                Err(err) => {
+                    cleanup_unverified_restored_target(
+                        store,
+                        &job.job_id,
+                        endpoint.as_ref(),
+                        &dest_path,
+                        &receipt.entry,
+                    )
+                    .await;
+                    if options.cancel.is_cancelled() {
+                        return Err(RunnerError::Cancelled);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        if target_verified_hash.as_ref() != Some(&src_h) {
+            cleanup_unverified_restored_target(
+                store,
+                &job.job_id,
+                endpoint.as_ref(),
+                &dest_path,
+                &receipt.entry,
+            )
+            .await;
+            let actual_desc = target_verified_hash.as_ref().map_or_else(
+                || "missing".to_owned(),
+                |tgt_h| {
+                    if tgt_h.alg == src_h.alg {
+                        tgt_h.value.clone()
+                    } else {
+                        format!("{:?}:{}", tgt_h.alg, tgt_h.value)
+                    }
+                },
+            );
+            let expected_desc = if target_verified_hash
+                .as_ref()
+                .is_some_and(|tgt_h| tgt_h.alg != src_h.alg)
+            {
+                format!("{:?}:{}", src_h.alg, src_h.value)
+            } else {
+                src_h.value.clone()
+            };
+            return Err(RunnerError::Storage(StorageError::VerificationMismatch {
+                path: dest_path.clone(),
+                expected: expected_desc,
+                actual: actual_desc,
+            }));
+        }
+
+        Ok((receipt.bytes_written, target_verified_hash))
+    }
+    .await;
+
+    match write_res {
+        Ok((bytes_written, verified_hash)) => {
+            let (overwritten, preserved_existing_path) = match preserved_victim {
+                Some((vpath, _)) => (true, Some(vpath)),
+                None => (false, None),
+            };
+            Ok(VersionRestoreOutcome {
+                job_id: job.job_id.clone(),
+                job_name: job.name.clone(),
+                version_folder: version_folder.to_owned(),
+                side: target_side,
+                snapshot,
+                restored_to: dest_path,
+                bytes_written,
+                verified_hash,
+                overwritten,
+                preserved_existing_path,
+                original_snapshot_intact: true,
+            })
+        }
+        Err(err) => {
+            let detected_lease_err = lease_err_cell
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+
+            // Never mutate the endpoint (temp cleanup or victim rollback) when an active SQLite
+            // job lease is held (Invariant I12).
+            if detected_lease_err.is_none() && verify_no_active_lease(store, &job.job_id).is_ok() {
+                if write_stream_started {
+                    let _ = endpoint.cleanup_temp_files(Some(&restore_op_id)).await;
+                }
+
+                if let Some((vpath, _)) = preserved_victim {
+                    rollback_preserved_victim(
+                        store,
+                        &job.job_id,
+                        endpoint.as_ref(),
+                        version_folder,
+                        &vpath,
+                        &dest_path,
+                    )
+                    .await;
+                }
+            }
+
+            if let Some(state_err) = detected_lease_err {
+                return Err(RunnerError::from_state(state_err));
+            }
+            if options.cancel.is_cancelled() {
+                return Err(RunnerError::Cancelled);
+            }
+            Err(err)
+        }
+    }
+}
+
+async fn cleanup_unverified_restored_target(
+    store: &Arc<Mutex<StateStore>>,
+    job_id: &str,
+    endpoint: &dyn StorageEndpoint,
+    dest_path: &RelPath,
+    written_entry: &FileEntry,
+) {
+    if verify_no_active_lease(store, job_id).is_err() {
+        debug!(
+            path = %dest_path,
+            "skipping unverified restored target cleanup because an active SQLite lease is held"
+        );
+        return;
+    }
+    let expected_written = ExpectedEntryState::from_entry(written_entry);
+    if let Err(err) = endpoint
+        .delete_entry_if_unchanged(dest_path, &expected_written)
+        .await
+    {
+        debug!(
+            path = %dest_path,
+            error = %err,
+            "best-effort cleanup of unverified restored target skipped"
+        );
+    }
+}
+
+async fn read_back_hash(
+    endpoint: &dyn StorageEndpoint,
+    path: &RelPath,
+    alg: HashAlgorithm,
+    cancel: &CancellationToken,
+) -> Result<ContentHash, RunnerError> {
+    if cancel.is_cancelled() {
+        return Err(RunnerError::Cancelled);
+    }
+    let mut stream = endpoint.read_stream(path, 0).await?;
+    let mut hasher = ContentHasher::new(alg);
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        if cancel.is_cancelled() {
+            return Err(RunnerError::Cancelled);
+        }
+        let read_res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(RunnerError::Cancelled),
+            res = stream.read(&mut buf) => res,
+        };
+        let n = read_res.map_err(|err| {
+            RunnerError::Storage(StorageError::Transient(format!(
+                "failed reading back restored target '{path}' for verification: {err}"
+            )))
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize())
+}
+
+async fn rollback_preserved_victim(
+    store: &Arc<Mutex<StateStore>>,
+    job_id: &str,
+    endpoint: &dyn StorageEndpoint,
+    version_folder: &str,
+    vpath: &RelPath,
+    dest_path: &RelPath,
+) {
+    if verify_no_active_lease(store, job_id).is_err() {
+        debug!(
+            from = %vpath,
+            to = %dest_path,
+            "skipping restore victim rollback because an active SQLite lease is held"
+        );
+        return;
+    }
+
+    // Strict no-clobber rollback (`ExpectedEntryState::absent()`): never delete an occupied
+    // `dest_path` so any concurrent user write (or partial non-atomic state) cannot be silently
+    // overwritten; if `dest_path` is occupied, the preserved victim remains safely intact inside
+    // `version_folder` (Invariants I2 & I4, `docs/specs/cli.md` §11.4).
+    match endpoint.stat(vpath).await {
+        Ok(Some(victim_entry)) => {
+            if verify_no_active_lease(store, job_id).is_err() {
+                debug!(
+                    from = %vpath,
+                    to = %dest_path,
+                    "aborting restore victim rollback before move because an active SQLite lease appeared"
+                );
+                return;
+            }
+            let expected_src = ExpectedEntryState::from_entry(&victim_entry);
+            match endpoint
+                .move_entry_if_unchanged(
+                    vpath,
+                    dest_path,
+                    &expected_src,
+                    &ExpectedEntryState::absent(),
+                )
+                .await
+            {
+                Ok(_) => {
+                    // Remove empty rollback backup parent directories deepest-first, stopping
+                    // strictly inside `version_folder` (never removing `version_folder` itself).
+                    let version_root_rel = RelPath::from_segments([version_folder]).ok();
+                    let mut cur = vpath.parent();
+                    while let Some(dir) = cur {
+                        if version_root_rel.as_ref() == Some(&dir) {
+                            break;
+                        }
+                        let Ok(Some(dir_entry)) = endpoint.stat(&dir).await else {
+                            break;
+                        };
+                        if dir_entry.kind != EntryKind::Directory {
+                            break;
+                        }
+                        if verify_no_active_lease(store, job_id).is_err() {
+                            break;
+                        }
+                        let expected_dir = ExpectedEntryState::from_entry(&dir_entry);
+                        if endpoint
+                            .delete_entry_if_unchanged(&dir, &expected_dir)
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        cur = dir.parent();
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        from = %vpath,
+                        to = %dest_path,
+                        error = %err,
+                        "rollback of overwritten destination skipped; prior destination remains preserved in version slot"
+                    );
+                }
+            }
+        }
+        Ok(None) => {
+            warn!(
+                from = %vpath,
+                to = %dest_path,
+                "preserved destination missing during rollback"
+            );
+        }
+        Err(err) => {
+            warn!(
+                from = %vpath,
+                to = %dest_path,
+                error = %err,
+                "failed to stat preserved destination during rollback"
+            );
+        }
+    }
+}
+
+fn select_snapshot_to_restore(
+    mut ordered: Vec<OrderedSnapshot>,
+    options: &RestoreVersionOptions,
+) -> Result<OrderedSnapshot, RunnerError> {
+    if ordered.is_empty() {
+        return Err(RunnerError::VersionNotFound {
+            rel_path: options.rel_path.clone(),
+            side: options.side,
+            run_id: options.run_id.clone(),
+            op_id: options.op_id.clone(),
+        });
+    }
+
+    if options.side.is_none() {
+        let left_count = ordered
+            .iter()
+            .filter(|s| s.snapshot.side == Side::Left)
+            .count();
+        let right_count = ordered.len().saturating_sub(left_count);
+        if left_count > 0 && right_count > 0 {
+            return Err(RunnerError::AmbiguousVersionSide {
+                rel_path: options.rel_path.clone(),
+                left_count,
+                right_count,
+            });
+        }
+    }
+
+    if ordered.len() == 1 {
+        return Ok(ordered.remove(0));
+    }
+
+    let side = ordered[0].snapshot.side;
+    let total_matches = ordered.len();
+
+    match (options.run_id.is_some(), options.op_id.is_some()) {
+        (true, false) => Err(RunnerError::AmbiguousVersionSelection {
+            rel_path: options.rel_path.clone(),
+            side,
+            matches: total_matches,
+            hint:
+                "multiple operations matched within --run-id; specify --op-id <op-id> to select one"
+                    .to_owned(),
+        }),
+        (false, true) => Err(RunnerError::AmbiguousVersionSelection {
+            rel_path: options.rel_path.clone(),
+            side,
+            matches: total_matches,
+            hint: "multiple runs matched --op-id; specify --run-id <run-id> to select one"
+                .to_owned(),
+        }),
+        (true, true) => Err(RunnerError::AmbiguousVersionSelection {
+            rel_path: options.rel_path.clone(),
+            side,
+            matches: total_matches,
+            hint: "multiple timestamp buckets matched the same --run-id and --op-id".to_owned(),
+        }),
+        (false, false) => {
+            let top_ts = ordered[0].snapshot.timestamp_ms;
+            if top_ts > ordered[1].snapshot.timestamp_ms {
+                return Ok(ordered.remove(0));
+            }
+
+            // Multiple candidates share the exact newest timestamp second (`top_ts`).
+            // Only auto-select when EVERY candidate in `top_ts` has authoritative SQLite run/op
+            // ordering and `ordered[0]` strictly outranks `ordered[1]`.
+            let tied_in_top_sec: Vec<&OrderedSnapshot> = ordered
+                .iter()
+                .take_while(|s| s.snapshot.timestamp_ms == top_ts)
+                .collect();
+            let all_tracked_runs = tied_in_top_sec
+                .iter()
+                .all(|s| s.run_fencing_token.is_some());
+            let top = tied_in_top_sec[0];
+            let second = tied_in_top_sec[1];
+
+            let top_run_candidates: Vec<&&OrderedSnapshot> = tied_in_top_sec
+                .iter()
+                .filter(|s| s.snapshot.run_id == top.snapshot.run_id)
+                .collect();
+            let same_run_missing_op_order = top_run_candidates.len() > 1
+                && top_run_candidates
+                    .iter()
+                    .any(|s| s.journal_op_index.is_none());
+
+            let strictly_newer = all_tracked_runs
+                && !same_run_missing_op_order
+                && (
+                    top.clamped_started_at_ms,
+                    top.run_fencing_token,
+                    top.journal_op_index,
+                ) > (
+                    second.clamped_started_at_ms,
+                    second.run_fencing_token,
+                    second.journal_op_index,
+                );
+
+            if strictly_newer {
+                Ok(ordered.remove(0))
+            } else {
+                Err(RunnerError::AmbiguousVersionSelection {
+                    rel_path: options.rel_path.clone(),
+                    side,
+                    matches: tied_in_top_sec.len(),
+                    hint: "multiple snapshots share the newest timestamp second without authoritative run/op ordering; specify --run-id (and --op-id if needed)".to_owned(),
+                })
+            }
+        }
+    }
+}
+
+fn annotate_and_sort_snapshots(
+    store: &StateStore,
+    job_id: &str,
+    raw_snapshots: Vec<(VersionSnapshot, String)>,
+) -> Result<Vec<OrderedSnapshot>, RunnerError> {
+    if raw_snapshots.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let runs = store.list_sync_runs(job_id, None)?;
+    let run_meta: HashMap<String, (i64, i64)> = runs
+        .into_iter()
+        .map(|run| (run.run_id, (run.started_at_ms, run.fencing_token)))
+        .collect();
+
+    let mut needed_runs: HashSet<&str> = HashSet::new();
+    for (snap, _) in &raw_snapshots {
+        if run_meta.contains_key(&snap.run_id) {
+            needed_runs.insert(snap.run_id.as_str());
+        }
+    }
+
+    let mut op_indices: HashMap<(String, String), u64> = HashMap::new();
+    for run_id in needed_runs {
+        let entries = store.list_journal_entries_for_run(run_id)?;
+        for entry in entries {
+            op_indices.insert((run_id.to_owned(), entry.op_id), entry.op_index);
+        }
+    }
+
+    let mut ordered: Vec<OrderedSnapshot> = raw_snapshots
+        .into_iter()
+        .map(|(snapshot, run_bucket)| {
+            let ts_ms = snapshot.timestamp_ms;
+            let (clamped_started_at_ms, run_fencing_token, journal_op_index) = match run_meta
+                .get(&snapshot.run_id)
+            {
+                Some(&(started_at_ms, fencing_token))
+                    if started_at_ms >= ts_ms && started_at_ms < ts_ms.saturating_add(1_000) =>
+                {
+                    let op_idx = op_indices
+                        .get(&(snapshot.run_id.clone(), snapshot.op_id.clone()))
+                        .copied();
+                    (started_at_ms, Some(fencing_token), op_idx)
+                }
+                _ => (ts_ms, None, None),
+            };
+            OrderedSnapshot {
+                snapshot,
+                run_bucket,
+                clamped_started_at_ms,
+                run_fencing_token,
+                journal_op_index,
+            }
+        })
+        .collect();
+
+    ordered.sort_by(|a, b| {
+        b.snapshot
+            .timestamp_ms
+            .cmp(&a.snapshot.timestamp_ms)
+            .then_with(|| b.clamped_started_at_ms.cmp(&a.clamped_started_at_ms))
+            .then_with(|| b.run_fencing_token.cmp(&a.run_fencing_token))
+            .then_with(|| b.journal_op_index.cmp(&a.journal_op_index))
+            .then_with(|| b.snapshot.run_id.cmp(&a.snapshot.run_id))
+            .then_with(|| b.snapshot.op_id.cmp(&a.snapshot.op_id))
+            .then_with(|| side_rank(a.snapshot.side).cmp(&side_rank(b.snapshot.side)))
+            .then_with(|| a.snapshot.rel_path.cmp(&b.snapshot.rel_path))
+    });
+
+    Ok(ordered)
+}
+
+const fn side_rank(side: Side) -> u8 {
+    match side {
+        Side::Left => 0,
+        Side::Right => 1,
+    }
+}
+
+fn sides_to_scan(filter: Option<Side>) -> Vec<Side> {
+    match filter {
+        Some(side) => vec![side],
+        None => vec![Side::Left, Side::Right],
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn scan_local_version_root(
+    local_root: &Path,
+    version_folder: &str,
+    side: Side,
+    run_id_filter: Option<&str>,
+    op_id_filter: Option<&str>,
+    path_mode: PathMatchMode<'_>,
+) -> Result<Vec<(VersionSnapshot, String)>, RunnerError> {
+    let canonical_root = match fs::canonicalize(local_root) {
+        Ok(p) => p,
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Err(RunnerError::Storage(StorageError::RootUnavailable(
+                format!(
+                    "endpoint root '{}' is missing or unmounted: {err}",
+                    local_root.display()
+                ),
+            )));
+        }
+        Err(source) => {
+            return Err(RunnerError::Io {
+                path: local_root.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    // Locate `version_folder` (already canonical NFC) inside `canonical_root` with NFC
+    // normalization matching and fail-closed NFC collision detection.
+    let root_entries = fs::read_dir(&canonical_root).map_err(|source| RunnerError::Io {
+        path: canonical_root.clone(),
+        source,
+    })?;
+    let mut matched_version_roots: Vec<PathBuf> = Vec::new();
+    for item in root_entries {
+        let entry = item.map_err(|source| RunnerError::Io {
+            path: canonical_root.clone(),
+            source,
+        })?;
+        let raw_name = entry.file_name();
+        let Some(name_str) = raw_name.to_str() else {
+            continue;
+        };
+        let Ok(seg_rel) = RelPath::from_segments([name_str]) else {
+            continue;
+        };
+        if seg_rel.as_str() == version_folder {
+            matched_version_roots.push(entry.path());
+        }
+    }
+    if matched_version_roots.len() > 1 {
+        return Err(RunnerError::Storage(StorageError::Permanent(format!(
+            "NFC normalization collision for version root '{version_folder}' inside '{}'",
+            canonical_root.display()
+        ))));
+    }
+    let Some(version_root) = matched_version_roots.into_iter().next() else {
+        return Ok(Vec::new());
+    };
+    let root_meta = match fs::symlink_metadata(&version_root) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(RunnerError::Io {
+                path: version_root,
+                source,
+            });
+        }
+    };
+
+    if is_symlink_or_reparse(&root_meta) {
+        return Err(RunnerError::Storage(StorageError::PermissionDenied(
+            format!(
+                "refusing to traverse symlink/reparse-point version root '{}'",
+                version_root.display()
+            ),
+        )));
+    }
+    if !root_meta.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let canonical_version_root =
+        fs::canonicalize(&version_root).map_err(|source| RunnerError::Io {
+            path: version_root.clone(),
+            source,
+        })?;
+    if canonical_version_root.parent() != Some(canonical_root.as_path()) {
+        return Err(RunnerError::Storage(StorageError::PermissionDenied(
+            format!(
+                "version root '{}' resolved outside canonical endpoint root '{}'",
+                version_root.display(),
+                canonical_root.display()
+            ),
+        )));
+    }
+
+    let nfc_run_id_filter = normalize_optional_segment_nfc(run_id_filter)?;
+    let nfc_op_id_filter = normalize_optional_segment_nfc(op_id_filter)?;
+
+    let mut out = Vec::new();
+    let bucket_entries =
+        fs::read_dir(&canonical_version_root).map_err(|source| RunnerError::Io {
+            path: canonical_version_root.clone(),
+            source,
+        })?;
+
+    // Collect and NFC-normalize all sibling bucket names upfront so duplicate NFC siblings fail
+    // closed deterministically regardless of `read_dir` order or filters.
+    let mut seen_bucket_nfc: HashSet<String> = HashSet::new();
+    let mut candidate_buckets: Vec<(PathBuf, String)> = Vec::new();
+    for bucket_item in bucket_entries {
+        let bucket_entry = bucket_item.map_err(|source| RunnerError::Io {
+            path: canonical_version_root.clone(),
+            source,
+        })?;
+        let bucket_name_os = bucket_entry.file_name();
+        let Some(raw_bucket_name) = bucket_name_os.to_str() else {
+            continue;
+        };
+        let Ok(bucket_seg) = RelPath::from_segments([raw_bucket_name]) else {
+            continue;
+        };
+        let nfc_bucket = bucket_seg.as_str().to_owned();
+        if !seen_bucket_nfc.insert(nfc_bucket.clone()) {
+            return Err(RunnerError::Storage(StorageError::Permanent(format!(
+                "NFC normalization collision inside version root '{}'",
+                canonical_version_root.display()
+            ))));
+        }
+        candidate_buckets.push((bucket_entry.path(), nfc_bucket));
+    }
+
+    for (bucket_path, nfc_bucket) in candidate_buckets {
+        let Some((ts_str, ts_ms, run_id)) = parse_run_bucket(&nfc_bucket) else {
+            continue;
+        };
+        if nfc_run_id_filter
+            .as_deref()
+            .is_some_and(|want| want != run_id)
+        {
+            continue;
+        }
+
+        let bucket_meta = match fs::symlink_metadata(&bucket_path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(source) => {
+                return Err(RunnerError::Io {
+                    path: bucket_path,
+                    source,
+                });
+            }
+        };
+        if is_symlink_or_reparse(&bucket_meta) || !bucket_meta.is_dir() {
+            continue;
+        }
+
+        let Ok(canonical_bucket) = fs::canonicalize(&bucket_path) else {
+            continue;
+        };
+        if !canonical_bucket.starts_with(&canonical_version_root) {
+            continue;
+        }
+
+        let op_entries = match fs::read_dir(&canonical_bucket) {
+            Ok(rd) => rd,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(source) => {
+                return Err(RunnerError::Io {
+                    path: canonical_bucket,
+                    source,
+                });
+            }
+        };
+
+        let mut seen_op_nfc: HashSet<String> = HashSet::new();
+        let mut candidate_ops: Vec<(PathBuf, String)> = Vec::new();
+        for op_item in op_entries {
+            let op_entry = op_item.map_err(|source| RunnerError::Io {
+                path: canonical_bucket.clone(),
+                source,
+            })?;
+            let op_name_os = op_entry.file_name();
+            let Some(raw_op_id) = op_name_os.to_str() else {
+                continue;
+            };
+            let Ok(op_seg) = RelPath::from_segments([raw_op_id]) else {
+                continue;
+            };
+            let nfc_op_id = op_seg.as_str().to_owned();
+            if !seen_op_nfc.insert(nfc_op_id.clone()) {
+                return Err(RunnerError::Storage(StorageError::Permanent(format!(
+                    "NFC normalization collision inside version run bucket '{}'",
+                    canonical_bucket.display()
+                ))));
+            }
+            candidate_ops.push((op_entry.path(), nfc_op_id));
+        }
+
+        for (op_path, nfc_op_id) in candidate_ops {
+            if nfc_op_id_filter
+                .as_deref()
+                .is_some_and(|want| want != nfc_op_id)
+            {
+                continue;
+            }
+
+            let op_meta = match fs::symlink_metadata(&op_path) {
+                Ok(m) => m,
+                Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                Err(source) => {
+                    return Err(RunnerError::Io {
+                        path: op_path,
+                        source,
+                    });
+                }
+            };
+            if is_symlink_or_reparse(&op_meta) || !op_meta.is_dir() {
+                continue;
+            }
+
+            let Ok(canonical_op) = fs::canonicalize(&op_path) else {
+                continue;
+            };
+            if !canonical_op.starts_with(&canonical_bucket) {
+                continue;
+            }
+
+            let ctx = WalkContext {
+                canonical_op_root: &canonical_op,
+                run_bucket: &nfc_bucket,
+                timestamp: ts_str,
+                timestamp_ms: ts_ms,
+                run_id,
+                op_id: &nfc_op_id,
+                side,
+                path_mode,
+            };
+            let _ = walk_local_op_dir(&ctx, &canonical_op, None, &mut out)?;
+        }
+    }
+
+    Ok(out)
+}
+
+struct WalkContext<'a> {
+    canonical_op_root: &'a Path,
+    run_bucket: &'a str,
+    timestamp: &'a str,
+    timestamp_ms: i64,
+    run_id: &'a str,
+    op_id: &'a str,
+    side: Side,
+    path_mode: PathMatchMode<'a>,
+}
+
+#[allow(clippy::too_many_lines)]
+fn walk_local_op_dir(
+    ctx: &WalkContext<'_>,
+    dir_path: &Path,
+    parent_rel: Option<&RelPath>,
+    out: &mut Vec<(VersionSnapshot, String)>,
+) -> Result<usize, RunnerError> {
+    let entries = match fs::read_dir(dir_path) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(0),
+        Err(source) => {
+            return Err(RunnerError::Io {
+                path: dir_path.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    let mut seen_nfc_names: HashSet<String> = HashSet::new();
+    let mut child_count = 0usize;
+
+    for item in entries {
+        let entry = item.map_err(|source| RunnerError::Io {
+            path: dir_path.to_path_buf(),
+            source,
+        })?;
+        let raw_name = entry.file_name();
+        child_count += 1;
+
+        let Some(name_str) = raw_name.to_str() else {
+            continue;
+        };
+        let Ok(seg_rel) = RelPath::from_segments([name_str]) else {
+            continue;
+        };
+        let nfc_name = seg_rel.as_str().to_owned();
+        if !seen_nfc_names.insert(nfc_name) {
+            return Err(RunnerError::Storage(StorageError::Permanent(format!(
+                "NFC normalization collision inside version snapshot directory '{}'",
+                dir_path.display()
+            ))));
+        }
+
+        let child_rel = match parent_rel {
+            Some(parent) => parent.join_path(&seg_rel),
+            None => seg_rel,
+        };
+
+        let child_path = entry.path();
+        let meta = match fs::symlink_metadata(&child_path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(source) => {
+                return Err(RunnerError::Io {
+                    path: child_path,
+                    source,
+                });
+            }
+        };
+
+        if is_symlink_or_reparse(&meta) {
+            // NEVER follow or descend into symlinks or Windows reparse points inside version slots.
+            if ctx.path_mode.matches(&child_rel) {
+                out.push((
+                    VersionSnapshot {
+                        timestamp: ctx.timestamp.to_owned(),
+                        timestamp_ms: ctx.timestamp_ms,
+                        run_id: ctx.run_id.to_owned(),
+                        op_id: ctx.op_id.to_owned(),
+                        side: ctx.side,
+                        rel_path: child_rel,
+                        kind: EntryKind::Symlink,
+                        size: 0,
+                        mtime_ms: metadata_mtime_ms(&meta),
+                    },
+                    ctx.run_bucket.to_owned(),
+                ));
+            }
+        } else if meta.is_dir() {
+            let Ok(canonical_child) = fs::canonicalize(&child_path) else {
+                continue;
+            };
+            if !canonical_child.starts_with(ctx.canonical_op_root) {
+                continue;
+            }
+            let nested_children = walk_local_op_dir(ctx, &canonical_child, Some(&child_rel), out)?;
+            if nested_children == 0 && ctx.path_mode.matches(&child_rel) {
+                out.push((
+                    VersionSnapshot {
+                        timestamp: ctx.timestamp.to_owned(),
+                        timestamp_ms: ctx.timestamp_ms,
+                        run_id: ctx.run_id.to_owned(),
+                        op_id: ctx.op_id.to_owned(),
+                        side: ctx.side,
+                        rel_path: child_rel,
+                        kind: EntryKind::Directory,
+                        size: 0,
+                        mtime_ms: metadata_mtime_ms(&meta),
+                    },
+                    ctx.run_bucket.to_owned(),
+                ));
+            }
+        } else if meta.is_file() && ctx.path_mode.matches(&child_rel) {
+            out.push((
+                VersionSnapshot {
+                    timestamp: ctx.timestamp.to_owned(),
+                    timestamp_ms: ctx.timestamp_ms,
+                    run_id: ctx.run_id.to_owned(),
+                    op_id: ctx.op_id.to_owned(),
+                    side: ctx.side,
+                    rel_path: child_rel,
+                    kind: EntryKind::File,
+                    size: meta.len(),
+                    mtime_ms: metadata_mtime_ms(&meta),
+                },
+                ctx.run_bucket.to_owned(),
+            ));
+        }
+    }
+
+    Ok(child_count)
+}
+
+#[allow(clippy::too_many_lines)]
+async fn scan_endpoint_version_root(
+    endpoint: &dyn StorageEndpoint,
+    version_folder: &str,
+    side: Side,
+    run_id_filter: Option<&str>,
+    op_id_filter: Option<&str>,
+    path_mode: PathMatchMode<'_>,
+) -> Result<Vec<(VersionSnapshot, String)>, RunnerError> {
+    let ScanResult::Full { snapshot, .. } = endpoint.scan(None).await? else {
+        return Err(RunnerError::UnsupportedEndpoint(format!(
+            "endpoint '{}' does not support full version root scan",
+            endpoint.id()
+        )));
+    };
+
+    let version_prefix = RelPath::from_segments([version_folder])?;
+
+    // Fail closed on scan issues (NFC normalization collisions or permission barriers) at or
+    // beneath `version_prefix` so hidden or colliding snapshots can never be silently omitted.
+    for issue in &snapshot.issues {
+        match issue {
+            ScanIssue::NormalizationCollision {
+                normalized_path,
+                raw_names,
+            } if normalized_path == &version_prefix
+                || normalized_path.is_descendant_of(&version_prefix) =>
+            {
+                return Err(RunnerError::Storage(StorageError::Permanent(format!(
+                    "NFC normalization collision inside version snapshot root at '{normalized_path}': {raw_names:?}"
+                ))));
+            }
+            ScanIssue::PermissionDenied { path, message, .. }
+                if path == &version_prefix || path.is_descendant_of(&version_prefix) =>
+            {
+                return Err(RunnerError::Storage(StorageError::PermissionDenied(
+                    format!(
+                        "permission denied while scanning version snapshot root at '{path}': {message}"
+                    ),
+                )));
+            }
+            _ => {}
+        }
+    }
+
+    // Check if the version root itself is a symlink on the endpoint.
+    if let Some(root_entry) = snapshot.entries.get(&version_prefix) {
+        if root_entry.kind == EntryKind::Symlink {
+            return Err(RunnerError::Storage(StorageError::PermissionDenied(
+                format!("refusing to traverse symlink version root '{version_prefix}'"),
+            )));
+        }
+    }
+
+    let symlink_paths: HashSet<&RelPath> = snapshot
+        .entries
+        .iter()
+        .filter(|(p, e)| {
+            e.kind == EntryKind::Symlink
+                && (*p == &version_prefix || p.is_descendant_of(&version_prefix))
+        })
+        .map(|(p, _)| p)
+        .collect();
+
+    let mut non_empty_dirs: HashSet<RelPath> = HashSet::new();
+    for path in snapshot.entries.keys() {
+        if path.is_descendant_of(&version_prefix)
+            && !path
+                .ancestors()
+                .iter()
+                .any(|anc| symlink_paths.contains(anc))
+        {
+            if let Some(parent) = path.parent() {
+                non_empty_dirs.insert(parent);
+            }
+        }
+    }
+
+    let nfc_run_id_filter = normalize_optional_segment_nfc(run_id_filter)?;
+    let nfc_op_id_filter = normalize_optional_segment_nfc(op_id_filter)?;
+
+    let mut out = Vec::new();
+    for (full_path, entry) in &snapshot.entries {
+        let Some(under_versions) = full_path.strip_prefix(&version_prefix) else {
+            continue;
+        };
+        // Never traverse entries beneath a symlink ancestor inside `version_prefix`.
+        if full_path
+            .ancestors()
+            .iter()
+            .any(|anc| symlink_paths.contains(anc))
+        {
+            continue;
+        }
+        let mut segs = under_versions.segments();
+        let Some(run_bucket) = segs.next() else {
+            continue;
+        };
+        let Some(op_id) = segs.next() else {
+            continue;
+        };
+        let rest: Vec<&str> = segs.collect();
+        if rest.is_empty() {
+            continue;
+        }
+        let Some((ts_str, ts_ms, run_id)) = parse_run_bucket(run_bucket) else {
+            continue;
+        };
+        if nfc_run_id_filter
+            .as_deref()
+            .is_some_and(|want| want != run_id)
+        {
+            continue;
+        }
+        if nfc_op_id_filter
+            .as_deref()
+            .is_some_and(|want| want != op_id)
+        {
+            continue;
+        }
+
+        // Skip intermediate non-empty container directories (only list files, symlinks, and empty
+        // leaf directories).
+        if entry.kind == EntryKind::Directory && non_empty_dirs.contains(full_path) {
+            continue;
+        }
+
+        let Ok(rel_path) = RelPath::from_segments(rest) else {
+            continue;
+        };
+        if !path_mode.matches(&rel_path) {
+            continue;
+        }
+
+        out.push((
+            VersionSnapshot {
+                timestamp: ts_str.to_owned(),
+                timestamp_ms: ts_ms,
+                run_id: run_id.to_owned(),
+                op_id: op_id.to_owned(),
+                side,
+                rel_path,
+                kind: entry.kind,
+                size: if entry.kind == EntryKind::File {
+                    entry.size
+                } else {
+                    0
+                },
+                mtime_ms: entry.mtime_ms,
+            },
+            run_bucket.to_owned(),
+        ));
+    }
+
+    Ok(out)
+}
+
+#[allow(clippy::too_many_lines)]
+fn check_local_destination_containment(
+    local_root: &Path,
+    dest_path: &RelPath,
+    caps: &EndpointCapabilities,
+) -> Result<(), RunnerError> {
+    let canonical_root = match fs::canonicalize(local_root) {
+        Ok(p) => p,
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Err(RunnerError::Storage(StorageError::RootUnavailable(
+                format!(
+                    "endpoint root '{}' is missing or unmounted: {err}",
+                    local_root.display()
+                ),
+            )));
+        }
+        Err(source) => {
+            return Err(RunnerError::Io {
+                path: local_root.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    let segments: Vec<&str> = dest_path.segments().collect();
+    let mut cur = canonical_root.clone();
+    let mut prefix: Option<RelPath> = None;
+
+    for (idx, seg) in segments.iter().enumerate() {
+        let is_last = idx + 1 == segments.len();
+        let seg_rel = RelPath::from_segments([*seg])?;
+        let step_rel = match prefix {
+            Some(ref p) => p.join_path(&seg_rel),
+            None => seg_rel.clone(),
+        };
+
+        let entries = fs::read_dir(&cur).map_err(|source| RunnerError::Io {
+            path: cur.clone(),
+            source,
+        })?;
+
+        let target_fold = (!caps.is_case_sensitive()).then(|| caps.case_fold(&seg_rel));
+        let mut exact_matches: Vec<PathBuf> = Vec::new();
+
+        for item in entries {
+            let entry = item.map_err(|source| RunnerError::Io {
+                path: cur.clone(),
+                source,
+            })?;
+            let raw_name = entry.file_name();
+            let Some(name_str) = raw_name.to_str() else {
+                continue;
+            };
+            let Ok(entry_seg_rel) = RelPath::from_segments([name_str]) else {
+                continue;
+            };
+            let nfc_name = entry_seg_rel.as_str();
+            if nfc_name == *seg {
+                exact_matches.push(entry.path());
+            } else if let Some(ref want_fold) = target_fold {
+                if caps.case_fold(&entry_seg_rel) == *want_fold {
+                    return Err(RunnerError::Storage(StorageError::PreconditionFailed {
+                        path: step_rel,
+                        reason: format!(
+                            "case-aliasing collision on case-insensitive endpoint with existing entry '{name_str}'"
+                        ),
+                    }));
+                }
+            }
+        }
+
+        if exact_matches.len() > 1 {
+            return Err(RunnerError::Storage(StorageError::Permanent(format!(
+                "NFC normalization collision at '{step_rel}'"
+            ))));
+        }
+
+        let Some(matched_path) = exact_matches.into_iter().next() else {
+            // Segment does not exist yet on disk (and no case-aliasing sibling exists), so no
+            // deeper ancestors can exist either.
+            break;
+        };
+
+        let meta = match fs::symlink_metadata(&matched_path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == ErrorKind::NotFound => break,
+            Err(source) => {
+                return Err(RunnerError::Io {
+                    path: matched_path,
+                    source,
+                });
+            }
+        };
+
+        if is_symlink_or_reparse(&meta) {
+            return Err(RunnerError::Storage(StorageError::PermissionDenied(
+                if is_last {
+                    format!(
+                        "refusing to restore onto symlink/reparse-point destination '{dest_path}'"
+                    )
+                } else {
+                    format!(
+                        "refusing to traverse symlink/reparse-point ancestor '{step_rel}' for destination '{dest_path}'"
+                    )
+                },
+            )));
+        }
+
+        if !is_last {
+            if !meta.is_dir() {
+                return Err(RunnerError::Storage(StorageError::PreconditionFailed {
+                    path: step_rel,
+                    reason: format!("destination ancestor for '{dest_path}' is not a directory"),
+                }));
+            }
+            let canonical_step =
+                fs::canonicalize(&matched_path).map_err(|source| RunnerError::Io {
+                    path: matched_path,
+                    source,
+                })?;
+            if !canonical_step.starts_with(&canonical_root) {
+                return Err(RunnerError::Storage(StorageError::PermissionDenied(
+                    format!(
+                        "destination ancestor '{step_rel}' resolved outside canonical endpoint root"
+                    ),
+                )));
+            }
+            cur = canonical_step;
+        }
+
+        prefix = Some(step_rel);
+    }
+
+    Ok(())
+}
+
+async fn check_endpoint_destination_containment(
+    endpoint: &dyn StorageEndpoint,
+    dest_path: &RelPath,
+    caps: &EndpointCapabilities,
+) -> Result<(), RunnerError> {
+    for anc in dest_path.ancestors() {
+        if let Some(entry) = endpoint.stat(&anc).await? {
+            if entry.kind == EntryKind::Symlink {
+                return Err(RunnerError::Storage(StorageError::PermissionDenied(
+                    format!(
+                        "refusing to traverse symlink ancestor '{anc}' for destination '{dest_path}'"
+                    ),
+                )));
+            }
+            if entry.kind != EntryKind::Directory {
+                return Err(RunnerError::Storage(StorageError::PreconditionFailed {
+                    path: anc,
+                    reason: format!("destination ancestor for '{dest_path}' is not a directory"),
+                }));
+            }
+        }
+    }
+
+    if !caps.is_case_sensitive() {
+        if let ScanResult::Full { snapshot, .. } = endpoint.scan(None).await? {
+            let mut candidates = dest_path.ancestors();
+            candidates.push(dest_path.clone());
+            for candidate in candidates {
+                let want_fold = caps.case_fold(&candidate);
+                for existing in snapshot.entries.keys() {
+                    if existing != &candidate && caps.case_fold(existing) == want_fold {
+                        return Err(RunnerError::Storage(StorageError::PreconditionFailed {
+                            path: candidate,
+                            reason: format!(
+                                "case-aliasing collision on case-insensitive endpoint with existing entry '{existing}'"
+                            ),
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn normalize_optional_segment_nfc(raw: Option<&str>) -> Result<Option<String>, RunnerError> {
+    raw.map(|value| Ok(RelPath::from_segments([value])?.as_str().to_owned()))
+        .transpose()
+}
+
+fn resolve_nfc_version_folder(policy: &VersioningPolicy) -> Result<String, RunnerError> {
+    let raw = resolve_version_folder_name(policy);
+    validate_single_segment("version_folder", raw)?;
+    Ok(RelPath::from_segments([raw])?.as_str().to_owned())
+}
+
+fn validate_single_segment(label: &str, value: &str) -> Result<(), RunnerError> {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || value.contains(['/', '\\', '\0'])
+        || RelPath::from_segments([value]).is_err()
+    {
+        return Err(RunnerError::InvalidFlags(format!(
+            "invalid {label} '{value}': must be a non-empty single path segment without '/', '\\\\', NUL, '.', or '..'"
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_destination_not_reserved_basic(
+    dest: &RelPath,
+    version_folder: &str,
+) -> Result<(), RunnerError> {
+    for seg in dest.segments() {
+        if seg == version_folder
+            || seg == DEFAULT_VERSIONS_FOLDER
+            || SYSTEM_TEMP_PREFIXES
+                .iter()
+                .any(|prefix| seg.starts_with(prefix))
+        {
+            return Err(RunnerError::InvalidFlags(format!(
+                "refusing to restore into reserved SumSync path '{dest}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_destination_not_reserved(
+    dest: &RelPath,
+    version_folder: &str,
+    caps: &EndpointCapabilities,
+) -> Result<(), RunnerError> {
+    ensure_destination_not_reserved_basic(dest, version_folder)?;
+    if !caps.is_case_sensitive() {
+        let vf_rel = RelPath::from_segments([version_folder])?;
+        let default_vf_rel = RelPath::from_segments([DEFAULT_VERSIONS_FOLDER])?;
+        let vf_fold = caps.case_fold(&vf_rel);
+        let default_vf_fold = caps.case_fold(&default_vf_rel);
+        for seg in dest.segments() {
+            let seg_rel = RelPath::from_segments([seg])?;
+            let seg_fold = caps.case_fold(&seg_rel);
+            if seg_fold == vf_fold
+                || seg_fold == default_vf_fold
+                || SYSTEM_TEMP_PREFIXES
+                    .iter()
+                    .any(|prefix| seg_fold.starts_with(prefix))
+            {
+                return Err(RunnerError::InvalidFlags(format!(
+                    "refusing to restore into case-folded reserved SumSync path '{dest}'"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn acquire_os_lock(
+    store: &Arc<Mutex<StateStore>>,
+    locks_dir_override: Option<&Path>,
+    job_id: &str,
+) -> Result<Option<OsJobLock>, RunnerError> {
+    if let Some(dir) = locks_dir_override {
+        return OsJobLock::acquire(dir, job_id).map(Some);
+    }
+    let guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+    OsJobLock::acquire_for_store(&guard, job_id)
+}
+
+fn check_no_active_lease_locked(store: &StateStore, job_id: &str) -> Result<(), StateError> {
+    if let Some(owner_id) = store
+        .get_job_lock(job_id)?
+        .and_then(|record| record.owner_id)
+    {
+        return Err(StateError::JobLocked {
+            job_id: job_id.to_owned(),
+            owner_id,
+        });
+    }
+    Ok(())
+}
+
+fn check_no_active_lease_state(
+    store: &Arc<Mutex<StateStore>>,
+    job_id: &str,
+) -> Result<(), StateError> {
+    let guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+    check_no_active_lease_locked(&guard, job_id)
+}
+
+fn verify_no_active_lease(store: &Arc<Mutex<StateStore>>, job_id: &str) -> Result<(), RunnerError> {
+    check_no_active_lease_state(store, job_id).map_err(RunnerError::from_state)
+}
+
+fn source_stable_across_read(before: &FileEntry, after: &FileEntry) -> bool {
+    before.kind == after.kind
+        && before.size == after.size
+        && before.mtime_ms == after.mtime_ms
+        && before.file_id == after.file_id
+        && before.etag == after.etag
+        && before.ctag == after.ctag
+}
+
+fn metadata_mtime_ms(meta: &fs::Metadata) -> i64 {
+    meta.modified().map_or(0, system_time_to_mtime_ms)
+}
+
+fn system_time_to_mtime_ms(st: SystemTime) -> i64 {
+    match st.duration_since(UNIX_EPOCH) {
+        Ok(dur) => i64::try_from(dur.as_millis()).unwrap_or(i64::MAX),
+        Err(err) => {
+            let dur = err.duration();
+            let whole_ms = dur.as_millis();
+            let extra = u128::from(dur.subsec_nanos() % 1_000_000 != 0);
+            let mag = whole_ms.saturating_add(extra);
+            i64::try_from(mag).map_or(i64::MIN, i64::saturating_neg)
+        }
+    }
+}

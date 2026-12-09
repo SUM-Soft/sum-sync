@@ -26,6 +26,7 @@ pub mod lock;
 pub mod planner;
 pub mod reconcile;
 pub mod vault;
+pub mod versions;
 
 mod stream;
 mod versioning;
@@ -33,6 +34,11 @@ mod versioning;
 pub use conflicts::{
     ConflictChoice, ConflictListOutcome, ConflictResolveOutcome, ConflictSelection, ListedConflict,
     ResolveConflictsOptions, list_job_conflicts, resolve_endpoint_conflicts, resolve_job_conflicts,
+};
+pub use versions::{
+    ListVersionsOptions, RestoreVersionOptions, VersionListOutcome, VersionRestoreOutcome,
+    VersionSnapshot, list_endpoint_versions, list_job_versions, restore_endpoint_version,
+    restore_job_version,
 };
 
 pub use crypto::{

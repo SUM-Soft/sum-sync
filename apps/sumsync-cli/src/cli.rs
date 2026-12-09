@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use sumsync_model::policy::DEFAULT_VERSIONS_FOLDER;
 use sumsync_model::{
-    AuditOutcome, CompareMethod, ConflictPolicy, SymlinkPolicy, SyncMode, VerifyPolicy,
+    AuditOutcome, CompareMethod, ConflictPolicy, Side, SymlinkPolicy, SyncMode, VerifyPolicy,
     VersioningPolicy,
 };
 use sumsync_runner::ConflictChoice;
@@ -41,6 +41,20 @@ pub enum Command {
         #[command(subcommand)]
         action: ConflictsCommand,
     },
+    /// Inspect and atomically restore preserved version snapshots.
+    Versions {
+        #[command(subcommand)]
+        action: VersionsCommand,
+    },
+}
+
+/// `sumsync versions <subcommand>` actions.
+#[derive(Debug, Subcommand)]
+pub enum VersionsCommand {
+    /// List preserved version snapshots ordered newest-first.
+    List(VersionsListArgs),
+    /// Atomically restore a preserved file snapshot with read-back verification.
+    Restore(VersionsRestoreArgs),
 }
 
 /// `sumsync conflicts <subcommand>` actions.
@@ -472,6 +486,75 @@ impl From<ConflictChoiceArg> for ConflictChoice {
             ConflictChoiceArg::Right => Self::Right,
             ConflictChoiceArg::KeepBoth => Self::KeepBoth,
             ConflictChoiceArg::Newer => Self::Newer,
+        }
+    }
+}
+
+/// Arguments for `sumsync versions list`.
+#[derive(Debug, Args)]
+pub struct VersionsListArgs {
+    /// Job name or job ID.
+    pub job: String,
+
+    /// Restrict snapshot listing to a single endpoint side (`left` or `right`).
+    #[arg(long, value_enum)]
+    pub side: Option<SideArg>,
+
+    /// Filter snapshots to an exact canonical relative path or subtree prefix.
+    #[arg(long, value_name = "REL_PATH")]
+    pub path: Option<String>,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `sumsync versions restore`.
+#[derive(Debug, Args)]
+pub struct VersionsRestoreArgs {
+    /// Job name or job ID.
+    pub job: String,
+
+    /// Canonical relative path of the versioned file snapshot to restore.
+    #[arg(value_name = "REL_PATH")]
+    pub rel_path: String,
+
+    /// Target endpoint side (`left` or `right`). Required when matches exist on both sides.
+    #[arg(long, value_enum)]
+    pub side: Option<SideArg>,
+
+    /// Select a snapshot from a specific sync run ID.
+    #[arg(long, value_name = "RUN_ID")]
+    pub run_id: Option<String>,
+
+    /// Select a snapshot from a specific operation ID.
+    #[arg(long, value_name = "OP_ID")]
+    pub op_id: Option<String>,
+
+    /// Restore to an alternate canonical relative destination path instead of `<REL_PATH>`.
+    #[arg(long, value_name = "DEST_REL_PATH")]
+    pub to: Option<String>,
+
+    /// Preserve any existing destination into a fresh collision-free version slot before overwriting.
+    #[arg(long)]
+    pub overwrite: bool,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SideArg {
+    Left,
+    Right,
+}
+
+impl From<SideArg> for Side {
+    fn from(value: SideArg) -> Self {
+        match value {
+            SideArg::Left => Self::Left,
+            SideArg::Right => Self::Right,
         }
     }
 }
@@ -995,5 +1078,70 @@ mod tests {
                 "expected parse error for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn parses_versions_list_and_restore_flags() {
+        let list = Cli::try_parse_from([
+            "sumsync",
+            "versions",
+            "list",
+            "Home-Backup",
+            "--side",
+            "right",
+            "--path",
+            "docs/report.txt",
+            "--json",
+        ])
+        .unwrap();
+        let Command::Versions {
+            action: VersionsCommand::List(list_args),
+        } = list.command
+        else {
+            panic!("expected versions list");
+        };
+        assert_eq!(list_args.job, "Home-Backup");
+        assert_eq!(list_args.side, Some(SideArg::Right));
+        assert_eq!(list_args.path.as_deref(), Some("docs/report.txt"));
+        assert!(list_args.json);
+
+        let restore = Cli::try_parse_from([
+            "sumsync",
+            "versions",
+            "restore",
+            "Home-Backup",
+            "docs/report.txt",
+            "--side",
+            "left",
+            "--run-id",
+            "run-42",
+            "--op-id",
+            "op-7",
+            "--to",
+            "recovered/report.txt",
+            "--overwrite",
+            "--json",
+        ])
+        .unwrap();
+        let Command::Versions {
+            action: VersionsCommand::Restore(restore_args),
+        } = restore.command
+        else {
+            panic!("expected versions restore");
+        };
+        assert_eq!(restore_args.job, "Home-Backup");
+        assert_eq!(restore_args.rel_path, "docs/report.txt");
+        assert_eq!(restore_args.side, Some(SideArg::Left));
+        assert_eq!(restore_args.run_id.as_deref(), Some("run-42"));
+        assert_eq!(restore_args.op_id.as_deref(), Some("op-7"));
+        assert_eq!(restore_args.to.as_deref(), Some("recovered/report.txt"));
+        assert!(restore_args.overwrite);
+        assert!(restore_args.json);
+
+        // Invalid `--side` and missing `<rel-path>` rejected by clap.
+        assert!(
+            Cli::try_parse_from(["sumsync", "versions", "list", "Home", "--side", "both"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["sumsync", "versions", "restore", "Home"]).is_err());
     }
 }
