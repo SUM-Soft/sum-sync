@@ -127,6 +127,17 @@ pub enum VaultError {
         mode: u32,
     },
 
+    /// Windows security descriptor / DACL permitted unauthorized access on a keyfile or vault.
+    #[error(
+        "insecure Windows DACL on '{path}': {reason} (must restrict access to the owner, SYSTEM, or BUILTIN\\Administrators)"
+    )]
+    InsecureWindowsDacl {
+        /// Path with an insecure or unsupported Windows DACL.
+        path: PathBuf,
+        /// Non-secret diagnostic explanation (e.g. unauthorized SID string or NULL DACL).
+        reason: String,
+    },
+
     /// Keyfile contained fewer bytes than [`MIN_KEYFILE_BYTES`].
     #[error("keyfile '{path}' is too short: {actual} bytes (minimum {minimum})")]
     KeyMaterialTooShort {
@@ -192,7 +203,7 @@ pub enum VaultError {
 impl From<VaultError> for StorageError {
     fn from(err: VaultError) -> Self {
         match &err {
-            VaultError::InsecurePermissions { .. } => {
+            VaultError::InsecurePermissions { .. } | VaultError::InsecureWindowsDacl { .. } => {
                 StorageError::PermissionDenied(err.to_string())
             }
             VaultError::Io { source, .. } => match source.kind() {
@@ -810,7 +821,7 @@ fn read_secure_file(path: &Path, max_bytes: u64) -> Result<Zeroizing<Vec<u8>>, V
         });
     }
 
-    check_unix_owner_only_mode(path, &meta)?;
+    check_owner_only_file_permissions(path, &file, &meta)?;
 
     if meta.len() > max_bytes {
         return Err(VaultError::FileTooLarge {
@@ -915,60 +926,117 @@ fn open_secure_readonly(path: &Path) -> Result<File, VaultError> {
     }
 }
 
-#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps))]
+#[cfg(unix)]
 fn check_unix_owner_only_mode(path: &Path, meta: &fs::Metadata) -> Result<(), VaultError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode() & 0o7777;
-        // Owner-only read/write maximum (0600): permits 0600 and 0400 (systemd LoadCredential=),
-        // rejecting any group/other/execute/setuid/setgid/sticky bits.
-        if (mode & !0o600) != 0 {
-            return Err(VaultError::InsecurePermissions {
-                path: path.to_path_buf(),
-                mode,
-            });
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, meta);
+    use std::os::unix::fs::PermissionsExt;
+    let mode = meta.permissions().mode() & 0o7777;
+    // Owner-only read/write maximum (0600): permits 0600 and 0400 (systemd LoadCredential=),
+    // rejecting any group/other/execute/setuid/setgid/sticky bits.
+    if (mode & !0o600) != 0 {
+        return Err(VaultError::InsecurePermissions {
+            path: path.to_path_buf(),
+            mode,
+        });
     }
     Ok(())
 }
 
-fn check_existing_vault_target(path: &Path) -> Result<(), VaultError> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(source) => {
-            return Err(VaultError::Io {
-                path: path.to_path_buf(),
-                source,
-            });
-        }
-    };
+#[cfg_attr(not(any(unix, windows)), allow(clippy::unnecessary_wraps))]
+fn check_owner_only_file_permissions(
+    path: &Path,
+    file: &File,
+    meta: &fs::Metadata,
+) -> Result<(), VaultError> {
+    #[cfg(unix)]
+    {
+        let _ = file;
+        check_unix_owner_only_mode(path, meta)
+    }
 
     #[cfg(windows)]
-    let is_reparse = {
-        use std::os::windows::fs::MetadataExt;
-        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-    };
-    #[cfg(not(windows))]
-    let is_reparse = false;
+    {
+        let _ = meta;
+        match sumsync_state::permissions::verify_owner_only_file_dacl(file) {
+            Ok(()) => Ok(()),
+            Err(sumsync_state::permissions::WindowsDaclError::Insecure { reason }) => {
+                Err(VaultError::InsecureWindowsDacl {
+                    path: path.to_path_buf(),
+                    reason,
+                })
+            }
+            Err(sumsync_state::permissions::WindowsDaclError::Io(source)) => Err(VaultError::Io {
+                path: path.to_path_buf(),
+                source,
+            }),
+        }
+    }
 
-    if meta.file_type().is_symlink() || is_reparse {
-        return Err(VaultError::SymlinkRefused {
-            path: path.to_path_buf(),
-        });
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, file, meta);
+        Ok(())
     }
-    if !meta.is_file() {
-        return Err(VaultError::NotRegularFile {
+}
+
+fn check_existing_vault_target(path: &Path) -> Result<(), VaultError> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let file = match open_secure_readonly(path) {
+            Ok(f) => f,
+            Err(VaultError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+        let meta = file.metadata().map_err(|source| VaultError::Io {
             path: path.to_path_buf(),
-        });
+            source,
+        })?;
+        if meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return Err(VaultError::SymlinkRefused {
+                path: path.to_path_buf(),
+            });
+        }
+        if !meta.is_file() {
+            return Err(VaultError::NotRegularFile {
+                path: path.to_path_buf(),
+            });
+        }
+        check_owner_only_file_permissions(path, &file, &meta)?;
+        // Handle drops here before caller performs atomic rename.
+        Ok(())
     }
-    check_unix_owner_only_mode(path, &meta)?;
-    Ok(())
+
+    #[cfg(not(windows))]
+    {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(source) => {
+                return Err(VaultError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
+        };
+
+        if meta.file_type().is_symlink() {
+            return Err(VaultError::SymlinkRefused {
+                path: path.to_path_buf(),
+            });
+        }
+        if !meta.is_file() {
+            return Err(VaultError::NotRegularFile {
+                path: path.to_path_buf(),
+            });
+        }
+        #[cfg(unix)]
+        check_unix_owner_only_mode(path, &meta)?;
+        Ok(())
+    }
 }
 
 fn ensure_owner_only_parent_dir(file_path: &Path) -> Result<PathBuf, VaultError> {
@@ -977,27 +1045,10 @@ fn ensure_owner_only_parent_dir(file_path: &Path) -> Result<PathBuf, VaultError>
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
 
-    if !parent.exists() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)
-                .map_err(|source| VaultError::Io {
-                    path: parent.to_path_buf(),
-                    source,
-                })?;
-        }
-        #[cfg(not(unix))]
-        {
-            fs::create_dir_all(parent).map_err(|source| VaultError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-    }
+    sumsync_state::permissions::ensure_owner_only_dir(parent).map_err(|source| VaultError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
 
     Ok(parent.to_path_buf())
 }
@@ -1007,23 +1058,27 @@ fn write_vault_atomic(vault_path: &Path, bytes: &[u8]) -> Result<(), VaultError>
     let parent = ensure_owner_only_parent_dir(vault_path)?;
     let tmp_path = parent.join(format!(".sumsync-vault.{}.tmp", Uuid::new_v4()));
 
-    let mut opts = OpenOptions::new();
-    opts.create_new(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
     #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-    }
+    let mut file = sumsync_state::permissions::create_new_owner_only_file_handle(&tmp_path)
+        .map_err(|source| VaultError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
 
-    let mut file = opts.open(&tmp_path).map_err(|source| VaultError::Io {
-        path: tmp_path.clone(),
-        source,
-    })?;
+    #[cfg(not(windows))]
+    let mut file = {
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        opts.open(&tmp_path).map_err(|source| VaultError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?
+    };
 
     let write_res = (|| -> Result<(), VaultError> {
         #[cfg(unix)]

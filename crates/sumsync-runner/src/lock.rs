@@ -3,7 +3,7 @@
 //! 1. **Layer 1 — Kernel-Enforced OS Exclusive Lock (`fs4`):**
 //!    Acquires `flock(LOCK_EX | LOCK_NB)` on POSIX / `LockFileEx(LOCKFILE_EXCLUSIVE_LOCK |
 //!    LOCKFILE_FAIL_IMMEDIATELY)` on Windows on `<canonical_db_dir>/locks/<job_id>.lock`
-//!    (`0600` permissions on Unix) **before** touching SQLite `job_locks`.
+//!    (`0600` on Unix; protected owner-only DACL on Windows) **before** touching SQLite `job_locks`.
 //! 2. **Layer 2 — SQLite Monotonic `fencing_token` Lease + Heartbeat:**
 //!    Acquires `job_locks` via [`StateStore::acquire_lease`], starts a periodic heartbeat task
 //!    (`lease_ttl_ms / 3`), and self-fences via [`CancellationToken`] +
@@ -12,7 +12,7 @@
 //! 3. **Release Order:** Stop heartbeat -> clear SQLite `owner_id = NULL` (preserving monotonic
 //!    `fencing_token`) -> unlock & drop OS file lock (never unlinking the lock file).
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,30 +52,30 @@ impl OsJobLock {
         let lock_file_name = safe_lock_filename(job_id);
         let lock_path = canonical_dir.join(lock_file_name);
 
-        let mut opts = OpenOptions::new();
-        opts.create(true).read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-
-        let file = opts.open(&lock_path).map_err(|source| RunnerError::Io {
-            path: lock_path.clone(),
-            source,
-        })?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
-        }
+        let (file, existed) = sumsync_state::permissions::open_owner_only_lock_file(&lock_path)
+            .map_err(|source| RunnerError::Io {
+                path: lock_path.clone(),
+                source,
+            })?;
 
         match FileExt::try_lock_exclusive(&file) {
-            Ok(true) => Ok(Self {
-                path: lock_path,
-                file,
-            }),
+            Ok(true) => {
+                // Harden any pre-existing lock file (and guarantee umask-proof 0600 on Unix) only
+                // after acquiring the exclusive lock so contending callers never mutate an active
+                // holder's lock file metadata.
+                if existed || cfg!(unix) {
+                    sumsync_state::permissions::restrict_open_file_permissions(&file).map_err(
+                        |source| RunnerError::Io {
+                            path: lock_path.clone(),
+                            source,
+                        },
+                    )?;
+                }
+                Ok(Self {
+                    path: lock_path,
+                    file,
+                })
+            }
             Ok(false) => Err(RunnerError::JobAlreadyRunning {
                 job_id: job_id.to_owned(),
             }),
@@ -92,7 +92,8 @@ impl OsJobLock {
     }
 
     /// Resolves `<canonical_db_dir>/locks` for a file-backed SQLite state database path,
-    /// creating the parent directory with owner-only permissions (`0700` on Unix) if needed.
+    /// creating the parent directory with owner-only permissions (`0700` on Unix; protected
+    /// owner-only DACL on Windows) if needed.
     pub fn locks_dir_for_db(db_path: &Path) -> Result<PathBuf, RunnerError> {
         let parent = db_path
             .parent()
@@ -513,29 +514,10 @@ fn generate_owner_id() -> String {
 }
 
 fn ensure_owner_only_dir(dir: &Path) -> Result<(), RunnerError> {
-    if dir.exists() {
-        return Ok(());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)
-            .map_err(|source| RunnerError::Io {
-                path: dir.to_path_buf(),
-                source,
-            })?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(dir).map_err(|source| RunnerError::Io {
-            path: dir.to_path_buf(),
-            source,
-        })?;
-    }
-    Ok(())
+    sumsync_state::permissions::ensure_owner_only_dir(dir).map_err(|source| RunnerError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })
 }
 
 pub(crate) fn current_unix_ms() -> i64 {

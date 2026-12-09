@@ -335,6 +335,7 @@ impl StateStore {
         }
 
         tx.commit()?;
+        self.restrict_sidecars_if_file_backed()?;
 
         Ok(JobRecord {
             job_id: job_id.to_owned(),
@@ -358,6 +359,7 @@ impl StateStore {
         ensure_job_not_locked_tx(&tx, job_id)?;
         let affected = tx.execute("DELETE FROM jobs WHERE job_id = ?1", [job_id])?;
         tx.commit()?;
+        self.restrict_sidecars_if_file_backed()?;
         Ok(affected > 0)
     }
 

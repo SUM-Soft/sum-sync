@@ -182,6 +182,11 @@ fn forward_migration_creates_online_backup_and_upgrades_atomically() {
         let mode = fs::metadata(&backup_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "backup file must be owner-only 0600");
     }
+
+    #[cfg(windows)]
+    {
+        assert_windows_protected_owner_only_dacl(&backup_path, false);
+    }
 }
 
 #[test]
@@ -615,4 +620,192 @@ fn multi_step_migration_backs_up_existing_db_and_fresh_db_creates_no_spurious_ba
         .query_row("PRAGMA user_version;", [], |r| r.get(0))
         .unwrap();
     assert_eq!(v_bak2, 2);
+}
+
+#[cfg(windows)]
+fn assert_windows_protected_owner_only_dacl(path: &std::path::Path, is_dir: bool) {
+    use std::collections::BTreeSet;
+
+    use crate::permissions::{
+        WIN_ACE_FLAG_CONTAINER_INHERIT, WIN_ACE_FLAG_INHERITED, WIN_ACE_FLAG_OBJECT_INHERIT,
+        WIN_ACE_TYPE_ACCESS_ALLOWED, inspect_windows_dacl,
+    };
+
+    let display = path.display();
+    let snap = inspect_windows_dacl(path)
+        .unwrap_or_else(|err| panic!("inspect_windows_dacl({display}) failed: {err}"));
+    assert!(snap.dacl_present, "DACL must be present on {display}");
+    assert!(
+        snap.dacl_protected,
+        "SE_DACL_PROTECTED must be set on {display}"
+    );
+
+    let mut expected_sids = BTreeSet::new();
+    expected_sids.insert(snap.current_user_sid.clone());
+    expected_sids.insert("S-1-5-18".to_owned());
+
+    let expected_flags = if is_dir {
+        WIN_ACE_FLAG_OBJECT_INHERIT | WIN_ACE_FLAG_CONTAINER_INHERIT
+    } else {
+        0
+    };
+
+    let mut observed_sids = BTreeSet::new();
+    for ace in &snap.aces {
+        assert_eq!(
+            ace.ace_flags & WIN_ACE_FLAG_INHERITED,
+            0,
+            "unexpected inherited ACE on {display}: {ace:?}"
+        );
+        assert_eq!(
+            ace.ace_type, WIN_ACE_TYPE_ACCESS_ALLOWED,
+            "expected only ACCESS_ALLOWED ACEs on {display}: {ace:?}"
+        );
+        assert_eq!(
+            ace.ace_flags, expected_flags,
+            "unexpected ACE flags on {display}: {ace:?}"
+        );
+        assert_ne!(
+            ace.sid, "S-1-1-0",
+            "Everyone (S-1-1-0) must not appear on {display}"
+        );
+        assert_ne!(
+            ace.sid, "S-1-5-32-545",
+            "BUILTIN\\Users (S-1-5-32-545) must not appear on {display}"
+        );
+        assert_ne!(
+            ace.sid, "S-1-5-32-544",
+            "BUILTIN\\Administrators (S-1-5-32-544) must not appear on {display}"
+        );
+        observed_sids.insert(ace.sid.clone());
+    }
+    assert_eq!(
+        observed_sids, expected_sids,
+        "unexpected trustee SIDs on {display}: {snap:?}"
+    );
+}
+
+#[cfg(windows)]
+fn run_icacls(args: &[&str]) {
+    let output = std::process::Command::new("icacls")
+        .args(args)
+        .output()
+        .expect("spawn icacls");
+    assert!(
+        output.status.success(),
+        "icacls {args:?} failed (status={}): stdout={}, stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_migration_backup_strips_inherited_broad_aces() {
+    let dir = TempDir::new("win-bak-dacl");
+    let broad_dir = dir.path.join("broad");
+    fs::create_dir_all(&broad_dir).unwrap();
+    let broad_str = broad_dir.to_str().expect("UTF-8 temp path");
+    run_icacls(&[broad_str, "/grant", "*S-1-1-0:(OI)(CI)(R)"]);
+    run_icacls(&[broad_str, "/grant", "*S-1-5-32-545:(OI)(CI)(R)"]);
+
+    let db_path = broad_dir.join("state.db");
+    {
+        let mut store = StateStore::open_at_time(&db_path, 1_000).expect("open v1");
+        store.create_job(&sample_job("job-1", "Docs")).unwrap();
+    }
+
+    let v1_and_v2 = [
+        Migration {
+            target_version: 1,
+            sql: SCHEMA_V1_SQL,
+        },
+        Migration {
+            target_version: 2,
+            sql: "ALTER TABLE jobs ADD COLUMN notes TEXT NOT NULL DEFAULT '';",
+        },
+    ];
+
+    let _upgraded = StateStore::open_with_migrations(Some(&db_path), &v1_and_v2, 2_000)
+        .expect("upgrade v1 -> v2");
+    let backup_path = append_suffix(&db_path, ".bak.v1");
+    assert!(
+        backup_path.exists(),
+        "expected backup at {}",
+        backup_path.display()
+    );
+
+    assert_windows_protected_owner_only_dacl(&db_path, false);
+    assert_windows_protected_owner_only_dacl(&backup_path, false);
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = append_suffix(&db_path, suffix);
+        if sidecar.exists() {
+            assert_windows_protected_owner_only_dacl(&sidecar, false);
+        }
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_create_new_owner_only_file_supports_write_flush_sync_and_rename() {
+    use crate::permissions::create_new_owner_only_file_handle;
+    use std::io::Write;
+
+    let dir = TempDir::new("win-create-write");
+    let broad = dir.path.join("broad");
+    fs::create_dir_all(&broad).unwrap();
+    let broad_str = broad.to_str().unwrap();
+    run_icacls(&[broad_str, "/grant", "*S-1-1-0:(OI)(CI)(R)"]);
+    run_icacls(&[broad_str, "/grant", "*S-1-5-32-545:(OI)(CI)(R)"]);
+
+    let tmp = broad.join("atomic.tmp");
+    let final_path = broad.join("atomic.dat");
+    {
+        let mut f = create_new_owner_only_file_handle(&tmp).expect("create_new");
+        f.write_all(b"SSVAULT1\x01payload-test-bytes")
+            .expect("write_all");
+        f.flush().expect("flush");
+        f.sync_all().expect("sync_all");
+    }
+    assert_windows_protected_owner_only_dacl(&tmp, false);
+    fs::rename(&tmp, &final_path).expect("rename");
+    assert_windows_protected_owner_only_dacl(&final_path, false);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_ensure_owner_only_dir_handles_long_paths_on_create_and_reopen() {
+    use crate::permissions::{
+        create_new_owner_only_file_handle, ensure_owner_only_dir, restrict_path_owner_only,
+    };
+
+    let dir = TempDir::new("win-long-dacl");
+    let mut deep = dir.path.clone();
+    // Push non-verbatim path well beyond Windows MAX_PATH (260 chars).
+    for i in 0..8 {
+        deep = deep.join(format!("segment_{i}_0123456789abcdef0123456789abcdef"));
+    }
+    assert!(
+        deep.as_os_str().len() >= 260,
+        "expected long path >= 260 chars, got {}",
+        deep.as_os_str().len()
+    );
+
+    // 1. Initial creation succeeds and hardens the deep directory.
+    ensure_owner_only_dir(&deep).expect("create long owner-only dir");
+    assert_windows_protected_owner_only_dacl(&deep, true);
+
+    // 2. Re-calling on the already-existing long path must be an idempotent Ok(()).
+    ensure_owner_only_dir(&deep).expect("reopen existing long owner-only dir");
+
+    // 3. Creating & hardening a file inside the long path also works.
+    let file_path = deep.join("state.db");
+    drop(create_new_owner_only_file_handle(&file_path).expect("create long owner-only file"));
+    restrict_path_owner_only(&file_path).expect("harden existing long owner-only file");
+    assert_windows_protected_owner_only_dacl(&file_path, false);
+
+    // Clean up deep tree via extended-length prefix so TempDir::drop doesn't hit MAX_PATH.
+    let ext_root = PathBuf::from(format!(r"\\?\{}", dir.path.display()));
+    let _ = fs::remove_dir_all(&ext_root);
 }

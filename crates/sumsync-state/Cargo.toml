@@ -16,5 +16,8 @@ serde_json.workspace = true
 sumsync-model = { path = "../sumsync-model" }
 thiserror.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
 [lints]
 workspace = true
