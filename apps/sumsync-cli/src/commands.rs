@@ -7,10 +7,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sumsync_engine::PlanOptions;
 use sumsync_model::{
-    FilterRules, JobConfig, JournalStatus, SafetyPolicy, SyncMode, VersioningPolicy,
+    FilterRules, JobConfig, JournalStatus, RelPath, SafetyPolicy, SyncMode, VersioningPolicy,
 };
 use sumsync_runner::{
-    EndpointConfig, EventEmitter, OsJobLock, RunnerError, SyncOptions, plan_job, resolve_job,
+    ConflictSelection, EndpointConfig, EventEmitter, OsJobLock, ResolveConflictsOptions,
+    RunnerError, SyncOptions, list_job_conflicts, plan_job, resolve_job, resolve_job_conflicts,
     sync_job,
 };
 use sumsync_state::{NewJob, RunStatus, StateError, StateStore};
@@ -19,13 +20,15 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::cli::{
-    AuditArgs, Command, JobCommand, JobCreateArgs, JobDeleteArgs, JobListArgs, JobShowArgs,
-    JobUpdateArgs, PlanArgs, SyncArgs, parse_versioning_spec,
+    AuditArgs, Command, ConflictsCommand, ConflictsListArgs, ConflictsResolveArgs, JobCommand,
+    JobCreateArgs, JobDeleteArgs, JobListArgs, JobShowArgs, JobUpdateArgs, PlanArgs, SyncArgs,
+    parse_versioning_spec,
 };
 use crate::format::{
     AuditJournalRow, AuditReport, JobDeleteReport, JobShowReport, PlanReport, endpoint_uri_display,
-    format_audit_report, format_execution_event, format_job_delete, format_job_list,
-    format_job_show, format_plan_report, format_sync_outcome, summarize_plan,
+    format_audit_report, format_conflict_list, format_conflict_resolve, format_execution_event,
+    format_job_delete, format_job_list, format_job_show, format_plan_report, format_sync_outcome,
+    summarize_plan,
 };
 
 /// Typed errors surfaced by CLI command handlers.
@@ -82,6 +85,12 @@ pub async fn dispatch(
         Command::Plan(args) => cmd_plan(state_db_path, args, cancel).await,
         Command::Sync(args) => cmd_sync(state_db_path, args, cancel).await,
         Command::Audit(args) => cmd_audit(state_db_path, args),
+        Command::Conflicts { action } => match action {
+            ConflictsCommand::List(args) => cmd_conflicts_list(state_db_path, &args),
+            ConflictsCommand::Resolve(args) => {
+                cmd_conflicts_resolve(state_db_path, args, cancel).await
+            }
+        },
     }
 }
 
@@ -902,6 +911,87 @@ fn cmd_audit(state_db_path: &Path, args: AuditArgs) -> Result<String, CliError> 
     } else {
         Ok(format_audit_report(&report))
     }
+}
+
+fn cmd_conflicts_list(state_db_path: &Path, args: &ConflictsListArgs) -> Result<String, CliError> {
+    let store = StateStore::open(state_db_path)?;
+    let outcome = list_job_conflicts(&store, &args.job, args.run_id.as_deref())?;
+
+    if args.json {
+        Ok(format!("{}\n", serde_json::to_string_pretty(&outcome)?))
+    } else {
+        Ok(format_conflict_list(&outcome))
+    }
+}
+
+async fn cmd_conflicts_resolve(
+    state_db_path: &Path,
+    args: ConflictsResolveArgs,
+    cancel: CancellationToken,
+) -> Result<String, CliError> {
+    if args.non_interactive && args.force_delete_override {
+        return Err(CliError::Usage(
+            "--force-delete-override is interactive-only and cannot be combined with --non-interactive"
+                .to_owned(),
+        ));
+    }
+
+    let selection = match (args.all, args.path) {
+        (true, None) => ConflictSelection::All,
+        (false, Some(raw_path)) => {
+            let rel_path = RelPath::new(&raw_path).map_err(RunnerError::from)?;
+            ConflictSelection::Path(rel_path)
+        }
+        (true, Some(_)) => {
+            return Err(CliError::Usage(
+                "cannot specify both <path> and --all for `sumsync conflicts resolve`".to_owned(),
+            ));
+        }
+        (false, None) => {
+            return Err(CliError::Usage(
+                "specify either <path> or --all for `sumsync conflicts resolve`".to_owned(),
+            ));
+        }
+    };
+
+    let store = StateStore::open(state_db_path)?;
+    let shared_store = Arc::new(Mutex::new(store));
+
+    let emitter = if args.json {
+        EventEmitter::noop()
+    } else {
+        EventEmitter::from_callback(|event| {
+            if let Some(line) = format_execution_event(&event) {
+                eprintln!("{line}");
+            }
+        })
+    };
+
+    let mut options = ResolveConflictsOptions::new(selection, args.choose.into());
+    options.non_interactive = args.non_interactive;
+    options.force_delete_override = args.force_delete_override;
+    options.cancel = cancel;
+    options.emitter = emitter;
+
+    let outcome = resolve_job_conflicts(shared_store, &args.job, options).await?;
+    let rendered = if args.json {
+        format!("{}\n", serde_json::to_string_pretty(&outcome)?)
+    } else {
+        format_conflict_resolve(&outcome)
+    };
+
+    if outcome.run.status != RunStatus::Completed {
+        print!("{rendered}");
+        return Err(CliError::RunUnsuccessful {
+            status: outcome.run.status.as_str().to_owned(),
+            reason: outcome
+                .run
+                .error_summary
+                .unwrap_or_else(|| "one or more conflict resolution operations failed".to_owned()),
+        });
+    }
+
+    Ok(rendered)
 }
 
 fn current_unix_ms() -> i64 {

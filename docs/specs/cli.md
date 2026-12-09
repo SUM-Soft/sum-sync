@@ -30,7 +30,9 @@ sumsync sync "Home-Backup"
 
 # Inspect audit trail, conflicts, and version snapshots (v0.2+)
 sumsync audit <run-id> --json
-sumsync conflicts list "Home-Backup"
+sumsync conflicts list "Home-Backup" [--run-id <run-id>] [--json]
+sumsync conflicts resolve "Home-Backup" <path> --choose <left|right|keep-both|newer> [--non-interactive] [--force-delete-override] [--json]
+sumsync conflicts resolve "Home-Backup" --all --choose <left|right|keep-both|newer> [--non-interactive] [--force-delete-override] [--json]
 sumsync versions list "Home-Backup"
 
 # Authenticate Microsoft account (v0.3+: PKCE or --device-code)
@@ -86,4 +88,62 @@ sumsync job update <job> [options] [--json]
   - **Pre-Write Validation:** Validates `--versioning`, non-empty `--name`, duplicate target name, and `JobConfig::validate()` (glob compilation, size range `min_size <= max_size`, delete percentage `0.0..=100.0`, versioning folder/retention) **before** prompting or persisting.
   - **Destructive Mode Confirmation:** Switching `--mode` from `two-way` or `update` to `mirror` MUST enforce the same confirmation guard as `sumsync job create`: pass `--confirm-mirror-destructive` in non-interactive/scripted usage (or when `--non-interactive` is set, which fails closed without prompting), or confirm interactively on a TTY (`yes`, cooperatively cancellable via `SIGINT`/`SIGTERM`). Updates on a job already in `mirror` mode do not re-prompt.
 - **Structured Output (`--json`):** Emits the updated `JobShowReport` JSON object (same schema as `sumsync job create --json` and `sumsync job show --json`), reflecting the persisted `JobRecord`, endpoint URIs, `baseline_entries`, and `latest_run`.
+
+### 11.3 Conflict Inspection & Targeted Resolution (`sumsync conflicts list` / `resolve`)
+
+```bash
+sumsync conflicts list <job> [--run-id <run-id>] [--json]
+sumsync conflicts resolve <job> <path> --choose <left|right|keep-both|newer> [--non-interactive] [--force-delete-override] [--json]
+sumsync conflicts resolve <job> --all --choose <left|right|keep-both|newer> [--non-interactive] [--force-delete-override] [--json]
+```
+
+#### Listing Unresolved Conflicts (`sumsync conflicts list`)
+
+- **Target Resolution (Read-Only):** Resolves `<job>` by unique job name first, then by `job_id` (consistent with `job show`, `plan`, and `sync`). Fails with `RunnerError::JobNotFound` without acquiring write locks or creating lock files if no matching job exists.
+- **Run Selection & Ownership Validation:**
+  - When `--run-id <run-id>` is omitted, reads `AuditOutcome::Conflict` rows from the most recent `sync_runs` record for `<job>` (ordered by `fencing_token DESC, started_at_ms DESC, run_id DESC`). If the job has no persisted runs yet, returns an empty conflict list cleanly with `run_id: null` and `run: null`.
+  - When `--run-id <run-id>` is provided, validates that `<run-id>` exists (`RunnerError::RunNotFound`) AND belongs to `<job>` (`RunnerError::RunJobMismatch`), then reads its `AuditOutcome::Conflict` rows from `run_audit_events`.
+- **Human-Readable & Structured Output (`--json`):**
+  - Human-readable text displays the job identity, target run metadata, conflict count, and for each conflict: relative path, conflict kind/reason, and both sides' metadata (`kind`, `size`, `mtime_ms`, `hash`, `symlink_target`, or `(absent)`).
+  - `--json` emits a `ConflictListOutcome` JSON object containing:
+    - `job_id`: string
+    - `job_name`: string
+    - `run_id`: string or `null`
+    - `run`: persisted `SyncRun` object or `null`
+    - `conflicts`: array of `ListedConflict` objects (`seq`, `path`, `kind`, `reason`, `left`, `right`, `timestamp_ms`)
+
+#### Targeted & Bulk Resolution (`sumsync conflicts resolve`)
+
+- **Upfront Argument & Flag Validation (before opening locks or touching endpoints):**
+  - Exactly one target selector MUST be supplied: either `<path>` OR `--all`. Passing both `<path>` and `--all`, or passing neither, is rejected as a usage error.
+  - `--choose <left|right|keep-both|newer>` is required and maps to `PreferLeft`, `PreferRight`, `KeepBothRename`, and `PreferNewerMtime` respectively.
+  - `<path>` is validated and NFC-normalized via `RelPath::new` (rejecting empty paths, leading/trailing `/`, `.`/`..` traversal segments, and NUL bytes).
+  - `--force-delete-override` is interactive-only and MUST be rejected when combined with `--non-interactive`.
+- **Two-Layer Locking, Startup Reconciliation & Live Conflict Verification:**
+  1. Resolves `<job>` by unique name first, then `job_id`.
+  2. Acquires full two-layer mutual exclusion (Layer-1 kernel-enforced `OsJobLock` + Layer-2 monotonic SQLite `fencing_token` lease + heartbeat; fails immediately with `RunnerError::JobAlreadyRunning` if locked, and aborts with `RunnerError::LeaseLost` if the lease is superseded).
+  3. Runs full Startup Reconciliation (`reconcile_startup_state`) strictly under lock before scanning.
+  4. Performs a fresh endpoint scan + bounded two-pass hash comparison under lock using `ConflictPolicy::MarkForReview` to discover the live set of active conflicts.
+  5. Evaluates `SafetyViolation::PossibleUnmountedRoot` on the live scan before declaring zero conflicts (Invariant **I8**).
+  6. For `<path>`: verifies `<path>` is currently in conflict on live endpoints. If already resolved or absent, fails closed with `RunnerError::ConflictNotFound` without overwriting the latest run's conflict history (if Startup Reconciliation emitted recovery audit events, those events plus the live conflicts are persisted on an `aborted` run before returning `ConflictNotFound`).
+  7. For `--all`: if zero live conflicts exist, records a clean `completed` run with `conflicts_count = 0` and exits `0`.
+- **Scoped Execution, Compound Groups & Preserving Sibling Conflicts / Ties:**
+  - Plans and executes **only** the actions needed to resolve the selected conflict(s) under `--choose`, while evaluating full snapshots so occupied paths, post-plan case collisions (Invariant **I6**), unreadable/excluded subtree barriers (Invariant **I10**), and empty-root detection remain exact.
+  - Includes required ancestor `CreateDir` ops (e.g., recreating deleted parent directories when restoring a `ModifyDelete` file), compound `action_group_id` steps (`ReplaceSubtree + Copy`, `PreReplaceDelete + CreateDir`, `KeepBothRename`), and descendant actions (e.g., `TypeMismatch` `File <-> Dir` or `DeleteModifySubtree` resolution).
+  - Skips heuristic rename pairing (Step 3) so unrelated non-conflict files are never moved or mutated, and preserves valid prior `resumable` upload sessions for paths outside the selected conflict scope.
+  - **Equal-Mtime Tie Preservation (`--choose newer`):** When `|left.mtime_ms - right.mtime_ms| <= mtime_tolerance_ms` (or for `ModifyDelete` / `DeleteModifySubtree` where one side has no mtime), NEVER silently picks a winner; leaves both sides and baseline untouched, records the conflict under `unresolved_selected_paths` and `remaining_conflicts`, and keeps it visible in `run_audit_events`.
+  - **Unidirectional `Mirror` Mode Safety:** Because `Mirror` jobs never mutate `Left`, resolving a `Mirror` `DeleteModifySubtree` conflict (caused by an excluded or unreadable descendant vetoing `ReplaceSubtree`) with `--choose right`, `--choose keep-both`, or `--choose newer` preserves the conflict and its nested directories untouched without deleting on `Right` or mutating `Left`; `--choose left` on an individual non-excluded child deletes that child on `Right` (subject to versioning and safety guardrails) while preserving the root's excluded/unreadable veto.
+  - **Sibling Conflict & Failure Visibility:** Every unselected unresolved conflict — plus any selected conflict that remained unresolved (equal-mtime tie, blocking `PlanIssue`, `SafetyBlocked`, concurrent modification skip, cancellation, or execution failure) — remains untouched on endpoints and is recorded as `AuditOutcome::Conflict` in `run_audit_events` for the new run so subsequent `sumsync conflicts list` calls continue to surface it accurately.
+  - **Safety Circuit Breakers & Versioning:** Enforces standard `SafetyPolicy` guardrails (`max_delete_count`, `max_delete_percent`, `block_if_root_empty`, `allow_unattended_deletes`, `allow_non_atomic_overwrite`, interactive-only `--force-delete-override`) scoped to the selected resolution's planned deletes, collision-free versioning before destructive ops, two-sided TOCTOU guards, post-copy verification, and post-run retention cleanup on clean completion.
+- **Structured Output (`--json`) & Exit Status:**
+  - `--json` emits a `ConflictResolveOutcome` JSON object containing:
+    - `job_id`, `job_name`, `selection` (`{"path": "..."}` or `"all"`), `choice` (`"left" | "right" | "keep_both" | "newer"`)
+    - `selected_conflicts`: array of matched conflict `RelPath`s
+    - `resolved_paths`: array of selected conflict `RelPath`s resolved in this run
+    - `unresolved_selected_paths`: array of selected conflict `RelPath`s preserved unresolved
+    - `remaining_conflicts`: array of all remaining `Conflict` objects (with both sides' metadata)
+    - `run`: persisted `SyncRun` record
+    - `plan`: scoped `DiffPlan`
+    - `actions_executed`, `actions_skipped_concurrent`, `actions_failed`, `versions_pruned`, `history_runs_pruned`
+  - Exits `0` when the run finishes with `status = completed` (including clean equal-mtime tie preservation under `--choose newer` and zero-conflict `--all` runs); exits non-zero on invalid flags, `JobNotFound`, `ConflictNotFound`, `JobAlreadyRunning`, `LeaseLost`, `SafetyBlocked`, cancellation, or `failed`/`aborted` runs.
 

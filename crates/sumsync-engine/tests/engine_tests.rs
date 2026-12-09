@@ -6341,3 +6341,707 @@ fn regression_cycle4_symlink_skip_before_size_boundary_and_mirror_case_dir_hash_
             if from.as_str() == "docs" && to.as_str() == "Docs"
     ));
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn plan_conflict_resolution_scopes_actions_preserves_siblings_ties_and_case_safety() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use sumsync_engine::{ConflictResolutionSpec, plan_conflict_resolution};
+    use sumsync_model::Conflict;
+
+    const PLAN_NOW_MS: i64 = 1_796_312_682_000;
+
+    let linux = EndpointCapabilities::linux_ext4();
+    let ntfs = EndpointCapabilities::windows_ntfs();
+    let fat32 = EndpointCapabilities::fat32_usb();
+    let cfg = JobConfig::default();
+
+    let run_resolve = |left: &EndpointSnapshot,
+                       right: &EndpointSnapshot,
+                       baseline: &BaselineMap,
+                       left_caps: &EndpointCapabilities,
+                       right_caps: &EndpointCapabilities,
+                       job_cfg: &JobConfig,
+                       selected: &[&str],
+                       strategy: ConflictPolicy,
+                       unattended: bool| {
+        let mut detect_cfg = job_cfg.clone();
+        detect_cfg.conflict_policy = ConflictPolicy::MarkForReview;
+        let detected = plan(&PlanInput {
+            left,
+            right,
+            baseline,
+            left_caps,
+            right_caps,
+            config: &detect_cfg,
+            plan_now_ms: PLAN_NOW_MS,
+            options: PlanOptions {
+                unattended,
+                verbose_decisions: false,
+            },
+        })
+        .unwrap();
+        let detected_map: BTreeMap<RelPath, Conflict> = detected
+            .conflicts
+            .into_iter()
+            .map(|c| (c.path.clone(), c))
+            .collect();
+        let spec = ConflictResolutionSpec {
+            selected_roots: selected.iter().map(|s| rp(s)).collect::<BTreeSet<_>>(),
+            strategy,
+            detected_conflicts: detected_map,
+        };
+        plan_conflict_resolution(
+            &PlanInput {
+                left,
+                right,
+                baseline,
+                left_caps,
+                right_caps,
+                config: job_cfg,
+                plan_now_ms: PLAN_NOW_MS,
+                options: PlanOptions {
+                    unattended,
+                    verbose_decisions: false,
+                },
+            },
+            &spec,
+        )
+        .unwrap()
+    };
+
+    // (a) Single-path resolution ignores unrelated creates/deletes (no rename cross-pairing),
+    //     preserves sibling conflict, and synthesizes ancestor CreateDir for ModifyDelete.
+    let base = base_map(vec![
+        base_file("a.txt", 10, 1000, Some("La"), Some("Ra"), Some(b3(1))),
+        base_file("b.txt", 10, 1000, Some("Lb"), Some("Rb"), Some(b3(2))),
+        base_file(
+            "unrel_del.txt",
+            10,
+            1000,
+            Some("Lu"),
+            Some("Ru"),
+            Some(b3(9)),
+        ),
+        base_dir("dir", 1000, Some("Ld"), Some("Rd")),
+        base_file("dir/c.txt", 10, 1000, Some("Lc"), Some("Rc"), Some(b3(3))),
+    ]);
+    let left = snap(vec![
+        file_entry("a.txt", 12, 2000, Some("La"), Some(b3(11))),
+        file_entry("b.txt", 12, 2000, Some("Lb"), Some(b3(21))),
+        file_entry("unrel_new.txt", 10, 2000, Some("Ln"), Some(b3(99))),
+    ]);
+    let right = snap(vec![
+        file_entry("a.txt", 14, 2000, Some("Ra"), Some(b3(12))),
+        file_entry("b.txt", 14, 3000, Some("Rb"), Some(b3(22))),
+        file_entry("unrel_del.txt", 10, 1000, Some("Ru"), Some(b3(9))),
+        dir_entry("dir", 1000, Some("Rd")),
+        file_entry("dir/c.txt", 20, 2500, Some("Rc"), Some(b3(32))),
+    ]);
+
+    // Resolving ONLY `dir/c.txt` with PreferRight -> CreateDir(Left, "dir") + Copy(Right->Left, "dir/c.txt").
+    let res_nested = run_resolve(
+        &left,
+        &right,
+        &base,
+        &linux,
+        &linux,
+        &cfg,
+        &["dir/c.txt"],
+        ConflictPolicy::PreferRight,
+        true, // unattended: 0 deletes planned for dir/c.txt, so must NOT trip UnattendedDeletesDisabled!
+    );
+    assert_empty(&res_nested.safety_violations);
+    assert_eq!(res_nested.actions.len(), 2);
+    assert!(matches!(
+        &res_nested.actions[0],
+        Action::CreateDir { side: Side::Left, path, .. } if path.as_str() == "dir"
+    ));
+    assert!(matches!(
+        &res_nested.actions[1],
+        Action::Copy { from: Side::Right, to: Side::Left, path, .. } if path.as_str() == "dir/c.txt"
+    ));
+    let remaining_paths: Vec<&str> = res_nested
+        .conflicts
+        .iter()
+        .map(|c| c.path.as_str())
+        .collect();
+    assert_eq!(remaining_paths, vec!["a.txt", "b.txt"]);
+
+    // Equal-mtime tie on `a.txt` under PreferNewerMtime -> 0 actions, all 3 conflicts preserved.
+    let res_tie = run_resolve(
+        &left,
+        &right,
+        &base,
+        &linux,
+        &linux,
+        &cfg,
+        &["a.txt"],
+        ConflictPolicy::PreferNewerMtime,
+        false,
+    );
+    assert_empty(&res_tie.actions);
+    assert_eq!(res_tie.conflicts.len(), 3);
+
+    // FAT32 2000ms tolerance tie on `b.txt` (2000ms vs 3000ms -> diff 1000ms <= 2000ms).
+    let res_fat_tie = run_resolve(
+        &left,
+        &right,
+        &base,
+        &linux,
+        &fat32,
+        &cfg,
+        &["b.txt"],
+        ConflictPolicy::PreferNewerMtime,
+        false,
+    );
+    assert_empty(&res_fat_tie.actions);
+    assert!(
+        res_fat_tie
+            .conflicts
+            .iter()
+            .any(|c| c.path.as_str() == "b.txt")
+    );
+
+    // (b) DeleteModifySubtree resolution on `proj` (Left replaced dir with File, Right modified proj/a.txt).
+    let dms_base = base_map(vec![
+        base_dir("proj", 1000, Some("Lp"), Some("Rp")),
+        base_file("proj/a.txt", 10, 1000, Some("La"), Some("Ra"), Some(b3(1))),
+        base_file(
+            "proj/same.txt",
+            10,
+            1000,
+            Some("Ls"),
+            Some("Rs"),
+            Some(b3(2)),
+        ),
+    ]);
+    let dms_left = snap(vec![file_entry("proj", 5, 2000, Some("Lf"), Some(b3(77)))]);
+    let dms_right = snap(vec![
+        dir_entry("proj", 1000, Some("Rp")),
+        file_entry("proj/a.txt", 15, 2500, Some("Ra"), Some(b3(88))),
+        file_entry("proj/same.txt", 10, 1000, Some("Rs"), Some(b3(2))),
+    ]);
+    // Choose Left -> ReplaceSubtree + Copy under one action_group_id.
+    let res_dms_l = run_resolve(
+        &dms_left,
+        &dms_right,
+        &dms_base,
+        &linux,
+        &linux,
+        &cfg,
+        &["proj"],
+        ConflictPolicy::PreferLeft,
+        false,
+    );
+    assert_empty(&res_dms_l.conflicts);
+    assert_eq!(res_dms_l.actions.len(), 2);
+    assert!(matches!(
+        &res_dms_l.actions[0],
+        Action::ReplaceSubtree { target_side: Side::Right, path, descendants_deepest_first, .. }
+            if path.as_str() == "proj" && descendants_deepest_first.len() == 2
+    ));
+    assert!(matches!(
+        &res_dms_l.actions[1],
+        Action::Copy { from: Side::Left, to: Side::Right, path, action_group_id: Some(_), .. }
+            if path.as_str() == "proj"
+    ));
+
+    // Choose Right -> PreReplaceDelete + CreateDir + Copy for both proj/a.txt and proj/same.txt.
+    let res_dms_r = run_resolve(
+        &dms_left,
+        &dms_right,
+        &dms_base,
+        &linux,
+        &linux,
+        &cfg,
+        &["proj"],
+        ConflictPolicy::PreferRight,
+        false,
+    );
+    assert_empty(&res_dms_r.conflicts);
+    assert!(res_dms_r.actions.iter().any(|a| matches!(
+        a,
+        Action::Delete { side: Side::Left, path, pre_replace: true, .. } if path.as_str() == "proj"
+    )));
+    assert!(res_dms_r.actions.iter().any(|a| matches!(
+        a,
+        Action::CreateDir { side: Side::Left, path, .. } if path.as_str() == "proj"
+    )));
+    assert!(res_dms_r.actions.iter().any(|a| matches!(
+        a,
+        Action::Copy { from: Side::Right, to: Side::Left, path, .. } if path.as_str() == "proj/a.txt"
+    )));
+    assert!(res_dms_r.actions.iter().any(|a| matches!(
+        a,
+        Action::Copy { from: Side::Right, to: Side::Left, path, .. } if path.as_str() == "proj/same.txt"
+    )));
+
+    // (c) Case-collision protection against an UNSELECTED sibling conflict on NTFS (Invariant I6):
+    //     Right (NTFS) has modified `report.txt` (unselected conflict), Left (Linux) has modified
+    //     `Report.txt` (selected conflict). Resolving `Report.txt --choose left` MUST emit
+    //     CaseCollision and emit 0 actions rather than clobbering `report.txt`!
+    let cc_base = base_map(vec![
+        base_file("Report.txt", 10, 1000, Some("L1"), Some("R1"), Some(b3(1))),
+        base_file("report.txt", 10, 1000, Some("L2"), Some("R2"), Some(b3(2))),
+    ]);
+    let cc_left = snap(vec![file_entry(
+        "Report.txt",
+        20,
+        2000,
+        Some("L1"),
+        Some(b3(11)),
+    )]);
+    let cc_right = snap(vec![file_entry(
+        "report.txt",
+        20,
+        2000,
+        Some("R2"),
+        Some(b3(22)),
+    )]);
+    let res_cc = run_resolve(
+        &cc_left,
+        &cc_right,
+        &cc_base,
+        &linux,
+        &ntfs,
+        &cfg,
+        &["Report.txt"],
+        ConflictPolicy::PreferLeft,
+        false,
+    );
+    assert_empty(&res_cc.actions);
+    assert!(res_cc.issues.iter().any(|i| matches!(
+        &i.kind,
+        PlanIssueKind::CaseCollision {
+            target_side: Side::Right,
+            ..
+        }
+    )));
+    assert!(
+        res_cc
+            .conflicts
+            .iter()
+            .any(|c| c.path.as_str() == "report.txt")
+    );
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn regression_r1_conflict_resolution_modify_delete_dir_and_nested_dms_fallback() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use sumsync_engine::{ConflictResolutionSpec, plan_conflict_resolution};
+    use sumsync_model::Conflict;
+
+    const PLAN_NOW_MS: i64 = 1_796_312_682_000;
+    let linux = EndpointCapabilities::linux_ext4();
+    let no_dir_move = EndpointCapabilities {
+        supports_dir_move: false,
+        ..EndpointCapabilities::linux_ext4()
+    };
+
+    let run_resolve = |left: &EndpointSnapshot,
+                       right: &EndpointSnapshot,
+                       baseline: &BaselineMap,
+                       left_caps: &EndpointCapabilities,
+                       right_caps: &EndpointCapabilities,
+                       job_cfg: &JobConfig,
+                       selected: Option<&[&str]>,
+                       strategy: ConflictPolicy,
+                       unattended: bool| {
+        let mut detect_cfg = job_cfg.clone();
+        detect_cfg.conflict_policy = ConflictPolicy::MarkForReview;
+        let detected = plan(&PlanInput {
+            left,
+            right,
+            baseline,
+            left_caps,
+            right_caps,
+            config: &detect_cfg,
+            plan_now_ms: PLAN_NOW_MS,
+            options: PlanOptions {
+                unattended,
+                verbose_decisions: false,
+            },
+        })
+        .unwrap();
+        let detected_map: BTreeMap<RelPath, Conflict> = detected
+            .conflicts
+            .into_iter()
+            .map(|c| (c.path.clone(), c))
+            .collect();
+        let selected_roots: BTreeSet<RelPath> = match selected {
+            Some(paths) => paths.iter().map(|s| rp(s)).collect(),
+            None => detected_map.keys().cloned().collect(),
+        };
+        let spec = ConflictResolutionSpec {
+            selected_roots,
+            strategy,
+            detected_conflicts: detected_map,
+        };
+        plan_conflict_resolution(
+            &PlanInput {
+                left,
+                right,
+                baseline,
+                left_caps,
+                right_caps,
+                config: job_cfg,
+                plan_now_ms: PLAN_NOW_MS,
+                options: PlanOptions {
+                    unattended,
+                    verbose_decisions: false,
+                },
+            },
+            &spec,
+        )
+        .unwrap()
+    };
+
+    // 1. Baseline FILE `item` deleted on Left, replaced by non-empty Dir `item/sub/child.txt` on Right.
+    //    Resolving `item --choose left` (and `--all --choose left`) MUST delete `item/sub/child.txt`,
+    //    `item/sub`, and `item` on Right (and trigger delete safety guards), NEVER copy to Left!
+    let md_base = base_map(vec![
+        base_file("item", 10, 1000, Some("L1"), Some("R1"), Some(b3(1))),
+        base_file("anchor.txt", 10, 1000, Some("L2"), Some("R2"), Some(b3(2))),
+    ]);
+    let md_left = snap(vec![file_entry(
+        "anchor.txt",
+        10,
+        1000,
+        Some("L2"),
+        Some(b3(2)),
+    )]);
+    let md_right = snap(vec![
+        file_entry("anchor.txt", 10, 1000, Some("R2"), Some(b3(2))),
+        dir_entry("item", 2000, Some("Rd")),
+        dir_entry("item/sub", 2000, Some("Rs")),
+        file_entry("item/sub/child.txt", 12, 2000, Some("Rc"), Some(b3(9))),
+    ]);
+
+    let safe_cfg = JobConfig {
+        safety: SafetyPolicy {
+            max_delete_count: Some(2),
+            ..SafetyPolicy::default()
+        },
+        ..JobConfig::default()
+    };
+    for selection in [Some(&["item"][..]), None] {
+        let res = run_resolve(
+            &md_left,
+            &md_right,
+            &md_base,
+            &linux,
+            &linux,
+            &safe_cfg,
+            selection,
+            ConflictPolicy::PreferLeft,
+            true,
+        );
+        assert_empty(&res.conflicts);
+        assert_eq!(res.actions.len(), 3);
+        assert!(matches!(
+            &res.actions[0],
+            Action::Delete { side: Side::Right, path, kind: EntryKind::File, .. }
+                if path.as_str() == "item/sub/child.txt"
+        ));
+        assert!(matches!(
+            &res.actions[1],
+            Action::Delete { side: Side::Right, path, kind: EntryKind::Directory, .. }
+                if path.as_str() == "item/sub"
+        ));
+        assert!(matches!(
+            &res.actions[2],
+            Action::Delete { side: Side::Right, path, kind: EntryKind::Directory, .. }
+                if path.as_str() == "item"
+        ));
+        assert!(res.safety_violations.iter().any(|v| matches!(
+            v,
+            SafetyViolation::DeleteThresholdExceeded {
+                planned_deletes: 3,
+                ..
+            }
+        )));
+        assert!(res.safety_violations.iter().any(|v| matches!(
+            v,
+            SafetyViolation::UnattendedDeletesDisabled { planned_deletes: 3 }
+        )));
+    }
+
+    // Targeted deletion of nested `DeleteModifySubtree` subdirectory `item/sub --choose left`
+    // MUST delete `item/sub/child.txt` and `item/sub` while keeping parent `item` in conflict!
+    let res_sub = run_resolve(
+        &md_left,
+        &md_right,
+        &md_base,
+        &linux,
+        &linux,
+        &JobConfig::default(),
+        Some(&["item/sub"]),
+        ConflictPolicy::PreferLeft,
+        false,
+    );
+    assert_eq!(res_sub.actions.len(), 2);
+    assert!(matches!(
+        &res_sub.actions[0],
+        Action::Delete { side: Side::Right, path, kind: EntryKind::File, .. }
+            if path.as_str() == "item/sub/child.txt"
+    ));
+    assert!(matches!(
+        &res_sub.actions[1],
+        Action::Delete { side: Side::Right, path, kind: EntryKind::Directory, .. }
+            if path.as_str() == "item/sub"
+    ));
+    let sub_remaining: Vec<&str> = res_sub.conflicts.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(sub_remaining, vec!["item"]);
+
+    // 2. Baselined nested subdirectory under a `DeleteModifySubtree` root (`proj/sub/a.txt`):
+    //    Resolving `proj` with `PreferNewerMtime` OR `KeepBothRename` when `!supports_dir_move`
+    //    MUST NOT synthesize a phantom conflict on `proj/sub`!
+    let dms_base = base_map(vec![
+        base_dir("proj", 1000, Some("Lp"), Some("Rp")),
+        base_dir("proj/sub", 1000, Some("Ls"), Some("Rs")),
+        base_file(
+            "proj/sub/a.txt",
+            10,
+            1000,
+            Some("La"),
+            Some("Ra"),
+            Some(b3(1)),
+        ),
+        base_file(
+            "proj/sub/same.txt",
+            10,
+            1000,
+            Some("Lb"),
+            Some("Rb"),
+            Some(b3(2)),
+        ),
+    ]);
+    let dms_left = snap(vec![file_entry("proj", 5, 2000, Some("Lf"), Some(b3(77)))]);
+    let dms_right = snap(vec![
+        dir_entry("proj", 1000, Some("Rp")),
+        dir_entry("proj/sub", 1000, Some("Rs")),
+        file_entry("proj/sub/a.txt", 15, 2500, Some("Ra"), Some(b3(88))),
+        file_entry("proj/sub/same.txt", 10, 1000, Some("Rb"), Some(b3(2))),
+    ]);
+
+    let res_newer = run_resolve(
+        &dms_left,
+        &dms_right,
+        &dms_base,
+        &linux,
+        &linux,
+        &JobConfig::default(),
+        Some(&["proj"]),
+        ConflictPolicy::PreferNewerMtime,
+        false,
+    );
+    assert_empty(&res_newer.actions);
+    let newer_conflicts: Vec<&str> = res_newer
+        .conflicts
+        .iter()
+        .map(|c| c.path.as_str())
+        .collect();
+    assert_eq!(
+        newer_conflicts,
+        vec!["proj", "proj/sub/a.txt", "proj/sub/same.txt"]
+    );
+    assert_eq!(
+        decision_for(&res_newer, "proj/sub").reason,
+        DecisionReason::PreservedNonEmptyAncestor
+    );
+    assert!(decision_for(&res_newer, "proj/sub").conflict.is_none());
+
+    let res_kb_fallback = run_resolve(
+        &dms_left,
+        &dms_right,
+        &dms_base,
+        &linux,
+        &no_dir_move,
+        &JobConfig::default(),
+        Some(&["proj"]),
+        ConflictPolicy::KeepBothRename,
+        false,
+    );
+    assert_empty(&res_kb_fallback.actions);
+    let kb_conflicts: Vec<&str> = res_kb_fallback
+        .conflicts
+        .iter()
+        .map(|c| c.path.as_str())
+        .collect();
+    assert_eq!(
+        kb_conflicts,
+        vec!["proj", "proj/sub/a.txt", "proj/sub/same.txt"]
+    );
+    assert_eq!(
+        decision_for(&res_kb_fallback, "proj/sub").reason,
+        DecisionReason::PreservedNonEmptyAncestor
+    );
+    assert!(
+        decision_for(&res_kb_fallback, "proj/sub")
+            .conflict
+            .is_none()
+    );
+
+    // 3. `Mirror` mode `DeleteModifySubtree` (Left File `mproj`, Right Dir `mproj` containing
+    //    excluded `mproj/secret.log`, normal `mproj/a.txt`, and empty subdir `mproj/empty_sub`):
+    //    Resolving root OR child under `PreferRight`, `KeepBothRename`, or `PreferNewerMtime`
+    //    MUST emit 0 actions (never deleting `mproj/a.txt` or `mproj/empty_sub` on Right, and
+    //    never emitting a phantom conflict on `mproj/empty_sub`), while `PreferLeft` on standalone
+    //    `mproj/a.txt` deletes ONLY `mproj/a.txt` on Right!
+    let mirror_cfg = JobConfig {
+        mode: SyncMode::Mirror,
+        filters: FilterRules {
+            exclude_globs: vec!["**/*.log".to_owned()],
+            ..FilterRules::default()
+        },
+        ..JobConfig::default()
+    };
+    let mirror_left = snap(vec![file_entry("mproj", 8, 2000, Some("Lm"), Some(b3(55)))]);
+    let mirror_right = snap(vec![
+        dir_entry("mproj", 1000, Some("Rm")),
+        dir_entry("mproj/empty_sub", 1000, Some("Re")),
+        file_entry("mproj/a.txt", 12, 1000, Some("Ra"), Some(b3(56))),
+        file_entry("mproj/secret.log", 20, 1000, Some("Rs"), Some(b3(57))),
+    ]);
+
+    for policy in [
+        ConflictPolicy::PreferRight,
+        ConflictPolicy::KeepBothRename,
+        ConflictPolicy::PreferNewerMtime,
+    ] {
+        for selection in [Some(&["mproj"][..]), Some(&["mproj/a.txt"][..]), None] {
+            let res = run_resolve(
+                &mirror_left,
+                &mirror_right,
+                &BaselineMap::new(),
+                &linux,
+                &linux,
+                &mirror_cfg,
+                selection,
+                policy,
+                false,
+            );
+            assert_empty(&res.actions);
+            let paths: Vec<&str> = res.conflicts.iter().map(|c| c.path.as_str()).collect();
+            assert_eq!(paths, vec!["mproj", "mproj/a.txt"]);
+            assert!(
+                !paths.contains(&"mproj/empty_sub"),
+                "must not synthesize phantom conflict on Mirror empty subdir"
+            );
+        }
+    }
+
+    // `PreferLeft` on root `mproj` still respects the excluded-file ReplaceSubtree veto (0 actions).
+    let res_m_root_left = run_resolve(
+        &mirror_left,
+        &mirror_right,
+        &BaselineMap::new(),
+        &linux,
+        &linux,
+        &mirror_cfg,
+        Some(&["mproj"]),
+        ConflictPolicy::PreferLeft,
+        false,
+    );
+    assert_empty(&res_m_root_left.actions);
+    assert_eq!(res_m_root_left.conflicts.len(), 2);
+
+    // `PreferLeft` on standalone child `mproj/a.txt` deletes ONLY `mproj/a.txt` on Right.
+    let res_m_child_left = run_resolve(
+        &mirror_left,
+        &mirror_right,
+        &BaselineMap::new(),
+        &linux,
+        &linux,
+        &mirror_cfg,
+        Some(&["mproj/a.txt"]),
+        ConflictPolicy::PreferLeft,
+        false,
+    );
+    assert_eq!(res_m_child_left.actions.len(), 1);
+    assert!(matches!(
+        &res_m_child_left.actions[0],
+        Action::Delete { side: Side::Right, path, kind: EntryKind::File, .. }
+            if path.as_str() == "mproj/a.txt"
+    ));
+    let left_child_remaining: Vec<&str> = res_m_child_left
+        .conflicts
+        .iter()
+        .map(|c| c.path.as_str())
+        .collect();
+    assert_eq!(left_child_remaining, vec!["mproj"]);
+
+    // 4. Unbaselined nested directory (`proj/newsub`) under a `TwoWay` `DeleteModifySubtree` root:
+    //    Resolving `proj` with `PreferNewerMtime`, fallback `KeepBothRename` (`!supports_dir_move`),
+    //    or hard-blocker-vetoed `KeepBothRename` MUST NOT synthesize a phantom conflict on `proj/newsub`!
+    let unb_base = base_map(vec![base_dir("proj", 1000, Some("Lp"), Some("Rp"))]);
+    let unb_left = snap(vec![file_entry("proj", 5, 2000, Some("Lf"), Some(b3(91)))]);
+    let unb_right = snap(vec![
+        dir_entry("proj", 1000, Some("Rp")),
+        dir_entry("proj/newsub", 2000, Some("Rns")),
+        file_entry("proj/newsub/f.txt", 12, 2000, Some("Rf"), Some(b3(92))),
+    ]);
+
+    for (policy, right_caps) in [
+        (ConflictPolicy::PreferNewerMtime, &linux),
+        (ConflictPolicy::KeepBothRename, &no_dir_move),
+    ] {
+        let res = run_resolve(
+            &unb_left,
+            &unb_right,
+            &unb_base,
+            &linux,
+            right_caps,
+            &JobConfig::default(),
+            Some(&["proj"]),
+            policy,
+            false,
+        );
+        assert_empty(&res.actions);
+        let paths: Vec<&str> = res.conflicts.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, vec!["proj", "proj/newsub/f.txt"]);
+        assert_eq!(
+            decision_for(&res, "proj/newsub").reason,
+            DecisionReason::PreservedNonEmptyAncestor
+        );
+        assert!(decision_for(&res, "proj/newsub").conflict.is_none());
+    }
+
+    // Hard-blocker-vetoed `KeepBothRename` (`PermissionDenied` sibling inside `proj`):
+    // `veto_conflict_dir_rename` MUST also revert unbaselined `proj/newsub` cleanly!
+    let mut unb_right_blocked = unb_right.clone();
+    unb_right_blocked.issues.push(ScanIssue::PermissionDenied {
+        path: rp("proj/unreadable.txt"),
+        is_directory: false,
+        message: "permission denied".to_owned(),
+    });
+    let res_vetoed_kb = run_resolve(
+        &unb_left,
+        &unb_right_blocked,
+        &unb_base,
+        &linux,
+        &linux,
+        &JobConfig::default(),
+        Some(&["proj"]),
+        ConflictPolicy::KeepBothRename,
+        false,
+    );
+    assert_empty(&res_vetoed_kb.actions);
+    let vetoed_paths: Vec<&str> = res_vetoed_kb
+        .conflicts
+        .iter()
+        .map(|c| c.path.as_str())
+        .collect();
+    assert_eq!(vetoed_paths, vec!["proj", "proj/newsub/f.txt"]);
+    assert_eq!(
+        decision_for(&res_vetoed_kb, "proj/newsub").reason,
+        DecisionReason::PreservedNonEmptyAncestor
+    );
+    assert!(
+        decision_for(&res_vetoed_kb, "proj/newsub")
+            .conflict
+            .is_none()
+    );
+}

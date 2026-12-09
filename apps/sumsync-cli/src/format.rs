@@ -3,8 +3,14 @@
 use std::fmt::Write as _;
 
 use serde::Serialize;
-use sumsync_model::{Action, DiffPlan, ExecutionEvent, JournalStatus, RelPath, SyncMode};
-use sumsync_runner::{EndpointConfig, SyncOutcome};
+use sumsync_model::{
+    Action, ConflictKind, DiffPlan, EntryKind, ExecutionEvent, FileEntry, HashAlgorithm,
+    JournalStatus, RelPath, SyncMode,
+};
+use sumsync_runner::{
+    ConflictChoice, ConflictListOutcome, ConflictResolveOutcome, ConflictSelection, EndpointConfig,
+    SyncOutcome,
+};
 use sumsync_state::{JobRecord, RunAuditEvent, SyncRun, TransferJournalEntry};
 
 /// Structured JSON payload for `sumsync job show --json`, `job create --json`, and `job update --json`.
@@ -370,6 +376,189 @@ pub fn format_audit_report(report: &AuditReport) -> String {
     }
 
     out
+}
+
+pub fn format_conflict_list(outcome: &ConflictListOutcome) -> String {
+    let mut out = String::new();
+    let Some(ref run) = outcome.run else {
+        let _ = writeln!(
+            out,
+            "No sync runs recorded for job '{}' (id={}); 0 conflicts.",
+            outcome.job_name, outcome.job_id
+        );
+        return out;
+    };
+
+    if outcome.conflicts.is_empty() {
+        let _ = writeln!(
+            out,
+            "No unresolved conflicts for job '{}' (id={}) in run {} (status={}).",
+            outcome.job_name,
+            outcome.job_id,
+            run.run_id,
+            run.status.as_str()
+        );
+        return out;
+    }
+
+    let _ = writeln!(
+        out,
+        "Unresolved conflicts for '{}' (id={}, run_id={}, status={}): {} conflict(s)",
+        outcome.job_name,
+        outcome.job_id,
+        run.run_id,
+        run.status.as_str(),
+        outcome.conflicts.len()
+    );
+
+    for conflict in &outcome.conflicts {
+        let kind_label = conflict
+            .kind
+            .as_ref()
+            .map_or_else(|| format!("{:?}", conflict.reason), format_conflict_kind);
+        let _ = writeln!(out, "\n  ! {} [{}]", conflict.path, kind_label);
+        let _ = writeln!(
+            out,
+            "      left:  {}",
+            format_file_entry_metadata(conflict.left.as_ref())
+        );
+        let _ = writeln!(
+            out,
+            "      right: {}",
+            format_file_entry_metadata(conflict.right.as_ref())
+        );
+    }
+
+    out
+}
+
+pub fn format_conflict_resolve(outcome: &ConflictResolveOutcome) -> String {
+    let run = &outcome.run;
+    let target_label = match &outcome.selection {
+        ConflictSelection::Path(path) => path.as_str().to_owned(),
+        ConflictSelection::All => "--all".to_owned(),
+    };
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Conflict resolution '{}' finished: target={} choose={} run_id={} status={} fencing_token={}",
+        outcome.job_name,
+        target_label,
+        outcome.choice.as_cli_str(),
+        run.run_id,
+        run.status.as_str(),
+        run.fencing_token
+    );
+    let _ = writeln!(
+        out,
+        "  selected={} resolved={} unresolved_selected={} remaining_conflicts={}",
+        outcome.selected_conflicts.len(),
+        outcome.resolved_paths.len(),
+        outcome.unresolved_selected_paths.len(),
+        outcome.remaining_conflicts.len()
+    );
+    let _ = writeln!(
+        out,
+        "  copied={} moved={} deleted={} bytes={}",
+        run.counters.files_copied,
+        run.counters.files_moved,
+        run.counters.files_deleted,
+        run.counters.bytes_transferred
+    );
+    if outcome.actions_skipped_concurrent > 0 || outcome.actions_failed > 0 {
+        let _ = writeln!(
+            out,
+            "  skipped_concurrent={} failed={}",
+            outcome.actions_skipped_concurrent, outcome.actions_failed
+        );
+    }
+    if outcome.versions_pruned > 0 {
+        let _ = writeln!(out, "  pruned_version_buckets={}", outcome.versions_pruned);
+    }
+    if outcome.history_runs_pruned > 0 {
+        let _ = writeln!(out, "  pruned_history_runs={}", outcome.history_runs_pruned);
+    }
+    if !outcome.resolved_paths.is_empty() {
+        let _ = writeln!(out, "\nResolved:");
+        for path in &outcome.resolved_paths {
+            let _ = writeln!(out, "  + {path}");
+        }
+    }
+    if !outcome.unresolved_selected_paths.is_empty() {
+        let hint = if outcome.choice == ConflictChoice::Newer {
+            " (preserved untouched; e.g. equal-mtime tie or modify/delete — re-run with --choose left|right|keep-both)"
+        } else {
+            " (remained unresolved)"
+        };
+        let _ = writeln!(out, "\nUnresolved Selected{hint}:");
+        for path in &outcome.unresolved_selected_paths {
+            let _ = writeln!(out, "  ! {path}");
+        }
+    }
+    if !outcome.remaining_conflicts.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nRemaining Conflicts ({}):",
+            outcome.remaining_conflicts.len()
+        );
+        for conflict in &outcome.remaining_conflicts {
+            let _ = writeln!(
+                out,
+                "  ! {} [{}]",
+                conflict.path,
+                format_conflict_kind(&conflict.kind)
+            );
+        }
+    }
+    if let Some(ref err) = run.error_summary {
+        let _ = writeln!(out, "  error_summary={err}");
+    }
+    out
+}
+
+fn format_conflict_kind(kind: &ConflictKind) -> String {
+    match kind {
+        ConflictKind::BothCreatedDifferent => "both_created_different".to_owned(),
+        ConflictKind::BothModified => "both_modified".to_owned(),
+        ConflictKind::ModifyDelete { modified_side } => {
+            format!("modify_delete (modified={modified_side:?})")
+        }
+        ConflictKind::TypeMismatch {
+            left_kind,
+            right_kind,
+        } => format!("type_mismatch (left={left_kind:?}, right={right_kind:?})"),
+        ConflictKind::DeleteModifySubtree { deleted_side } => {
+            format!("delete_modify_subtree (deleted={deleted_side:?})")
+        }
+    }
+}
+
+fn format_file_entry_metadata(entry: Option<&FileEntry>) -> String {
+    let Some(entry) = entry else {
+        return "(absent)".to_owned();
+    };
+    let kind_str = match entry.kind {
+        EntryKind::File => "file",
+        EntryKind::Directory => "directory",
+        EntryKind::Symlink => "symlink",
+    };
+    let mut parts = vec![format!("kind={kind_str}")];
+    if entry.kind == EntryKind::File {
+        parts.push(format!("size={}", entry.size));
+    }
+    parts.push(format!("mtime_ms={}", entry.mtime_ms));
+    if let Some(ref hash) = entry.hash {
+        let alg = match hash.alg {
+            HashAlgorithm::Blake3 => "blake3",
+            HashAlgorithm::QuickXor => "quick_xor",
+            HashAlgorithm::Sha256 => "sha256",
+        };
+        parts.push(format!("hash={alg}:{}", hash.value));
+    }
+    if let Some(ref target) = entry.symlink_target {
+        parts.push(format!("target={target}"));
+    }
+    parts.join(" ")
 }
 
 pub fn format_execution_event(event: &ExecutionEvent) -> Option<String> {

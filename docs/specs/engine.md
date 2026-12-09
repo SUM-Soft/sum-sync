@@ -110,7 +110,7 @@ For every non-excluded, non-blocked `path` in `Union(Left, Right, Baseline)`:
 | `Mirror` / `Update` | `Present` | `Present` (`NeedsCommonHash` / `Unknown`) | Emit `hash_requests` / `PlanIssue::HashUnavailable` (no mutation) |
 
 #### `ConflictPolicy` Resolution Rules
-- `MarkForReview` (default): emit `Conflict`, no mutating action, block ancestor deletion via Step 2. Manual resolution via `sumsync conflicts resolve` executes immediately under the job lock with TOCTOU guards and updates `baseline_entries` directly.
+- `MarkForReview` (default): emit `Conflict`, no mutating action, block ancestor deletion via Step 2. Manual resolution via `sumsync conflicts resolve` (`plan_conflict_resolution`) evaluates full snapshots for occupied-path, case-collision, unreadable/excluded barrier, and empty-root checks while scoping mutating actions strictly to the selected conflict(s) (including required ancestor `CreateDir` ops, compound `action_group_id` steps, descendant ops, and explicit `DeleteModifySubtree` resolution), skipping Step 3 heuristic rename promotion, and executing immediately under the job lock with TOCTOU guards and direct `baseline_entries` updates.
 - `KeepBothRename`:
   - **Loser selection:** the side with strictly older `mtime_ms` (`< other.mtime_ms - tol`), breaking ties deterministically by selecting `Right` as loser.
   - **`ModifyDelete`:** preserve and re-propagate the modified side (no rename needed).

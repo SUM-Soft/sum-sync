@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use sumsync_model::{ConfigError, PathError, SafetyViolation};
+use sumsync_model::{ConfigError, PathError, RelPath, SafetyViolation};
 use sumsync_state::StateError;
 use sumsync_storage::StorageError;
 use thiserror::Error;
@@ -16,6 +16,24 @@ pub enum RunnerError {
     /// Referenced sync job does not exist in the state database.
     #[error("job not found: {0}")]
     JobNotFound(String),
+
+    /// Referenced sync run does not exist in the state database.
+    #[error("sync run not found: {0}")]
+    RunNotFound(String),
+
+    /// Referenced sync run belongs to a different job than requested.
+    #[error(
+        "sync run '{run_id}' does not belong to job '{expected_job_id}' (belongs to '{actual_job_id}')"
+    )]
+    RunJobMismatch {
+        run_id: String,
+        expected_job_id: String,
+        actual_job_id: String,
+    },
+
+    /// Requested path is not currently in conflict on live endpoints.
+    #[error("conflict not found at path '{0}' (already resolved or absent)")]
+    ConflictNotFound(RelPath),
 
     /// Another process or active run currently holds the OS exclusive lock for this job.
     #[error("job '{job_id}' is already running (exclusive OS lock held)")]

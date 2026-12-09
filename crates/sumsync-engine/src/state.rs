@@ -11,7 +11,7 @@ use sumsync_model::{
 };
 
 use crate::compare::CompareContext;
-use crate::{BaselineMap, PlanInput};
+use crate::{BaselineMap, ConflictResolutionSpec, PlanInput};
 
 /// Monotonic internal handle for a planned [`Action`] prior to Stage 5 ordering.
 pub(crate) type OpId = usize;
@@ -47,6 +47,9 @@ pub(crate) struct PathRecord {
     pub excluded_by_user_or_policy: bool,
     pub blocked_by_scan: bool,
     pub needs_hash: bool,
+    /// True when this non-conflict path fell outside `ConflictResolutionSpec::selected_roots`
+    /// and its non-conflict actions were suppressed.
+    pub suppressed_out_of_scope: bool,
 }
 
 impl PathRecord {
@@ -64,6 +67,7 @@ impl PathRecord {
             excluded_by_user_or_policy: false,
             blocked_by_scan: false,
             needs_hash: false,
+            suppressed_out_of_scope: false,
         }
     }
 
@@ -142,6 +146,7 @@ pub(crate) struct PlannerState<'a> {
     pub plan_now_ms: i64,
     pub unattended: bool,
     pub verbose_decisions: bool,
+    pub conflict_resolution: Option<&'a ConflictResolutionSpec>,
 
     pub ops: BTreeMap<OpId, Action>,
     next_op_id: OpId,
@@ -171,6 +176,14 @@ pub(crate) struct PlannerState<'a> {
 
 impl<'a> PlannerState<'a> {
     pub(crate) fn new(input: &PlanInput<'a>, compiled_filters: CompiledFilterRules) -> Self {
+        Self::new_with_conflict_resolution(input, compiled_filters, None)
+    }
+
+    pub(crate) fn new_with_conflict_resolution(
+        input: &PlanInput<'a>,
+        compiled_filters: CompiledFilterRules,
+        conflict_resolution: Option<&'a ConflictResolutionSpec>,
+    ) -> Self {
         let compare_ctx = CompareContext::new(
             input.left_caps,
             input.right_caps,
@@ -189,6 +202,7 @@ impl<'a> PlannerState<'a> {
             plan_now_ms: input.plan_now_ms,
             unattended: input.options.unattended,
             verbose_decisions: input.options.verbose_decisions,
+            conflict_resolution,
             ops: BTreeMap::new(),
             next_op_id: 0,
             next_group_seq: 0,
@@ -253,6 +267,77 @@ impl<'a> PlannerState<'a> {
             Side::Left => self.left_caps,
             Side::Right => self.right_caps,
         }
+    }
+
+    pub(crate) const fn is_resolution_mode(&self) -> bool {
+        self.conflict_resolution.is_some()
+    }
+
+    pub(crate) fn is_path_in_resolution_scope(&self, path: &RelPath) -> bool {
+        let Some(res) = self.conflict_resolution else {
+            return false;
+        };
+        res.selected_roots.contains(path)
+            || path
+                .ancestors()
+                .iter()
+                .any(|anc| res.selected_roots.contains(anc))
+    }
+
+    pub(crate) fn is_standalone_selected_root(&self, path: &RelPath) -> bool {
+        let Some(res) = self.conflict_resolution else {
+            return false;
+        };
+        res.selected_roots.contains(path)
+            && !path
+                .ancestors()
+                .iter()
+                .any(|anc| res.selected_roots.contains(anc))
+    }
+
+    pub(crate) fn effective_conflict_policy(&self, path: &RelPath) -> ConflictPolicy {
+        match self.conflict_resolution {
+            Some(res) if self.is_path_in_resolution_scope(path) => res.strategy,
+            Some(_) => ConflictPolicy::MarkForReview,
+            None => self.config.conflict_policy,
+        }
+    }
+
+    pub(crate) fn detected_conflict(&self, path: &RelPath) -> Option<&'a Conflict> {
+        self.conflict_resolution
+            .and_then(|res| res.detected_conflicts.get(path))
+    }
+
+    /// Returns `Some((deleted_side, ancestor_resolved))` if `path` has an ancestor in
+    /// `selected_roots` that was detected as `ConflictKind::DeleteModifySubtree { deleted_side }`.
+    ///
+    /// `ancestor_resolved` is `true` only when that already-classified ancestor did NOT fall back
+    /// to `MarkForReview` (`conflict.is_none()`) AND `effective_conflict_policy(path)` is not
+    /// `PreferNewerMtime`.
+    pub(crate) fn selected_ancestor_delete_modify_subtree_state(
+        &self,
+        path: &RelPath,
+    ) -> Option<(Side, bool)> {
+        let res = self.conflict_resolution?;
+        for anc in path.ancestors() {
+            if res.selected_roots.contains(&anc) {
+                if let Some(Conflict {
+                    kind: sumsync_model::ConflictKind::DeleteModifySubtree { deleted_side },
+                    ..
+                }) = res.detected_conflicts.get(&anc)
+                {
+                    let anc_resolved = self.effective_conflict_policy(path)
+                        != ConflictPolicy::PreferNewerMtime
+                        && self.records.get(&anc).is_some_and(|r| {
+                            r.conflict.is_none()
+                                && r.issue_indices.is_empty()
+                                && !r.op_ids.is_empty()
+                        });
+                    return Some((*deleted_side, anc_resolved));
+                }
+            }
+        }
+        None
     }
 
     pub(crate) fn alloc_group_id(&mut self) -> String {

@@ -18,11 +18,11 @@ mod rename;
 mod state;
 mod subtree;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use sumsync_model::{
-    BaselineEntry, ConfigError, DiffPlan, EndpointCapabilities, EndpointSnapshot, JobConfig,
-    RelPath,
+    BaselineEntry, ConfigError, Conflict, ConflictPolicy, DiffPlan, EndpointCapabilities,
+    EndpointSnapshot, JobConfig, RelPath,
 };
 
 pub use compare::{
@@ -32,6 +32,18 @@ pub use validate::validate_remote_path;
 
 /// Canonical 3-way sync baseline keyed by NFC-normalized [`RelPath`].
 pub type BaselineMap = BTreeMap<RelPath, BaselineEntry>;
+
+/// Scope for pure targeted or bulk conflict resolution (`sumsync conflicts resolve`).
+#[derive(Debug, Clone)]
+pub struct ConflictResolutionSpec {
+    /// Selected conflict root paths whose conflicts (and descendants) should be resolved.
+    pub selected_roots: BTreeSet<RelPath>,
+    /// Resolution strategy applied strictly to `selected_roots` (and their descendants).
+    pub strategy: ConflictPolicy,
+    /// Full set of active conflicts discovered by the prior `MarkForReview` detection pass,
+    /// keyed by path (preserves unselected conflict metadata and identifies `DeleteModifySubtree`).
+    pub detected_conflicts: BTreeMap<RelPath, Conflict>,
+}
 
 /// Execution-context options influencing safety checks and decision materialization.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -89,6 +101,44 @@ pub fn plan(input: &PlanInput<'_>) -> Result<DiffPlan, ConfigError> {
     rename::run_rename_pass(&mut state);
 
     // Step 4: Pre-flight validation & run-level safety guardrails.
+    validate::run_validation_and_safety(&mut state);
+
+    // Step 5: Mandatory 5-stage dependency-safe action ordering & DiffPlan finalization.
+    Ok(order::finalize_plan(state))
+}
+
+/// Pure, zero-I/O planner for targeted or bulk conflict resolution (`sumsync conflicts resolve`).
+///
+/// Evaluates full snapshots and baseline so occupied paths, post-plan case collisions (**I6**),
+/// unreadable/excluded subtree barriers (**I10**), and empty-root detection (**I8**) remain exact,
+/// while emitting mutating actions **only** for `resolution.selected_roots` (including required
+/// ancestor `CreateDir` ops, compound `action_group_id` steps, descendant ops, and explicit
+/// `DeleteModifySubtree` resolution). Skips heuristic Step 3 rename promotion so unrelated files
+/// are never touched, and keeps all unselected conflicts intact in `DiffPlan::conflicts`.
+pub fn plan_conflict_resolution(
+    input: &PlanInput<'_>,
+    resolution: &ConflictResolutionSpec,
+) -> Result<DiffPlan, ConfigError> {
+    let compiled_filters = input.config.validate()?;
+    let mut state = state::PlannerState::new_with_conflict_resolution(
+        input,
+        compiled_filters,
+        Some(resolution),
+    );
+
+    // Step 0: Pre-filtering, system exclusions, scan barriers, size boundaries, symlinks.
+    let eligible_paths = filter::run_prefilter(&mut state);
+
+    // Step 1: Scoped classification & targeted ConflictPolicy resolution.
+    classify::run_classify(&mut state, &eligible_paths);
+
+    // Step 2: Ancestor/descendant resolution, ancestor CreateDir synthesis & compound grouping.
+    subtree::run_subtree_pass(&mut state);
+
+    // Step 3 (heuristic rename pass) is intentionally skipped during conflict resolution so
+    // unrelated paths cannot be paired into moves.
+
+    // Step 4: Pre-flight validation & run-level safety guardrails (scoped deletes, full empty-root).
     validate::run_validation_and_safety(&mut state);
 
     // Step 5: Mandatory 5-stage dependency-safe action ordering & DiffPlan finalization.

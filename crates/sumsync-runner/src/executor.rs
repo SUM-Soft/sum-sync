@@ -2,7 +2,7 @@
 //! two-pass hash planning, safety gating, journaled atomic execution, `PreCommitHook` TOCTOU
 //! guards, `StreamHash`/`VerifyReadBack` verification, collision-free versioning, and audit logging.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,10 +12,10 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use sumsync_engine::{BaselineMap, PlanOptions};
 use sumsync_model::{
-    Action, AuditOutcome, BaselineEntry, ContentHash, DecisionReason, DiffPlan,
+    Action, AuditOutcome, BaselineEntry, Conflict, ContentHash, DecisionReason, DiffPlan,
     EndpointCapabilities, EndpointSnapshot, EntryKind, ExecutionEvent, ExpectedEntryState,
-    FileEntry, HashAlgorithm, IssueScope, IssueSeverity, JournalStatus, PlanIssue, RelPath,
-    SafetyViolation, Side, VerifyPolicy,
+    FileEntry, HashAlgorithm, IssueScope, IssueSeverity, JournalStatus, PathDecision, PlanIssue,
+    RelPath, SafetyViolation, Side, VerifyPolicy,
 };
 use sumsync_state::{
     BaselineMutation, DEFAULT_LEASE_TTL_MS, EndpointCursor, JobLease, JobRecord, NewAuditEvent,
@@ -295,6 +295,30 @@ async fn sync_endpoints_inner(
     final_res
 }
 
+/// Optional targeted/bulk conflict-resolution context threaded into [`execute_plan_under_lease`].
+pub(crate) struct ConflictExecutionContext<'a> {
+    pub detected_conflicts: &'a BTreeMap<RelPath, Conflict>,
+    pub selected_roots: &'a BTreeSet<RelPath>,
+}
+
+impl ConflictExecutionContext<'_> {
+    pub(crate) fn is_in_selected_scope(&self, path: &RelPath) -> bool {
+        self.selected_roots.contains(path)
+            || path
+                .ancestors()
+                .iter()
+                .any(|anc| self.selected_roots.contains(anc))
+    }
+}
+
+/// Complete execution result produced by [`execute_plan_under_lease`].
+pub(crate) struct ExecutedPlanResult {
+    pub outcome: SyncOutcome,
+    pub remaining_conflicts: Vec<Conflict>,
+    pub resolved_conflict_paths: Vec<RelPath>,
+    pub unresolved_selected_paths: Vec<RelPath>,
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_under_lease(
     store: &Arc<Mutex<StateStore>>,
@@ -308,9 +332,6 @@ async fn run_under_lease(
 ) -> Result<SyncOutcome, RunnerError> {
     let lease = lease_monitor.lease();
     let run_id = Uuid::new_v4().to_string();
-    let job8 = job_prefix(&job.job_id);
-    let active_versioning =
-        ActiveVersioning::from_policy(&job.config.versioning, run_started_ms, &run_id);
 
     lease_monitor.verify(store, &options.emitter)?;
     if options.cancel.is_cancelled() {
@@ -405,18 +426,78 @@ async fn run_under_lease(
         }
     };
 
+    execute_plan_under_lease(
+        store,
+        lease_monitor,
+        job,
+        left,
+        right,
+        local_roots,
+        &run_id,
+        run_started_ms,
+        initial_audit_seq,
+        plan_outcome,
+        options,
+        None,
+    )
+    .await
+    .map(|res| res.outcome)
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) async fn execute_plan_under_lease(
+    store: &Arc<Mutex<StateStore>>,
+    lease_monitor: &LeaseMonitor,
+    job: &JobRecord,
+    left: Arc<dyn StorageEndpoint>,
+    right: Arc<dyn StorageEndpoint>,
+    local_roots: (Option<PathBuf>, Option<PathBuf>),
+    run_id: &str,
+    run_started_ms: i64,
+    initial_audit_seq: u64,
+    plan_outcome: PlanOutcome,
+    options: &SyncOptions,
+    conflict_ctx: Option<&ConflictExecutionContext<'_>>,
+) -> Result<ExecutedPlanResult, RunnerError> {
+    let lease = lease_monitor.lease();
+    let job8 = job_prefix(&job.job_id);
+    let active_versioning =
+        ActiveVersioning::from_policy(&job.config.versioning, run_started_ms, run_id);
+
     // Enforce self-fencing and cooperative cancellation immediately after planning returns
     // (covering 0-action plans where the action loop would otherwise execute 0 iterations).
     lease_monitor.verify(store, &options.emitter)?;
     if options.cancel.is_cancelled() {
+        let finish_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
+        let mut audit_seq = initial_audit_seq;
+        let mut conflicts_count = 0u64;
+        if let Some(cctx) = conflict_ctx {
+            let events = build_conflict_audit_events(
+                cctx.detected_conflicts.values(),
+                &mut audit_seq,
+                finish_ms,
+            );
+            conflicts_count = cctx.detected_conflicts.len() as u64;
+            if !events.is_empty() {
+                lease_monitor.verify(store, &options.emitter)?;
+                let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+                guard
+                    .record_audit_events(lease, run_id, &events, options.verbose_decisions)
+                    .map_err(|err| lease_monitor.map_state_err(err, &options.emitter))?;
+            }
+        }
+        let counters = SyncRunCounters {
+            conflicts_count,
+            ..SyncRunCounters::default()
+        };
         let _ = finalize_run_record(
             store,
             lease_monitor,
-            &run_id,
+            run_id,
             RunStatus::Aborted,
-            SyncRunCounters::default(),
+            counters,
             Some("sync run cancelled"),
-            options.now_ms_override.unwrap_or_else(current_unix_ms),
+            finish_ms,
             &options.emitter,
         )?;
         return Err(RunnerError::Cancelled);
@@ -444,19 +525,38 @@ async fn run_under_lease(
     // cancellation fired during `PlanReady` still aborts cleanly (even on 0-action plans).
     lease_monitor.verify(store, &options.emitter)?;
     if options.cancel.is_cancelled() {
+        let finish_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
+        let mut audit_seq = initial_audit_seq;
+        let conflicts_count = if let Some(cctx) = conflict_ctx {
+            let events = build_conflict_audit_events(
+                cctx.detected_conflicts.values(),
+                &mut audit_seq,
+                finish_ms,
+            );
+            if !events.is_empty() {
+                lease_monitor.verify(store, &options.emitter)?;
+                let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
+                guard
+                    .record_audit_events(lease, run_id, &events, options.verbose_decisions)
+                    .map_err(|err| lease_monitor.map_state_err(err, &options.emitter))?;
+            }
+            cctx.detected_conflicts.len() as u64
+        } else {
+            diff_plan.conflicts.len() as u64
+        };
         let counters = SyncRunCounters {
             unchanged_count: diff_plan.unchanged_count as u64,
-            conflicts_count: diff_plan.conflicts.len() as u64,
+            conflicts_count,
             ..SyncRunCounters::default()
         };
         let _ = finalize_run_record(
             store,
             lease_monitor,
-            &run_id,
+            run_id,
             RunStatus::Aborted,
             counters,
             Some("sync run cancelled"),
-            options.now_ms_override.unwrap_or_else(current_unix_ms),
+            finish_ms,
             &options.emitter,
         )?;
         return Err(RunnerError::Cancelled);
@@ -471,19 +571,40 @@ async fn run_under_lease(
 
         let finish_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
         let mut audit_seq = initial_audit_seq;
-        let blocked_events = build_plan_audit_events(
+        let mut blocked_events = build_plan_audit_events(
             &diff_plan,
             &mut audit_seq,
             finish_ms,
             true,
             options.verbose_decisions,
         );
+        let conflicts_count = if let Some(cctx) = conflict_ctx {
+            // Preserve `AuditOutcome::Conflict` for EVERY unresolved conflict (including
+            // selected conflicts whose resolution was blocked) so `conflicts list` never
+            // loses visibility after a SafetyBlocked attempt.
+            let already_audited: HashSet<RelPath> = blocked_events
+                .iter()
+                .filter(|ev| ev.outcome == AuditOutcome::Conflict)
+                .map(|ev| ev.rel_path.clone())
+                .collect();
+            let extra = build_conflict_audit_events(
+                cctx.detected_conflicts
+                    .values()
+                    .filter(|c| !already_audited.contains(&c.path)),
+                &mut audit_seq,
+                finish_ms,
+            );
+            blocked_events.extend(extra);
+            cctx.detected_conflicts.len() as u64
+        } else {
+            diff_plan.conflicts.len() as u64
+        };
         if !blocked_events.is_empty() {
             lease_monitor.verify(store, &options.emitter)?;
             let audit_res = {
                 let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
                 guard
-                    .record_audit_events(lease, &run_id, &blocked_events, options.verbose_decisions)
+                    .record_audit_events(lease, run_id, &blocked_events, options.verbose_decisions)
                     .map_err(|err| lease_monitor.map_state_err(err, &options.emitter))
             };
             if let Err(lease_err @ RunnerError::LeaseLost { .. }) = audit_res {
@@ -493,13 +614,13 @@ async fn run_under_lease(
 
         let counters = SyncRunCounters {
             unchanged_count: diff_plan.unchanged_count as u64,
-            conflicts_count: diff_plan.conflicts.len() as u64,
+            conflicts_count,
             ..SyncRunCounters::default()
         };
         if let Err(lease_err @ RunnerError::LeaseLost { .. }) = finalize_run_record(
             store,
             lease_monitor,
-            &run_id,
+            run_id,
             RunStatus::Aborted,
             counters,
             Some(&reason),
@@ -567,7 +688,7 @@ async fn run_under_lease(
                 continue;
             }
             journal_rows.push(build_pending_journal_entry(
-                &run_id,
+                run_id,
                 *idx as u64,
                 op_id,
                 action,
@@ -617,7 +738,7 @@ async fn run_under_lease(
         store,
         lease_monitor,
         lease,
-        run_id: &run_id,
+        run_id,
         job,
         job8: &job8,
         left,
@@ -652,6 +773,7 @@ async fn run_under_lease(
     };
 
     // Execute planned actions in deterministic 5-stage + baseline order.
+    let mut executed_op_indices: HashSet<usize> = HashSet::new();
     let mut cancelled = options.cancel.is_cancelled();
     for (op_index, op_id, action) in planned_ops {
         ctx.consume_pending_op(&action);
@@ -669,7 +791,7 @@ async fn run_under_lease(
             let now_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
             if deferred_resumable_ops.remove(&op_id) {
                 let mut aborted_entry = build_pending_journal_entry(
-                    &run_id,
+                    run_id,
                     op_index as u64,
                     &op_id,
                     &action,
@@ -703,7 +825,7 @@ async fn run_under_lease(
                 let now_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
                 if deferred_resumable_ops.remove(&op_id) {
                     let mut aborted_entry = build_pending_journal_entry(
-                        &run_id,
+                        run_id,
                         op_index as u64,
                         &op_id,
                         &action,
@@ -792,6 +914,7 @@ async fn run_under_lease(
         match action_result {
             Ok(OpOutcome::Executed) => {
                 ctx.actions_executed += 1;
+                executed_op_indices.insert(op_index);
                 options.emitter.emit(ExecutionEvent::ActionCompleted {
                     op_index,
                     op_id: op_id.clone(),
@@ -923,12 +1046,15 @@ async fn run_under_lease(
 
     // On non-cancelled runs, abort any remaining prior-lease `resumable` rows that were no longer
     // in the plan so `upload_session_url_enc` is cleanly wiped (`docs/specs/state.md` §7.4).
+    // During targeted conflict resolution, only abort prior `resumable` rows inside the selected
+    // conflict scope so unrelated valid resumable sessions remain preserved (Invariant I4).
     if !cancelled {
         let abort_ms = options.now_ms_override.unwrap_or_else(current_unix_ms);
         abort_unplanned_prior_resumable_ops(
             store,
             lease_monitor,
             &planned_standalone_copy_paths,
+            conflict_ctx,
             abort_ms,
             &options.emitter,
         )?;
@@ -945,11 +1071,28 @@ async fn run_under_lease(
     );
     ctx.audit_events.extend(plan_events);
 
+    let (remaining_conflicts, resolved_conflict_paths, unresolved_selected_paths) =
+        if let Some(cctx) = conflict_ctx {
+            let (remaining, extra_events, resolved_paths, unresolved_selected) =
+                reconcile_post_execution_conflicts(
+                    cctx,
+                    &diff_plan,
+                    &executed_op_indices,
+                    &mut ctx.audit_seq,
+                    finish_ms,
+                );
+            ctx.audit_events.extend(extra_events);
+            ctx.counters.conflicts_count = remaining.len() as u64;
+            (remaining, resolved_paths, unresolved_selected)
+        } else {
+            (diff_plan.conflicts.clone(), Vec::new(), Vec::new())
+        };
+
     if !ctx.audit_events.is_empty() {
         lease_monitor.verify(store, &options.emitter)?;
         let mut guard = store.lock().unwrap_or_else(PoisonError::into_inner);
         guard
-            .record_audit_events(lease, &run_id, &ctx.audit_events, options.verbose_decisions)
+            .record_audit_events(lease, run_id, &ctx.audit_events, options.verbose_decisions)
             .map_err(|err| lease_monitor.map_state_err(err, &options.emitter))?;
     }
 
@@ -970,7 +1113,7 @@ async fn run_under_lease(
     let run = finalize_run_record(
         store,
         lease_monitor,
-        &run_id,
+        run_id,
         final_status,
         ctx.counters,
         error_summary.as_deref(),
@@ -1055,15 +1198,108 @@ async fn run_under_lease(
         return Err(RunnerError::Cancelled);
     }
 
-    Ok(SyncOutcome {
-        run,
-        plan: diff_plan,
-        actions_executed: ctx.actions_executed,
-        actions_skipped_concurrent: ctx.actions_skipped_concurrent,
-        actions_failed: ctx.actions_failed,
-        versions_pruned,
-        history_runs_pruned,
+    Ok(ExecutedPlanResult {
+        outcome: SyncOutcome {
+            run,
+            plan: diff_plan,
+            actions_executed: ctx.actions_executed,
+            actions_skipped_concurrent: ctx.actions_skipped_concurrent,
+            actions_failed: ctx.actions_failed,
+            versions_pruned,
+            history_runs_pruned,
+        },
+        remaining_conflicts,
+        resolved_conflict_paths,
+        unresolved_selected_paths,
     })
+}
+
+fn reconcile_post_execution_conflicts(
+    cctx: &ConflictExecutionContext<'_>,
+    diff_plan: &DiffPlan,
+    executed_op_indices: &HashSet<usize>,
+    audit_seq: &mut u64,
+    finish_ms: i64,
+) -> (
+    Vec<Conflict>,
+    Vec<NewAuditEvent>,
+    Vec<RelPath>,
+    Vec<RelPath>,
+) {
+    let mut remaining_map: BTreeMap<RelPath, Conflict> = diff_plan
+        .conflicts
+        .iter()
+        .map(|c| (c.path.clone(), c.clone()))
+        .collect();
+
+    let mut group_ops: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, action) in diff_plan.actions.iter().enumerate() {
+        if let Some(gid) = action.action_group_id() {
+            group_ops.entry(gid).or_default().push(idx);
+        }
+    }
+
+    let decisions_by_path: HashMap<&RelPath, &PathDecision> =
+        diff_plan.decisions.iter().map(|d| (&d.path, d)).collect();
+
+    let mut extra_events = Vec::new();
+    for (path, orig_conflict) in cctx.detected_conflicts {
+        if remaining_map.contains_key(path) {
+            continue;
+        }
+        let resolved = decisions_by_path.get(path).is_some_and(|dec| {
+            dec.conflict.is_none()
+                && dec.issue_indices.is_empty()
+                && !dec.action_indices.is_empty()
+                && dec.action_indices.iter().all(|&idx| {
+                    if !executed_op_indices.contains(&idx) {
+                        return false;
+                    }
+                    if let Some(gid) = diff_plan.actions.get(idx).and_then(Action::action_group_id)
+                    {
+                        group_ops.get(gid).is_none_or(|members| {
+                            members.iter().all(|m| executed_op_indices.contains(m))
+                        })
+                    } else {
+                        true
+                    }
+                })
+        });
+        if !resolved {
+            remaining_map.insert(path.clone(), orig_conflict.clone());
+            let seq = *audit_seq;
+            *audit_seq += 1;
+            extra_events.push(NewAuditEvent {
+                seq,
+                rel_path: orig_conflict.path.clone(),
+                decision_reason: DecisionReason::ConflictDetected(orig_conflict.kind.clone()),
+                action_summary: None,
+                outcome: AuditOutcome::Conflict,
+                detail_json: serde_json::to_string(orig_conflict).ok(),
+                timestamp_ms: finish_ms,
+            });
+        }
+    }
+
+    let mut resolved_paths = Vec::new();
+    let mut unresolved_selected_paths = Vec::new();
+    for path in cctx.detected_conflicts.keys() {
+        if !cctx.is_in_selected_scope(path) {
+            continue;
+        }
+        if remaining_map.contains_key(path) {
+            unresolved_selected_paths.push(path.clone());
+        } else {
+            resolved_paths.push(path.clone());
+        }
+    }
+
+    (
+        remaining_map.into_values().collect(),
+        extra_events,
+        resolved_paths,
+        unresolved_selected_paths,
+    )
 }
 
 enum OpOutcome {
@@ -3370,7 +3606,7 @@ fn is_destructive_action(action: &Action) -> bool {
     }
 }
 
-fn format_safety_violation(violation: &SafetyViolation) -> String {
+pub(crate) fn format_safety_violation(violation: &SafetyViolation) -> String {
     match violation {
         SafetyViolation::PossibleUnmountedRoot {
             empty_side,
@@ -3405,6 +3641,7 @@ fn abort_unplanned_prior_resumable_ops(
     store: &Arc<Mutex<StateStore>>,
     lease_monitor: &LeaseMonitor,
     planned_standalone_copy_paths: &HashSet<RelPath>,
+    conflict_ctx: Option<&ConflictExecutionContext<'_>>,
     now_ms: i64,
     emitter: &EventEmitter,
 ) -> Result<(), RunnerError> {
@@ -3419,6 +3656,7 @@ fn abort_unplanned_prior_resumable_ops(
             .filter(|op| {
                 op.fencing_token < lease.fencing_token
                     && !planned_standalone_copy_paths.contains(&op.rel_path)
+                    && conflict_ctx.is_none_or(|cctx| cctx.is_in_selected_scope(&op.rel_path))
             })
             .map(|op| op.op_id)
             .collect()
@@ -3437,7 +3675,7 @@ fn abort_unplanned_prior_resumable_ops(
     Ok(())
 }
 
-fn record_endpoint_cursors(
+pub(crate) fn record_endpoint_cursors(
     store: &Arc<Mutex<StateStore>>,
     lease_monitor: &LeaseMonitor,
     left_root: &sumsync_model::RootInfo,
@@ -3466,7 +3704,7 @@ fn record_endpoint_cursors(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finalize_run_record(
+pub(crate) fn finalize_run_record(
     store: &Arc<Mutex<StateStore>>,
     lease_monitor: &LeaseMonitor,
     run_id: &str,
@@ -3969,6 +4207,28 @@ fn build_plan_audit_events(
             action_summary,
             outcome,
             detail_json,
+            timestamp_ms,
+        });
+    }
+    events
+}
+
+pub(crate) fn build_conflict_audit_events<'a>(
+    conflicts: impl IntoIterator<Item = &'a Conflict>,
+    seq_counter: &mut u64,
+    timestamp_ms: i64,
+) -> Vec<NewAuditEvent> {
+    let mut events = Vec::new();
+    for conflict in conflicts {
+        let seq = *seq_counter;
+        *seq_counter += 1;
+        events.push(NewAuditEvent {
+            seq,
+            rel_path: conflict.path.clone(),
+            decision_reason: DecisionReason::ConflictDetected(conflict.kind.clone()),
+            action_summary: None,
+            outcome: AuditOutcome::Conflict,
+            detail_json: serde_json::to_string(conflict).ok(),
             timestamp_ms,
         });
     }

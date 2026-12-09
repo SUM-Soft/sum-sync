@@ -21,10 +21,65 @@ use crate::validate::validate_remote_path;
 /// Runs Step 1 across all eligible paths returned by Step 0.
 pub(crate) fn run_classify(state: &mut PlannerState<'_>, eligible_paths: &[RelPath]) {
     for path in eligible_paths {
+        if state.is_resolution_mode() && !state.is_path_in_resolution_scope(path) {
+            classify_out_of_scope_for_resolution(state, path);
+            continue;
+        }
         match state.config.mode {
             SyncMode::TwoWay => classify_two_way(state, path),
             SyncMode::Mirror => classify_mirror(state, path),
             SyncMode::Update => classify_update(state, path),
+        }
+    }
+}
+
+/// Classifies an eligible path that lies outside `ConflictResolutionSpec::selected_roots`:
+/// - Unselected conflicts retain their detected `Conflict` record with zero mutating ops so
+///   they remain visible in `DiffPlan::conflicts` and `run_audit_events`.
+/// - Non-conflict paths suppress any pending ops (so unrelated files stay untouched) while
+///   preserving accurate `unchanged_count` for truly `UnchangedBothSides` entries.
+fn classify_out_of_scope_for_resolution(state: &mut PlannerState<'_>, path: &RelPath) {
+    if let Some(detected) = state.detected_conflict(path).cloned() {
+        let mut rec = PathRecord::new(
+            path.clone(),
+            DecisionReason::ConflictDetected(detected.kind.clone()),
+        );
+        rec.conflict = Some(detected);
+        state.insert_record(rec);
+        return;
+    }
+
+    let prev_replaces = state.pending_replaces.len();
+    let prev_dir_renames = state.pending_conflict_dir_renames.len();
+
+    match state.config.mode {
+        SyncMode::TwoWay => classify_two_way(state, path),
+        SyncMode::Mirror => classify_mirror(state, path),
+        SyncMode::Update => classify_update(state, path),
+    }
+
+    state.pending_replaces.truncate(prev_replaces);
+    state
+        .pending_conflict_dir_renames
+        .truncate(prev_dir_renames);
+
+    let op_ids: Vec<usize> = state
+        .records
+        .get(path)
+        .map(|r| r.op_ids.clone())
+        .unwrap_or_default();
+    let had_ops = !op_ids.is_empty();
+    for op_id in op_ids {
+        state.remove_op(op_id);
+    }
+
+    if let Some(rec) = state.records.get_mut(path) {
+        if had_ops
+            || (rec.reason != DecisionReason::UnchangedBothSides
+                && rec.conflict.is_none()
+                && rec.issue_indices.is_empty())
+        {
+            rec.suppressed_out_of_scope = true;
         }
     }
 }
@@ -63,14 +118,10 @@ fn classify_two_way_no_baseline(
     match (left_entry, right_entry) {
         (None, None) => {}
         (Some(left), None) => {
-            let op_id = emit_propagate_create(state, Side::Left, Side::Right, path, left, None);
-            rec.reason = DecisionReason::CreatedOnSource;
-            rec.add_op_id_local(op_id);
+            classify_no_baseline_single_side(state, &mut rec, path, Side::Left, left);
         }
         (None, Some(right)) => {
-            let op_id = emit_propagate_create(state, Side::Right, Side::Left, path, right, None);
-            rec.reason = DecisionReason::CreatedOnSource;
-            rec.add_op_id_local(op_id);
+            classify_no_baseline_single_side(state, &mut rec, path, Side::Right, right);
         }
         (Some(left), Some(right)) => {
             if left.kind == right.kind {
@@ -120,6 +171,36 @@ fn classify_two_way_no_baseline(
     }
 
     state.insert_record(rec);
+}
+
+fn classify_no_baseline_single_side(
+    state: &mut PlannerState<'_>,
+    rec: &mut PathRecord,
+    path: &RelPath,
+    present_side: Side,
+    entry: &FileEntry,
+) {
+    let absent_side = present_side.other();
+    if state.is_standalone_selected_root(path)
+        || state.effective_conflict_policy(path) != ConflictPolicy::PreferNewerMtime
+    {
+        if let Some(detected) = state.detected_conflict(path).cloned() {
+            if matches!(detected.kind, ConflictKind::DeleteModifySubtree { .. }) {
+                resolve_conflict(state, rec, detected);
+                return;
+            }
+        }
+    }
+    if entry.kind == EntryKind::Directory
+        && state.detected_conflict(path).is_none()
+        && state.selected_ancestor_delete_modify_subtree_state(path) == Some((absent_side, false))
+    {
+        rec.reason = DecisionReason::PreservedNonEmptyAncestor;
+        return;
+    }
+    let op_id = emit_propagate_create(state, present_side, absent_side, path, entry, None);
+    rec.reason = DecisionReason::CreatedOnSource;
+    rec.add_op_id_local(op_id);
 }
 
 /// Table 6.3b — `TwoWay` Mode when `Baseline == Present`.
@@ -217,60 +298,129 @@ fn classify_two_way_with_baseline(
         }
         (SideClassification::TypeChanged, SideClassification::Unchanged { .. }) => {
             if let (Some(left), Some(right)) = (left_entry, right_entry) {
-                emit_type_replacement(
-                    state,
-                    &mut rec,
-                    Side::Left,
-                    Side::Right,
-                    path,
-                    left,
-                    right,
-                    DecisionReason::ReplacedEntryKind,
-                    None,
-                );
+                if let Some(detected) = state
+                    .detected_conflict(path)
+                    .filter(|c| matches!(c.kind, ConflictKind::DeleteModifySubtree { .. }))
+                    .cloned()
+                {
+                    resolve_conflict(state, &mut rec, detected);
+                } else {
+                    emit_type_replacement(
+                        state,
+                        &mut rec,
+                        Side::Left,
+                        Side::Right,
+                        path,
+                        left,
+                        right,
+                        DecisionReason::ReplacedEntryKind,
+                        None,
+                    );
+                }
             }
         }
         (SideClassification::Unchanged { .. }, SideClassification::TypeChanged) => {
             if let (Some(left), Some(right)) = (left_entry, right_entry) {
-                emit_type_replacement(
-                    state,
-                    &mut rec,
-                    Side::Right,
-                    Side::Left,
-                    path,
-                    right,
-                    left,
-                    DecisionReason::ReplacedEntryKind,
-                    None,
-                );
+                if let Some(detected) = state
+                    .detected_conflict(path)
+                    .filter(|c| matches!(c.kind, ConflictKind::DeleteModifySubtree { .. }))
+                    .cloned()
+                {
+                    resolve_conflict(state, &mut rec, detected);
+                } else {
+                    emit_type_replacement(
+                        state,
+                        &mut rec,
+                        Side::Right,
+                        Side::Left,
+                        path,
+                        right,
+                        left,
+                        DecisionReason::ReplacedEntryKind,
+                        None,
+                    );
+                }
             }
         }
         (SideClassification::Deleted, SideClassification::Unchanged { .. }) => {
             if let Some(right) = right_entry {
-                let op_id = state.insert_op(Action::Delete {
-                    side: Side::Right,
-                    path: path.clone(),
-                    kind: right.kind,
-                    expected_target: ExpectedEntryState::from_entry(right),
-                    pre_replace: false,
-                    action_group_id: None,
-                });
-                rec.reason = DecisionReason::DeletedOnSource;
-                rec.add_op_id_local(op_id);
+                if let Some(detected) = state
+                    .detected_conflict(path)
+                    .filter(|c| matches!(c.kind, ConflictKind::DeleteModifySubtree { .. }))
+                    .cloned()
+                {
+                    resolve_conflict(state, &mut rec, detected);
+                } else if let Some((Side::Left, anc_resolved)) =
+                    state.selected_ancestor_delete_modify_subtree_state(path)
+                {
+                    if anc_resolved {
+                        let conflict = Conflict {
+                            path: path.clone(),
+                            kind: ConflictKind::DeleteModifySubtree {
+                                deleted_side: Side::Left,
+                            },
+                            left: None,
+                            right: Some(right.clone()),
+                        };
+                        resolve_conflict(state, &mut rec, conflict);
+                    } else {
+                        // Ancestor fell back to MarkForReview (e.g., `--choose newer` or
+                        // `!supports_dir_move` under `keep-both`): preserve baselined nested
+                        // directory without emitting a phantom conflict.
+                        rec.reason = DecisionReason::PreservedNonEmptyAncestor;
+                    }
+                } else {
+                    let op_id = state.insert_op(Action::Delete {
+                        side: Side::Right,
+                        path: path.clone(),
+                        kind: right.kind,
+                        expected_target: ExpectedEntryState::from_entry(right),
+                        pre_replace: false,
+                        action_group_id: None,
+                    });
+                    rec.reason = DecisionReason::DeletedOnSource;
+                    rec.add_op_id_local(op_id);
+                }
             }
         }
         (SideClassification::Unchanged { .. }, SideClassification::Deleted) => {
             if let Some(left) = left_entry {
-                let op_id = state.insert_op(Action::Delete {
-                    side: Side::Left,
-                    path: path.clone(),
-                    kind: left.kind,
-                    expected_target: ExpectedEntryState::from_entry(left),
-                    pre_replace: false,
-                    action_group_id: None,
-                });
-                rec.reason = DecisionReason::DeletedOnSource;
-                rec.add_op_id_local(op_id);
+                if let Some(detected) = state
+                    .detected_conflict(path)
+                    .filter(|c| matches!(c.kind, ConflictKind::DeleteModifySubtree { .. }))
+                    .cloned()
+                {
+                    resolve_conflict(state, &mut rec, detected);
+                } else if let Some((Side::Right, anc_resolved)) =
+                    state.selected_ancestor_delete_modify_subtree_state(path)
+                {
+                    if anc_resolved {
+                        let conflict = Conflict {
+                            path: path.clone(),
+                            kind: ConflictKind::DeleteModifySubtree {
+                                deleted_side: Side::Right,
+                            },
+                            left: Some(left.clone()),
+                            right: None,
+                        };
+                        resolve_conflict(state, &mut rec, conflict);
+                    } else {
+                        // Ancestor fell back to MarkForReview: preserve baselined nested
+                        // directory without emitting a phantom conflict.
+                        rec.reason = DecisionReason::PreservedNonEmptyAncestor;
+                    }
+                } else {
+                    let op_id = state.insert_op(Action::Delete {
+                        side: Side::Left,
+                        path: path.clone(),
+                        kind: left.kind,
+                        expected_target: ExpectedEntryState::from_entry(left),
+                        pre_replace: false,
+                        action_group_id: None,
+                    });
+                    rec.reason = DecisionReason::DeletedOnSource;
+                    rec.add_op_id_local(op_id);
+                }
             }
         }
         (SideClassification::Deleted, SideClassification::Deleted) => {
@@ -420,6 +570,29 @@ fn classify_mirror(state: &mut PlannerState<'_>, path: &RelPath) {
     let base_entry = state.baseline_entry(path);
 
     let mut rec = PathRecord::new(path.clone(), DecisionReason::UnchangedBothSides);
+
+    // Mirror mode is strictly unidirectional (`Left -> Right`). During conflict resolution,
+    // any non-`PreferLeft` strategy (`right`, `keep-both`, `newer`) MUST preserve `Mirror`
+    // `DeleteModifySubtree` conflicts untouched rather than silently deleting on Right or
+    // mutating Left, and preserve nested directories under an unresolved `DeleteModifySubtree`
+    // ancestor without synthesizing phantom conflicts.
+    if state.is_resolution_mode()
+        && state.effective_conflict_policy(path) != ConflictPolicy::PreferLeft
+    {
+        if let Some(detected) = state.detected_conflict(path).cloned() {
+            mark_for_review(&mut rec, detected);
+            state.insert_record(rec);
+            return;
+        }
+        if state
+            .selected_ancestor_delete_modify_subtree_state(path)
+            .is_some_and(|(_, anc_resolved)| !anc_resolved)
+        {
+            rec.reason = DecisionReason::PreservedNonEmptyAncestor;
+            state.insert_record(rec);
+            return;
+        }
+    }
 
     match (left_entry, right_entry) {
         (None, None) => {
@@ -787,7 +960,7 @@ fn emit_type_replacement(
 }
 
 fn resolve_conflict(state: &mut PlannerState<'_>, rec: &mut PathRecord, conflict: Conflict) {
-    let policy = state.config.conflict_policy;
+    let policy = state.effective_conflict_policy(&conflict.path);
     match policy {
         ConflictPolicy::MarkForReview => mark_for_review(rec, conflict),
         ConflictPolicy::PreferLeft => {
@@ -927,7 +1100,7 @@ fn resolve_keep_both_rename(
     rec: &mut PathRecord,
     conflict: Conflict,
 ) {
-    // ModifyDelete: preserve and re-propagate the modified side (no rename needed).
+    // ModifyDelete / one-sided DeleteModifySubtree: preserve and re-propagate the surviving side.
     if let ConflictKind::ModifyDelete { modified_side } = conflict.kind {
         let modified_entry = match modified_side {
             Side::Left => conflict.left.as_ref(),
@@ -946,6 +1119,29 @@ fn resolve_keep_both_rename(
             rec.add_op_id_local(op_id);
         }
         return;
+    }
+    if let ConflictKind::DeleteModifySubtree { deleted_side } = conflict.kind {
+        if conflict.left.is_none() || conflict.right.is_none() {
+            let surviving_side = deleted_side.other();
+            let surviving_entry = match surviving_side {
+                Side::Left => conflict.left.as_ref(),
+                Side::Right => conflict.right.as_ref(),
+            };
+            if let Some(entry) = surviving_entry {
+                let op_id = emit_propagate_create(
+                    state,
+                    surviving_side,
+                    deleted_side,
+                    &conflict.path,
+                    entry,
+                    None,
+                );
+                rec.reason =
+                    DecisionReason::ConflictResolvedByPolicy(ConflictPolicy::KeepBothRename);
+                rec.add_op_id_local(op_id);
+                return;
+            }
+        }
     }
 
     let (Some(left), Some(right)) = (conflict.left.clone(), conflict.right.clone()) else {

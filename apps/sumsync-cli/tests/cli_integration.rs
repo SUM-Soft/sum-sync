@@ -1352,3 +1352,667 @@ fn cli_job_update_refuses_while_os_lock_or_sqlite_lease_is_held() {
     );
     assert!(lock_path.exists());
 }
+
+fn set_mtime_secs(path: &Path, secs: u64) {
+    let ts = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+    let f = fs::OpenOptions::new().write(true).open(path).unwrap();
+    f.set_modified(ts).unwrap();
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_conflicts_list_latest_explicit_run_id_wrong_job_refusal_and_formats() {
+    let env = CliTestEnv::new("conflicts-list");
+    let left_uri = env.left_uri();
+    let right_uri = env.right_uri();
+
+    assert!(
+        env.run(&[
+            "job", "create", "Job-One", "--mode", "two-way", "--left", &left_uri, "--right",
+            &right_uri,
+        ])
+        .status
+        .success()
+    );
+    let create_two = env.run(&[
+        "job", "create", "Job-Two", "--mode", "two-way", "--left", &left_uri, "--right",
+        &right_uri, "--json",
+    ]);
+    assert!(create_two.status.success());
+
+    // 1. Before any sync run, `conflicts list` succeeds cleanly with 0 conflicts (text + JSON).
+    let empty_text = env.run(&["conflicts", "list", "Job-One"]);
+    assert!(empty_text.status.success());
+    assert!(String::from_utf8_lossy(&empty_text.stdout).contains("0 conflicts"));
+
+    let empty_json_out = env.run(&["conflicts", "list", "Job-One", "--json"]);
+    assert!(empty_json_out.status.success());
+    let empty_json: Value = serde_json::from_slice(&empty_json_out.stdout).unwrap();
+    let job_one_id = empty_json["job_id"].as_str().unwrap().to_owned();
+    assert_eq!(empty_json["job_name"], "Job-One");
+    assert!(empty_json["run_id"].is_null());
+    assert!(empty_json["run"].is_null());
+    assert_eq!(empty_json["conflicts"].as_array().unwrap().len(), 0);
+
+    // 2. Seed two conflicts and run sync.
+    write_file(&env.left, "alpha.txt", b"left-alpha");
+    write_file(&env.right, "alpha.txt", b"right-alpha-different");
+    write_file(&env.left, "beta.txt", b"left-beta");
+    write_file(&env.right, "beta.txt", b"right-beta-different");
+
+    let sync1 = env.run(&["sync", "Job-One", "--json"]);
+    assert!(sync1.status.success());
+    let sync1_json: Value = serde_json::from_slice(&sync1.stdout).unwrap();
+    let run1_id = sync1_json["run"]["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(sync1_json["run"]["counters"]["conflicts_count"], 2);
+
+    // 3. `conflicts list` text & JSON show both conflicts with both sides' metadata.
+    let list_text = env.run(&["conflicts", "list", "Job-One"]);
+    assert!(list_text.status.success());
+    let text_stdout = String::from_utf8_lossy(&list_text.stdout);
+    assert!(text_stdout.contains("alpha.txt"));
+    assert!(text_stdout.contains("beta.txt"));
+    assert!(text_stdout.contains("both_created_different"));
+    assert!(text_stdout.contains("left:"));
+    assert!(text_stdout.contains("right:"));
+
+    let list_json_out = env.run(&["conflicts", "list", &job_one_id, "--json"]);
+    assert!(list_json_out.status.success());
+    let list_json: Value = serde_json::from_slice(&list_json_out.stdout).unwrap();
+    assert_eq!(list_json["run_id"], run1_id);
+    assert_eq!(list_json["conflicts"].as_array().unwrap().len(), 2);
+    assert_eq!(list_json["conflicts"][0]["path"], "alpha.txt");
+    assert_eq!(list_json["conflicts"][0]["kind"], "both_created_different");
+    assert_eq!(list_json["conflicts"][0]["left"]["size"], 10);
+    assert_eq!(list_json["conflicts"][0]["right"]["size"], 21);
+
+    // 4. Resolve `alpha.txt` -> latest run now lists only `beta.txt`, while `--run-id <run1>` still lists both.
+    let resolve_alpha = env.run(&[
+        "conflicts",
+        "resolve",
+        "Job-One",
+        "alpha.txt",
+        "--choose",
+        "left",
+        "--json",
+    ]);
+    assert!(
+        resolve_alpha.status.success(),
+        "resolve failed: {}",
+        String::from_utf8_lossy(&resolve_alpha.stderr)
+    );
+
+    let latest_out = env.run(&["conflicts", "list", "Job-One", "--json"]);
+    assert!(latest_out.status.success());
+    let latest_json: Value = serde_json::from_slice(&latest_out.stdout).unwrap();
+    assert_eq!(latest_json["conflicts"].as_array().unwrap().len(), 1);
+    assert_eq!(latest_json["conflicts"][0]["path"], "beta.txt");
+
+    let hist_out = env.run(&[
+        "conflicts",
+        "list",
+        "Job-One",
+        "--run-id",
+        &run1_id,
+        "--json",
+    ]);
+    assert!(hist_out.status.success());
+    let hist_json: Value = serde_json::from_slice(&hist_out.stdout).unwrap();
+    assert_eq!(hist_json["run_id"], run1_id);
+    assert_eq!(hist_json["conflicts"].as_array().unwrap().len(), 2);
+
+    // 5. Wrong-job `--run-id` MUST be refused.
+    let wrong_job = env.run(&["conflicts", "list", "Job-Two", "--run-id", &run1_id]);
+    assert!(!wrong_job.status.success());
+    let wrong_stderr = String::from_utf8_lossy(&wrong_job.stderr);
+    assert!(
+        wrong_stderr.contains("does not belong to job"),
+        "unexpected stderr for wrong-job run_id: {wrong_stderr}"
+    );
+
+    // 6. Missing `--run-id` MUST be refused.
+    let missing_run = env.run(&["conflicts", "list", "Job-One", "--run-id", "no-such-run"]);
+    assert!(!missing_run.status.success());
+    assert!(String::from_utf8_lossy(&missing_run.stderr).contains("run not found"));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_conflicts_resolve_single_path_strategies_and_sibling_preservation() {
+    let env = CliTestEnv::new("conflicts-single");
+    let left_uri = env.left_uri();
+    let right_uri = env.right_uri();
+
+    assert!(
+        env.run(&[
+            "job",
+            "create",
+            "Single-Job",
+            "--mode",
+            "two-way",
+            "--left",
+            &left_uri,
+            "--right",
+            &right_uri,
+        ])
+        .status
+        .success()
+    );
+
+    // Create 5 conflicting files + 1 unrelated non-conflict file.
+    write_file(&env.left, "f_left.txt", b"left-wins");
+    write_file(&env.right, "f_left.txt", b"right-loses");
+
+    write_file(&env.left, "f_right.txt", b"left-loses");
+    write_file(&env.right, "f_right.txt", b"right-wins");
+
+    write_file(&env.left, "f_both.txt", b"both-left-newer");
+    write_file(&env.right, "f_both.txt", b"both-right-older");
+    set_mtime_secs(&env.left.join("f_both.txt"), 1_700_005_000);
+    set_mtime_secs(&env.right.join("f_both.txt"), 1_700_001_000);
+
+    write_file(&env.left, "f_newer.txt", b"older-left");
+    write_file(&env.right, "f_newer.txt", b"newer-right");
+    set_mtime_secs(&env.left.join("f_newer.txt"), 1_700_001_000);
+    set_mtime_secs(&env.right.join("f_newer.txt"), 1_700_009_000);
+
+    write_file(&env.left, "sibling.txt", b"sib-left");
+    write_file(&env.right, "sibling.txt", b"sib-right");
+
+    write_file(&env.left, "unrelated.txt", b"stay-only-on-left");
+
+    // 1. `--choose left` (human text output)
+    let r_left = env.run(&[
+        "conflicts",
+        "resolve",
+        "Single-Job",
+        "f_left.txt",
+        "--choose",
+        "left",
+    ]);
+    assert!(
+        r_left.status.success(),
+        "left resolve failed: {}",
+        String::from_utf8_lossy(&r_left.stderr)
+    );
+    let r_left_stdout = String::from_utf8_lossy(&r_left.stdout);
+    assert!(r_left_stdout.contains("f_left.txt"));
+    assert!(r_left_stdout.contains("remaining_conflicts=4"));
+    assert_eq!(
+        fs::read(env.right.join("f_left.txt")).unwrap(),
+        b"left-wins"
+    );
+    assert!(!env.right.join("unrelated.txt").exists());
+
+    // 2. `--choose right --json`
+    let r_right = env.run(&[
+        "conflicts",
+        "resolve",
+        "Single-Job",
+        "f_right.txt",
+        "--choose",
+        "right",
+        "--json",
+    ]);
+    assert!(r_right.status.success());
+    let r_right_json: Value = serde_json::from_slice(&r_right.stdout).unwrap();
+    assert_eq!(r_right_json["job_name"], "Single-Job");
+    assert_eq!(r_right_json["choice"], "right");
+    assert_eq!(r_right_json["selection"]["path"], "f_right.txt");
+    assert_eq!(
+        r_right_json["resolved_paths"],
+        serde_json::json!(["f_right.txt"])
+    );
+    assert_eq!(
+        r_right_json["unresolved_selected_paths"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        r_right_json["remaining_conflicts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        fs::read(env.left.join("f_right.txt")).unwrap(),
+        b"right-wins"
+    );
+
+    // 3. `--choose keep-both --json`
+    let r_both = env.run(&[
+        "conflicts",
+        "resolve",
+        "Single-Job",
+        "f_both.txt",
+        "--choose",
+        "keep-both",
+        "--json",
+    ]);
+    assert!(r_both.status.success());
+    let r_both_json: Value = serde_json::from_slice(&r_both.stdout).unwrap();
+    assert_eq!(
+        r_both_json["resolved_paths"],
+        serde_json::json!(["f_both.txt"])
+    );
+    assert_eq!(
+        fs::read(env.left.join("f_both.txt")).unwrap(),
+        b"both-left-newer"
+    );
+    assert_eq!(
+        fs::read(env.right.join("f_both.txt")).unwrap(),
+        b"both-left-newer"
+    );
+    let conflict_renamed = fs::read_dir(&env.left)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .find(|n| n.starts_with("f_both (conflict ") && n.ends_with(" right).txt"))
+        .expect("expected conflict-renamed copy on Left");
+    assert_eq!(
+        fs::read(env.left.join(&conflict_renamed)).unwrap(),
+        b"both-right-older"
+    );
+    assert_eq!(
+        fs::read(env.right.join(&conflict_renamed)).unwrap(),
+        b"both-right-older"
+    );
+
+    // 4. `--choose newer --json`
+    let r_newer = env.run(&[
+        "conflicts",
+        "resolve",
+        "Single-Job",
+        "f_newer.txt",
+        "--choose",
+        "newer",
+        "--json",
+    ]);
+    assert!(r_newer.status.success());
+    let r_newer_json: Value = serde_json::from_slice(&r_newer.stdout).unwrap();
+    assert_eq!(
+        r_newer_json["resolved_paths"],
+        serde_json::json!(["f_newer.txt"])
+    );
+    assert_eq!(
+        r_newer_json["remaining_conflicts"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        r_newer_json["remaining_conflicts"][0]["path"],
+        "sibling.txt"
+    );
+    assert_eq!(
+        fs::read(env.left.join("f_newer.txt")).unwrap(),
+        b"newer-right"
+    );
+
+    // Sibling conflict & unrelated file MUST remain completely untouched!
+    assert_eq!(fs::read(env.left.join("sibling.txt")).unwrap(), b"sib-left");
+    assert_eq!(
+        fs::read(env.right.join("sibling.txt")).unwrap(),
+        b"sib-right"
+    );
+    assert!(!env.right.join("unrelated.txt").exists());
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_conflicts_resolve_all_zero_conflicts_not_found_and_invalid_flags() {
+    let env = CliTestEnv::new("conflicts-all");
+    let left_uri = env.left_uri();
+    let right_uri = env.right_uri();
+
+    assert!(
+        env.run(&[
+            "job", "create", "Bulk-Job", "--mode", "two-way", "--left", &left_uri, "--right",
+            &right_uri,
+        ])
+        .status
+        .success()
+    );
+
+    write_file(&env.left, "one.txt", b"left-1");
+    write_file(&env.right, "one.txt", b"right-1");
+    write_file(&env.left, "two.txt", b"left-2");
+    write_file(&env.right, "two.txt", b"right-2");
+
+    assert!(env.run(&["sync", "Bulk-Job"]).status.success());
+
+    // Invalid flag combinations rejected upfront.
+    assert!(
+        !env.run(&[
+            "conflicts",
+            "resolve",
+            "Bulk-Job",
+            "one.txt",
+            "--all",
+            "--choose",
+            "left"
+        ])
+        .status
+        .success()
+    );
+    assert!(
+        !env.run(&["conflicts", "resolve", "Bulk-Job", "--choose", "left"])
+            .status
+            .success()
+    );
+    let forbidden = env.run(&[
+        "conflicts",
+        "resolve",
+        "Bulk-Job",
+        "--all",
+        "--choose",
+        "left",
+        "--non-interactive",
+        "--force-delete-override",
+    ]);
+    assert!(!forbidden.status.success());
+    assert!(String::from_utf8_lossy(&forbidden.stderr).contains("interactive-only"));
+
+    // Non-conflicting path -> `ConflictNotFound`, leaving both real conflicts visible in `conflicts list`.
+    let missing = env.run(&[
+        "conflicts",
+        "resolve",
+        "Bulk-Job",
+        "nope.txt",
+        "--choose",
+        "left",
+    ]);
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("conflict not found"));
+
+    let list_after_err = env.run(&["conflicts", "list", "Bulk-Job", "--json"]);
+    assert!(list_after_err.status.success());
+    let list_json: Value = serde_json::from_slice(&list_after_err.stdout).unwrap();
+    assert_eq!(list_json["conflicts"].as_array().unwrap().len(), 2);
+
+    // `--all --choose left --json` resolves both conflicts.
+    let all_out = env.run(&[
+        "conflicts",
+        "resolve",
+        "Bulk-Job",
+        "--all",
+        "--choose",
+        "left",
+        "--json",
+    ]);
+    assert!(all_out.status.success());
+    let all_json: Value = serde_json::from_slice(&all_out.stdout).unwrap();
+    assert_eq!(all_json["selection"], "all");
+    assert_eq!(
+        all_json["resolved_paths"],
+        serde_json::json!(["one.txt", "two.txt"])
+    );
+    assert_eq!(all_json["remaining_conflicts"].as_array().unwrap().len(), 0);
+    assert_eq!(fs::read(env.right.join("one.txt")).unwrap(), b"left-1");
+    assert_eq!(fs::read(env.right.join("two.txt")).unwrap(), b"left-2");
+
+    // Already-resolved path -> `ConflictNotFound`.
+    let again = env.run(&[
+        "conflicts",
+        "resolve",
+        "Bulk-Job",
+        "one.txt",
+        "--choose",
+        "left",
+    ]);
+    assert!(!again.status.success());
+    assert!(String::from_utf8_lossy(&again.stderr).contains("conflict not found"));
+
+    // `--all` when 0 conflicts remain succeeds cleanly.
+    let zero_out = env.run(&[
+        "conflicts",
+        "resolve",
+        "Bulk-Job",
+        "--all",
+        "--choose",
+        "left",
+        "--json",
+    ]);
+    assert!(zero_out.status.success());
+    let zero_json: Value = serde_json::from_slice(&zero_out.stdout).unwrap();
+    assert_eq!(zero_json["selected_conflicts"].as_array().unwrap().len(), 0);
+    assert_eq!(zero_json["resolved_paths"].as_array().unwrap().len(), 0);
+    assert_eq!(zero_json["actions_executed"], 0);
+}
+
+#[test]
+fn cli_conflicts_resolve_equal_mtime_tie_preserved_under_newer() {
+    let env = CliTestEnv::new("conflicts-tie");
+    let left_uri = env.left_uri();
+    let right_uri = env.right_uri();
+
+    assert!(
+        env.run(&[
+            "job", "create", "Tie-Job", "--mode", "two-way", "--left", &left_uri, "--right",
+            &right_uri,
+        ])
+        .status
+        .success()
+    );
+
+    write_file(&env.left, "tie.txt", b"left-equal-mtime");
+    write_file(&env.right, "tie.txt", b"right-equal-mtime");
+    set_mtime_secs(&env.left.join("tie.txt"), 1_700_005_000);
+    set_mtime_secs(&env.right.join("tie.txt"), 1_700_005_000);
+
+    write_file(&env.left, "clear.txt", b"left-newer-mtime");
+    write_file(&env.right, "clear.txt", b"right-older-mtime");
+    set_mtime_secs(&env.left.join("clear.txt"), 1_700_010_000);
+    set_mtime_secs(&env.right.join("clear.txt"), 1_700_001_000);
+
+    // Single-path `--choose newer` on equal-mtime tie preserves both sides cleanly.
+    let single = env.run(&[
+        "conflicts",
+        "resolve",
+        "Tie-Job",
+        "tie.txt",
+        "--choose",
+        "newer",
+        "--json",
+    ]);
+    assert!(single.status.success());
+    let single_json: Value = serde_json::from_slice(&single.stdout).unwrap();
+    assert_eq!(single_json["resolved_paths"], serde_json::json!([]));
+    assert_eq!(
+        single_json["unresolved_selected_paths"],
+        serde_json::json!(["tie.txt"])
+    );
+    assert_eq!(
+        fs::read(env.left.join("tie.txt")).unwrap(),
+        b"left-equal-mtime"
+    );
+    assert_eq!(
+        fs::read(env.right.join("tie.txt")).unwrap(),
+        b"right-equal-mtime"
+    );
+
+    // `--all --choose newer` resolves `clear.txt` while keeping `tie.txt` untouched and visible.
+    let all = env.run(&[
+        "conflicts",
+        "resolve",
+        "Tie-Job",
+        "--all",
+        "--choose",
+        "newer",
+    ]);
+    assert!(all.status.success());
+    let stdout = String::from_utf8_lossy(&all.stdout);
+    assert!(stdout.contains("clear.txt"));
+    assert!(stdout.contains("tie.txt"));
+    assert!(stdout.contains("equal-mtime tie"));
+    assert_eq!(
+        fs::read(env.right.join("clear.txt")).unwrap(),
+        b"left-newer-mtime"
+    );
+    assert_eq!(
+        fs::read(env.left.join("tie.txt")).unwrap(),
+        b"left-equal-mtime"
+    );
+    assert_eq!(
+        fs::read(env.right.join("tie.txt")).unwrap(),
+        b"right-equal-mtime"
+    );
+
+    let list_out = env.run(&["conflicts", "list", "Tie-Job", "--json"]);
+    assert!(list_out.status.success());
+    let list_json: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(list_json["conflicts"].as_array().unwrap().len(), 1);
+    assert_eq!(list_json["conflicts"][0]["path"], "tie.txt");
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn cli_conflicts_resolve_ancestor_createdir_compound_group_and_safety_guards() {
+    let env = CliTestEnv::new("conflicts-safety");
+    let left_uri = env.left_uri();
+    let right_uri = env.right_uri();
+
+    assert!(
+        env.run(&[
+            "job",
+            "create",
+            "Guard-Job",
+            "--mode",
+            "two-way",
+            "--left",
+            &left_uri,
+            "--right",
+            &right_uri,
+            "--max-delete-count",
+            "1",
+        ])
+        .status
+        .success()
+    );
+
+    // Establish baseline with nested file + two files we will ModifyDelete.
+    write_file(&env.left, "nested/sub/doc.txt", b"v1");
+    write_file(&env.left, "del1.txt", b"d1-v1");
+    write_file(&env.left, "del2.txt", b"d2-v1");
+    assert!(env.run(&["sync", "Guard-Job"]).status.success());
+
+    // Delete `nested/` on Left while modifying `nested/sub/doc.txt` on Right.
+    fs::remove_dir_all(env.left.join("nested")).unwrap();
+    write_file(&env.right, "nested/sub/doc.txt", b"v2-from-right");
+
+    // Delete `del1.txt` and `del2.txt` on Left while modifying both on Right (`ModifyDelete`).
+    fs::remove_file(env.left.join("del1.txt")).unwrap();
+    fs::remove_file(env.left.join("del2.txt")).unwrap();
+    write_file(&env.right, "del1.txt", b"d1-right-mod");
+    write_file(&env.right, "del2.txt", b"d2-right-mod");
+
+    // Add compound TypeMismatch `pkg` (Left File vs Right Dir with `pkg/a.txt`).
+    write_file(&env.left, "pkg", b"pkg-is-now-file");
+    write_file(&env.right, "pkg/a.txt", b"pkg-dir-child");
+
+    // 1. Ancestor CreateDir: resolving `nested/sub/doc.txt --choose right` succeeds even with `--non-interactive`
+    //    because 0 deletes are planned for `nested/sub/doc.txt`!
+    let res_nested = env.run(&[
+        "conflicts",
+        "resolve",
+        "Guard-Job",
+        "nested/sub/doc.txt",
+        "--choose",
+        "right",
+        "--non-interactive",
+        "--json",
+    ]);
+    assert!(
+        res_nested.status.success(),
+        "nested resolve failed: {}",
+        String::from_utf8_lossy(&res_nested.stderr)
+    );
+    assert_eq!(
+        fs::read(env.left.join("nested/sub/doc.txt")).unwrap(),
+        b"v2-from-right"
+    );
+
+    // 2. Compound `action_group_id` (`ReplaceSubtree + Copy`) on `pkg`:
+    //    `pkg` has 1 dir + 1 child = 2 planned deletes > `max_delete_count = 1` -> blocked without override!
+    let blocked_pkg = env.run(&[
+        "conflicts",
+        "resolve",
+        "Guard-Job",
+        "pkg",
+        "--choose",
+        "left",
+    ]);
+    assert!(!blocked_pkg.status.success());
+    assert!(String::from_utf8_lossy(&blocked_pkg.stderr).contains("delete threshold exceeded"));
+    assert!(env.right.join("pkg").is_dir());
+
+    // With interactive `--force-delete-override`, `pkg` resolves cleanly via ReplaceSubtree + Copy!
+    let ok_pkg = env.run(&[
+        "conflicts",
+        "resolve",
+        "Guard-Job",
+        "pkg",
+        "--choose",
+        "left",
+        "--force-delete-override",
+        "--json",
+    ]);
+    assert!(
+        ok_pkg.status.success(),
+        "pkg resolve with override failed: {}",
+        String::from_utf8_lossy(&ok_pkg.stderr)
+    );
+    assert_eq!(fs::read(env.right.join("pkg")).unwrap(), b"pkg-is-now-file");
+
+    // 3. `--non-interactive` blocks delete on `del1.txt --choose left` (`UnattendedDeletesDisabled`).
+    let blocked_unatt = env.run(&[
+        "conflicts",
+        "resolve",
+        "Guard-Job",
+        "del1.txt",
+        "--choose",
+        "left",
+        "--non-interactive",
+    ]);
+    assert!(!blocked_unatt.status.success());
+    assert!(String::from_utf8_lossy(&blocked_unatt.stderr).contains("unattended deletes"));
+    assert!(env.right.join("del1.txt").exists());
+
+    // 4. `--all --choose left` (2 deletes > max 1) blocked until `--force-delete-override` is passed.
+    let blocked_all = env.run(&[
+        "conflicts",
+        "resolve",
+        "Guard-Job",
+        "--all",
+        "--choose",
+        "left",
+    ]);
+    assert!(!blocked_all.status.success());
+    assert!(String::from_utf8_lossy(&blocked_all.stderr).contains("delete threshold exceeded"));
+
+    let ok_all = env.run(&[
+        "conflicts",
+        "resolve",
+        "Guard-Job",
+        "--all",
+        "--choose",
+        "left",
+        "--force-delete-override",
+        "--json",
+    ]);
+    assert!(
+        ok_all.status.success(),
+        "bulk override failed: {}",
+        String::from_utf8_lossy(&ok_all.stderr)
+    );
+    assert!(!env.right.join("del1.txt").exists());
+    assert!(!env.right.join("del2.txt").exists());
+
+    // Final `sumsync plan` is completely clean (0 actions, 0 conflicts).
+    let plan_out = env.run(&["plan", "Guard-Job", "--json"]);
+    assert!(plan_out.status.success());
+    let plan_json: Value = serde_json::from_slice(&plan_out.stdout).unwrap();
+    assert_eq!(plan_json["summary"]["actions"], 0);
+    assert_eq!(plan_json["summary"]["conflicts"], 0);
+}
