@@ -278,8 +278,10 @@ async fn same_second_multi_op_listing_ordering_and_filters() {
     .unwrap();
     assert_eq!(r2.run.status, RunStatus::Completed);
 
-    // Run 3 in the EXACT SAME SECOND (`t0 + 800ms`): overwrite alpha.txt again on Right!
-    write_file(&ws.left, "alpha.txt", b"alpha-v3-newest");
+    // Run 3 in the EXACT SAME SECOND (`t0 + 800ms`): overwrite alpha.txt again on Right with a
+    // distinct byte length so `HashIfAvailable` never hits a same-size/same-tick fast-path on
+    // coarser filesystem clocks (e.g. Windows NTFS ~15.6ms timer quantum).
+    write_file(&ws.left, "alpha.txt", b"alpha-v3-newest-distinct-len");
     let r3 = sync_job(
         Arc::clone(&store),
         &job.name,
@@ -1157,6 +1159,730 @@ async fn empty_directory_snapshot_listed_and_rejected_on_restore() {
             ..
         })
     ));
+}
+
+// -----------------------------------------------------------------------------
+// Cycle 1 Review Regression Tests (R1–R5)
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy)]
+enum PostWriteTestMode {
+    /// Skips invoking `before_commit`, writes target, returns `Ok(receipt)`.
+    SkipBeforeCommit,
+    /// Invokes `before_commit`, writes target, returns `verified_hash: None` (non-temp endpoint).
+    OmitReceiptHashValid,
+    /// Invokes `before_commit`, writes corrupted bytes to target, returns `verified_hash: None`.
+    OmitReceiptHashCorrupt,
+    /// Invokes `before_commit`, writes target, returns mismatched `bytes_written`.
+    WrongBytesWritten,
+}
+
+struct PostWriteVerifyTestEndpoint {
+    inner: Arc<MemoryEndpoint>,
+    mode: PostWriteTestMode,
+}
+
+#[async_trait]
+impl StorageEndpoint for PostWriteVerifyTestEndpoint {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    fn capabilities(&self) -> EndpointCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn probe_root(&self) -> Result<RootInfo, StorageError> {
+        self.inner.probe_root().await
+    }
+
+    async fn scan(&self, cursor: Option<&str>) -> Result<ScanResult, StorageError> {
+        self.inner.scan(cursor).await
+    }
+
+    async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError> {
+        self.inner.stat(path).await
+    }
+
+    async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
+        self.inner.read_stream(path, offset).await
+    }
+
+    async fn write_stream(
+        &self,
+        op_id: &str,
+        path: &RelPath,
+        total_size: u64,
+        mtime_ms: i64,
+        mut stream: BoxAsyncRead,
+        expected_target: Option<&ExpectedEntryState>,
+        verify: VerifyPolicy,
+        resume_ctx: Option<ResumeContext>,
+        on_checkpoint: CheckpointCallback,
+        before_commit: PreCommitHook,
+    ) -> Result<WriteReceipt, StorageError> {
+        assert_eq!(verify, VerifyPolicy::VerifyReadBack);
+        match self.mode {
+            PostWriteTestMode::SkipBeforeCommit => {
+                // Drain stream and commit directly without running `before_commit`.
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf).await.unwrap();
+                let entry = self
+                    .inner
+                    .seed_file(path, buf, mtime_ms)
+                    .map_err(|e| StorageError::Permanent(e.to_string()))?;
+                Ok(WriteReceipt {
+                    entry,
+                    bytes_written: total_size,
+                    verified_hash: None,
+                })
+            }
+            PostWriteTestMode::OmitReceiptHashValid => {
+                let mut receipt = self
+                    .inner
+                    .write_stream(
+                        op_id,
+                        path,
+                        total_size,
+                        mtime_ms,
+                        stream,
+                        expected_target,
+                        VerifyPolicy::SizeOnly,
+                        resume_ctx,
+                        on_checkpoint,
+                        before_commit,
+                    )
+                    .await?;
+                receipt.verified_hash = None;
+                Ok(receipt)
+            }
+            PostWriteTestMode::OmitReceiptHashCorrupt => {
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf).await.unwrap();
+                let _ = before_commit.run().await?;
+                // Corrupt target payload after `before_commit` without verifying read-back.
+                let mut corrupt = buf;
+                if let Some(first) = corrupt.first_mut() {
+                    *first ^= 0xFF;
+                }
+                let entry = self
+                    .inner
+                    .seed_file(path, corrupt, mtime_ms)
+                    .map_err(|e| StorageError::Permanent(e.to_string()))?;
+                Ok(WriteReceipt {
+                    entry,
+                    bytes_written: total_size,
+                    verified_hash: None,
+                })
+            }
+            PostWriteTestMode::WrongBytesWritten => {
+                let mut receipt = self
+                    .inner
+                    .write_stream(
+                        op_id,
+                        path,
+                        total_size,
+                        mtime_ms,
+                        stream,
+                        expected_target,
+                        VerifyPolicy::VerifyReadBack,
+                        resume_ctx,
+                        on_checkpoint,
+                        before_commit,
+                    )
+                    .await?;
+                receipt.bytes_written = total_size.saturating_sub(1);
+                Ok(receipt)
+            }
+        }
+    }
+
+    async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError> {
+        self.inner.create_dir_all(path).await
+    }
+
+    async fn create_symlink(
+        &self,
+        path: &RelPath,
+        target: &str,
+        expected_target: &ExpectedEntryState,
+    ) -> Result<FileEntry, StorageError> {
+        self.inner
+            .create_symlink(path, target, expected_target)
+            .await
+    }
+
+    async fn move_entry_if_unchanged(
+        &self,
+        from: &RelPath,
+        to: &RelPath,
+        expected_source: &ExpectedEntryState,
+        expected_target: &ExpectedEntryState,
+    ) -> Result<FileEntry, StorageError> {
+        self.inner
+            .move_entry_if_unchanged(from, to, expected_source, expected_target)
+            .await
+    }
+
+    async fn delete_entry_if_unchanged(
+        &self,
+        path: &RelPath,
+        expected: &ExpectedEntryState,
+    ) -> Result<(), StorageError> {
+        self.inner.delete_entry_if_unchanged(path, expected).await
+    }
+
+    async fn cleanup_temp_files(&self, op_id_filter: Option<&str>) -> Result<usize, StorageError> {
+        self.inner.cleanup_temp_files(op_id_filter).await
+    }
+
+    async fn compute_hash(
+        &self,
+        path: &RelPath,
+        alg: HashAlgorithm,
+    ) -> Result<ContentHash, StorageError> {
+        self.inner.compute_hash(path, alg).await
+    }
+
+    async fn compute_temp_hash(
+        &self,
+        op_id: &str,
+        path: &RelPath,
+        alg: HashAlgorithm,
+    ) -> Result<ContentHash, StorageError> {
+        self.inner.compute_temp_hash(op_id, path, alg).await
+    }
+}
+
+#[tokio::test]
+async fn regression_r1_post_write_verify_readback_enforces_before_commit_and_cleans_unverified_target()
+ {
+    let snap_rel = rp(".sumsync-versions/2025-12-06_13-00-00_run-1/op-1/doc.txt");
+
+    // 1. Non-temp endpoint returning `verified_hash: None` with intact payload falls back to
+    //    `compute_hash` / read-back and SUCCEEDS with verified BLAKE3 hash!
+    {
+        let store = Arc::new(Mutex::new(StateStore::open_in_memory().unwrap()));
+        let job = create_mem_job(&store, "r1-fallback-ok", JobConfig::default());
+        let inner = Arc::new(MemoryEndpoint::linux_ext4("right"));
+        inner
+            .seed_file(&snap_rel, b"good-snap-bytes".as_slice(), 1_700_000_000_000)
+            .unwrap();
+        let ep: Arc<dyn StorageEndpoint> = Arc::new(PostWriteVerifyTestEndpoint {
+            inner: Arc::clone(&inner),
+            mode: PostWriteTestMode::OmitReceiptHashValid,
+        });
+        let mut opts = RestoreVersionOptions::new(rp("doc.txt"));
+        opts.side = Some(Side::Right);
+        let ok = restore_endpoint_version(Arc::clone(&store), &job, None, Some(ep), opts)
+            .await
+            .unwrap();
+        let expected_hash = ContentHash::new(
+            HashAlgorithm::Blake3,
+            blake3::hash(b"good-snap-bytes").to_hex().to_string(),
+        )
+        .unwrap();
+        assert_eq!(ok.verified_hash, Some(expected_hash));
+        assert_eq!(
+            read_endpoint_bytes(inner.as_ref(), &rp("doc.txt")).await,
+            b"good-snap-bytes"
+        );
+    }
+
+    // 2. Skipped `before_commit`, corrupted target (`verified_hash: None`), and mismatched
+    //    `bytes_written` MUST ALL fail closed with `VerificationMismatch`, delete the unverified
+    //    committed file, AND cleanly roll back `preserved_victim` on an atomic endpoint!
+    for mode in [
+        PostWriteTestMode::SkipBeforeCommit,
+        PostWriteTestMode::OmitReceiptHashCorrupt,
+        PostWriteTestMode::WrongBytesWritten,
+    ] {
+        let store = Arc::new(Mutex::new(StateStore::open_in_memory().unwrap()));
+        let job = create_mem_job(&store, "r1-fail-closed", JobConfig::default());
+        let inner = Arc::new(MemoryEndpoint::linux_ext4("right"));
+        inner
+            .seed_file(&snap_rel, b"snap-bytes-123".as_slice(), 1_700_000_000_000)
+            .unwrap();
+        inner
+            .seed_file(
+                &rp("doc.txt"),
+                b"prior-live-v2".as_slice(),
+                1_700_000_001_000,
+            )
+            .unwrap();
+        let ep: Arc<dyn StorageEndpoint> = Arc::new(PostWriteVerifyTestEndpoint {
+            inner: Arc::clone(&inner),
+            mode,
+        });
+
+        let mut opts = RestoreVersionOptions::new(rp("doc.txt"));
+        opts.side = Some(Side::Right);
+        opts.overwrite = true;
+        opts.now_ms_override = Some(1_765_026_999_000);
+        let err = restore_endpoint_version(Arc::clone(&store), &job, None, Some(ep), opts)
+            .await
+            .expect_err("unverified post-write state must fail closed");
+        assert!(
+            matches!(
+                err,
+                RunnerError::Storage(StorageError::VerificationMismatch { .. })
+            ),
+            "mode={mode:?} returned unexpected error: {err:?}"
+        );
+        // Prior live destination MUST have been rolled back cleanly!
+        assert_eq!(
+            read_endpoint_bytes(inner.as_ref(), &rp("doc.txt")).await,
+            b"prior-live-v2",
+            "mode={mode:?} failed to roll back preserved victim after unverified commit"
+        );
+    }
+}
+
+struct LeaseInjectOnReadEndpoint {
+    inner: Arc<MemoryEndpoint>,
+    store: Arc<Mutex<StateStore>>,
+    job_id: String,
+    lease_injected: std::sync::atomic::AtomicBool,
+    mutations_after_lease: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait]
+impl StorageEndpoint for LeaseInjectOnReadEndpoint {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    fn capabilities(&self) -> EndpointCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn probe_root(&self) -> Result<RootInfo, StorageError> {
+        self.inner.probe_root().await
+    }
+
+    async fn scan(&self, cursor: Option<&str>) -> Result<ScanResult, StorageError> {
+        self.inner.scan(cursor).await
+    }
+
+    async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError> {
+        self.inner.stat(path).await
+    }
+
+    async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
+        // Acquire a competing SQLite job lease strictly after `--overwrite` moved the victim and
+        // right as the restore stream opens!
+        if !self
+            .lease_injected
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            self.store
+                .lock()
+                .unwrap()
+                .acquire_lease(
+                    &self.job_id,
+                    "competing-worker:42",
+                    30_000,
+                    1_765_026_999_000,
+                )
+                .unwrap();
+        }
+        self.inner.read_stream(path, offset).await
+    }
+
+    async fn write_stream(
+        &self,
+        op_id: &str,
+        path: &RelPath,
+        total_size: u64,
+        mtime_ms: i64,
+        stream: BoxAsyncRead,
+        expected_target: Option<&ExpectedEntryState>,
+        verify: VerifyPolicy,
+        resume_ctx: Option<ResumeContext>,
+        on_checkpoint: CheckpointCallback,
+        before_commit: PreCommitHook,
+    ) -> Result<WriteReceipt, StorageError> {
+        self.inner
+            .write_stream(
+                op_id,
+                path,
+                total_size,
+                mtime_ms,
+                stream,
+                expected_target,
+                verify,
+                resume_ctx,
+                on_checkpoint,
+                before_commit,
+            )
+            .await
+    }
+
+    async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError> {
+        if self
+            .lease_injected
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.mutations_after_lease
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        self.inner.create_dir_all(path).await
+    }
+
+    async fn create_symlink(
+        &self,
+        path: &RelPath,
+        target: &str,
+        expected_target: &ExpectedEntryState,
+    ) -> Result<FileEntry, StorageError> {
+        if self
+            .lease_injected
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.mutations_after_lease
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        self.inner
+            .create_symlink(path, target, expected_target)
+            .await
+    }
+
+    async fn move_entry_if_unchanged(
+        &self,
+        from: &RelPath,
+        to: &RelPath,
+        expected_source: &ExpectedEntryState,
+        expected_target: &ExpectedEntryState,
+    ) -> Result<FileEntry, StorageError> {
+        if self
+            .lease_injected
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.mutations_after_lease
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        self.inner
+            .move_entry_if_unchanged(from, to, expected_source, expected_target)
+            .await
+    }
+
+    async fn delete_entry_if_unchanged(
+        &self,
+        path: &RelPath,
+        expected: &ExpectedEntryState,
+    ) -> Result<(), StorageError> {
+        if self
+            .lease_injected
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.mutations_after_lease
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        self.inner.delete_entry_if_unchanged(path, expected).await
+    }
+
+    async fn cleanup_temp_files(&self, op_id_filter: Option<&str>) -> Result<usize, StorageError> {
+        if self
+            .lease_injected
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            self.mutations_after_lease
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        self.inner.cleanup_temp_files(op_id_filter).await
+    }
+
+    async fn compute_hash(
+        &self,
+        path: &RelPath,
+        alg: HashAlgorithm,
+    ) -> Result<ContentHash, StorageError> {
+        self.inner.compute_hash(path, alg).await
+    }
+
+    async fn compute_temp_hash(
+        &self,
+        op_id: &str,
+        path: &RelPath,
+        alg: HashAlgorithm,
+    ) -> Result<ContentHash, StorageError> {
+        self.inner.compute_temp_hash(op_id, path, alg).await
+    }
+}
+
+#[tokio::test]
+async fn regression_r2_no_cleanup_or_rollback_mutations_after_active_sqlite_lease_detected() {
+    let store = Arc::new(Mutex::new(StateStore::open_in_memory().unwrap()));
+    let job = create_mem_job(&store, "r2-lease-fence", JobConfig::default());
+    let inner = Arc::new(MemoryEndpoint::linux_ext4("right"));
+    inner
+        .seed_file(
+            &rp(".sumsync-versions/2025-12-06_13-00-00_run-1/op-1/doc.txt"),
+            b"snap-v1".as_slice(),
+            1_700_000_000_000,
+        )
+        .unwrap();
+    inner
+        .seed_file(&rp("doc.txt"), b"live-v2".as_slice(), 1_700_000_001_000)
+        .unwrap();
+
+    let ep = Arc::new(LeaseInjectOnReadEndpoint {
+        inner: Arc::clone(&inner),
+        store: Arc::clone(&store),
+        job_id: job.job_id.clone(),
+        lease_injected: std::sync::atomic::AtomicBool::new(false),
+        mutations_after_lease: std::sync::atomic::AtomicUsize::new(0),
+    });
+
+    let mut opts = RestoreVersionOptions::new(rp("doc.txt"));
+    opts.side = Some(Side::Right);
+    opts.overwrite = true;
+    let err = restore_endpoint_version(
+        Arc::clone(&store),
+        &job,
+        None,
+        Some(Arc::clone(&ep) as Arc<dyn StorageEndpoint>),
+        opts,
+    )
+    .await
+    .expect_err("competing SQLite lease must abort restore before commit");
+    assert!(
+        matches!(err, RunnerError::State(StateError::JobLocked { .. })),
+        "expected JobLocked, got {err:?}"
+    );
+    assert_eq!(
+        ep.mutations_after_lease
+            .load(std::sync::atomic::Ordering::Acquire),
+        0,
+        "must not invoke cleanup_temp_files or rollback mutations after active SQLite lease detected (I12)"
+    );
+    // Victim remains safely preserved in `.sumsync-versions` without mutating `doc.txt`!
+    assert!(inner.stat(&rp("doc.txt")).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn regression_r3_three_same_second_ops_in_same_run_with_one_untracked_fails_closed() {
+    let ws = TempWorkspace::new("r3-three-ops");
+    let store = ws.open_store();
+    let job = ws.create_local_job(&store, "R3-Job", JobConfig::default());
+
+    let ts = 1_765_026_123_000_i64; // 2025-12-06_13-02-03
+    // Seed a real tracked sync run with 2 tracked ops (op_index 0 and 1) PLUS a 3rd untracked
+    // op directory in the exact same run bucket!
+    let run_id = "run-r3";
+    {
+        let mut guard = store.lock().unwrap();
+        let lease = guard
+            .acquire_lease(&job.job_id, "r3-owner", 30_000, ts)
+            .unwrap();
+        guard
+            .start_sync_run(&lease, run_id, RunStatus::Running, ts)
+            .unwrap();
+        let mk_entry = |op_index: u64, op_id: &str| sumsync_state::NewJournalEntry {
+            op_id: op_id.to_owned(),
+            run_id: run_id.to_owned(),
+            op_index,
+            action_group_id: None,
+            resumed_from_op_id: None,
+            rel_path: rp("doc.txt"),
+            action: sumsync_model::Action::Delete {
+                side: Side::Right,
+                path: rp("doc.txt"),
+                kind: EntryKind::File,
+                expected_target: ExpectedEntryState::absent(),
+                pre_replace: false,
+                action_group_id: None,
+            },
+            status: sumsync_model::JournalStatus::Done,
+            source_pre_state: None,
+            target_pre_state: None,
+            expected_size: None,
+            expected_hash: None,
+            upload_session_url_enc: None,
+            session_expires_ms: None,
+            bytes_transferred: 0,
+            total_bytes: 0,
+            last_error: None,
+            updated_at_ms: ts,
+        };
+        guard
+            .insert_journal_entries(&lease, &[mk_entry(0, "op-0"), mk_entry(1, "op-1")])
+            .unwrap();
+        guard
+            .update_sync_run(
+                &lease,
+                run_id,
+                RunStatus::Completed,
+                sumsync_state::SyncRunCounters::default(),
+                Some(ts + 10),
+                None,
+            )
+            .unwrap();
+        guard.release_lease(&lease).unwrap();
+    }
+
+    let bucket = "2025-12-06_13-02-03_run-r3";
+    seed_local_version_file(
+        &ws.right,
+        ".sumsync-versions",
+        bucket,
+        "op-0",
+        "doc.txt",
+        b"v0",
+    );
+    seed_local_version_file(
+        &ws.right,
+        ".sumsync-versions",
+        bucket,
+        "op-1",
+        "doc.txt",
+        b"v1",
+    );
+    seed_local_version_file(
+        &ws.right,
+        ".sumsync-versions",
+        bucket,
+        "op-untracked",
+        "doc.txt",
+        b"v-unknown",
+    );
+
+    // Without `--run-id`/`--op-id`, the 3rd untracked op (`journal_op_index: None`) MUST force
+    // fail-closed `AmbiguousVersionSelection` rather than silently auto-selecting `op-1`!
+    let mut opts = RestoreVersionOptions::new(rp("doc.txt"));
+    opts.side = Some(Side::Right);
+    let err = restore_job_version(Arc::clone(&store), &job.name, opts)
+        .await
+        .expect_err("untracked 3rd same-run op must fail closed");
+    assert!(matches!(
+        err,
+        RunnerError::AmbiguousVersionSelection { matches: 3, .. }
+    ));
+}
+
+#[tokio::test]
+async fn regression_r4_endpoint_scan_fails_closed_on_version_root_scan_issues() {
+    // 1. NormalizationCollision inside `.sumsync-versions` -> StorageError::Permanent.
+    {
+        let store = Arc::new(Mutex::new(StateStore::open_in_memory().unwrap()));
+        let job = create_mem_job(&store, "r4-nfc", JobConfig::default());
+        let ep = Arc::new(MemoryEndpoint::linux_ext4("right"));
+        ep.seed_raw_dir(
+            &[".sumsync-versions", "2025-12-06_13-00-00_run-1", "op-1"],
+            1_700_000_000_000,
+        )
+        .unwrap();
+        let op_dir = rp(".sumsync-versions/2025-12-06_13-00-00_run-1/op-1");
+        ep.simulate_normalization_collision(Some(&op_dir), "Caf\u{00e9}.txt", "Cafe\u{0301}.txt")
+            .unwrap();
+
+        let err = list_endpoint_versions(
+            store.as_ref(),
+            &job,
+            None,
+            Some(ep.as_ref()),
+            &ListVersionsOptions::default(),
+        )
+        .await
+        .expect_err("NFC collision inside version root must fail closed");
+        assert!(matches!(
+            err,
+            RunnerError::Storage(StorageError::Permanent(_))
+        ));
+    }
+
+    // 2. PermissionDenied barrier inside `.sumsync-versions` -> StorageError::PermissionDenied.
+    {
+        let store = Arc::new(Mutex::new(StateStore::open_in_memory().unwrap()));
+        let job = create_mem_job(&store, "r4-perm", JobConfig::default());
+        let ep = Arc::new(MemoryEndpoint::linux_ext4("right"));
+        ep.seed_file(
+            &rp(".sumsync-versions/2025-12-06_13-00-00_run-1/op-1/doc.txt"),
+            b"ok".as_slice(),
+            1_700_000_000_000,
+        )
+        .unwrap();
+        ep.simulate_permission_denied_dir(rp(".sumsync-versions/2025-12-06_13-00-00_run-1"));
+
+        let err = list_endpoint_versions(
+            store.as_ref(),
+            &job,
+            None,
+            Some(ep.as_ref()),
+            &ListVersionsOptions::default(),
+        )
+        .await
+        .expect_err("PermissionDenied inside version root must fail closed");
+        assert!(matches!(
+            err,
+            RunnerError::Storage(StorageError::PermissionDenied(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn regression_r5_upfront_reserved_dest_validation_before_lock_and_nfd_version_folder() {
+    let ws = TempWorkspace::new("r5-upfront-nfd");
+    let store = ws.open_store();
+    // Configure custom version folder in decomposed NFD (`".Cafe\u{0301}"`); `ActiveVersioning`
+    // writes canonical NFC (`".Café"`).
+    let cfg = JobConfig {
+        versioning: VersioningPolicy::MoveToTrashFolder {
+            folder_name: ".Cafe\u{0301}".to_owned(),
+            retention_days: 30,
+        },
+        ..JobConfig::default()
+    };
+    let job = ws.create_local_job(&store, "R5-NFD-Job", cfg);
+
+    // 1. Default reserved destination (`.sumsync-versions/x.txt`) AND custom NFC-equivalent
+    //    reserved destination (`".Café/x.txt"`) MUST fail upfront BEFORE creating `locks/<job_id>.lock`!
+    for bad_to in [".sumsync-versions/evil.txt", ".Caf\u{00e9}/evil.txt"] {
+        let mut opts = RestoreVersionOptions::new(rp("doc.txt"));
+        opts.to = Some(rp(bad_to));
+        let err = restore_job_version(Arc::clone(&store), &job.name, opts)
+            .await
+            .expect_err("reserved destination must fail upfront");
+        assert!(matches!(err, RunnerError::InvalidFlags(_)));
+    }
+    let lock_path = ws
+        .db_path
+        .parent()
+        .unwrap()
+        .join("locks")
+        .join(format!("{}.lock", job.job_id));
+    assert!(
+        !lock_path.exists(),
+        "upfront reserved destination rejection must not create OS lock file"
+    );
+
+    // 2. Listing and restoring from the canonical NFC `.Café` folder works even when job config
+    //    stores NFD `.Cafe\u{0301}`!
+    seed_local_version_file(
+        &ws.right,
+        ".Caf\u{00e9}",
+        "2025-12-06_13-00-00_run-nfd",
+        "op-1",
+        "doc.txt",
+        b"nfd-folder-ok",
+    );
+    let listed = {
+        let guard = store.lock().unwrap();
+        list_job_versions(&guard, &job.name, &ListVersionsOptions::default()).unwrap()
+    };
+    assert_eq!(listed.version_folder, ".Caf\u{00e9}");
+    assert_eq!(listed.snapshots.len(), 1);
+
+    let mut ok_opts = RestoreVersionOptions::new(rp("doc.txt"));
+    ok_opts.side = Some(Side::Right);
+    let ok = restore_job_version(Arc::clone(&store), &job.name, ok_opts)
+        .await
+        .unwrap();
+    assert_eq!(ok.version_folder, ".Caf\u{00e9}");
+    assert_eq!(
+        fs::read(ws.right.join("doc.txt")).unwrap(),
+        b"nfd-folder-ok"
+    );
 }
 
 // -----------------------------------------------------------------------------

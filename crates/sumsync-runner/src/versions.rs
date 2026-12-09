@@ -13,12 +13,14 @@ use serde::{Deserialize, Serialize};
 use sumsync_model::policy::{DEFAULT_VERSIONS_FOLDER, SYSTEM_TEMP_PREFIXES};
 use sumsync_model::{
     ContentHash, EndpointCapabilities, EntryKind, ExpectedEntryState, FileEntry, HashAlgorithm,
-    RelPath, Side, SymlinkPolicy, VerifyPolicy,
+    RelPath, ScanIssue, Side, SymlinkPolicy, VerifyPolicy, VersioningPolicy,
 };
 use sumsync_state::{JobRecord, StateError, StateStore};
 use sumsync_storage::{
-    BoxAsyncRead, CheckpointCallback, PreCommitHook, ScanResult, StorageEndpoint, StorageError,
+    BoxAsyncRead, CheckpointCallback, ContentHasher, PreCommitHook, ScanResult, StorageEndpoint,
+    StorageError,
 };
+use tokio::io::AsyncReadExt;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 use uuid::Uuid;
@@ -120,7 +122,8 @@ impl RestoreVersionOptions {
         }
     }
 
-    /// Validates `--run-id` / `--op-id` segment syntax upfront before acquiring locks or touching disk.
+    /// Validates `--run-id`, `--op-id`, and default reserved destination paths upfront before
+    /// acquiring locks or touching disk.
     pub fn validate(&self) -> Result<(), RunnerError> {
         if let Some(ref run_id) = self.run_id {
             validate_single_segment("--run-id", run_id)?;
@@ -128,6 +131,7 @@ impl RestoreVersionOptions {
         if let Some(ref op_id) = self.op_id {
             validate_single_segment("--op-id", op_id)?;
         }
+        ensure_destination_not_reserved_basic(self.destination_path(), DEFAULT_VERSIONS_FOLDER)?;
         Ok(())
     }
 
@@ -200,8 +204,7 @@ pub fn list_job_versions(
     options: &ListVersionsOptions,
 ) -> Result<VersionListOutcome, RunnerError> {
     let job = resolve_job(store, name_or_id)?;
-    let version_folder = resolve_version_folder_name(&job.config.versioning).to_owned();
-    validate_single_segment("version_folder", &version_folder)?;
+    let version_folder = resolve_nfc_version_folder(&job.config.versioning)?;
 
     let left_cfg = EndpointConfig::from_json(&job.left_endpoint_json)?;
     let right_cfg = EndpointConfig::from_json(&job.right_endpoint_json)?;
@@ -250,8 +253,7 @@ pub async fn list_endpoint_versions(
     right: Option<&dyn StorageEndpoint>,
     options: &ListVersionsOptions,
 ) -> Result<VersionListOutcome, RunnerError> {
-    let version_folder = resolve_version_folder_name(&job.config.versioning).to_owned();
-    validate_single_segment("version_folder", &version_folder)?;
+    let version_folder = resolve_nfc_version_folder(&job.config.versioning)?;
 
     let path_mode = options
         .path
@@ -311,6 +313,8 @@ pub async fn restore_job_version(
         let guard = store.lock().unwrap_or_else(PoisonError::into_inner);
         resolve_job(&guard, name_or_id)?
     };
+    let resolved_version_folder = resolve_nfc_version_folder(&resolved.config.versioning)?;
+    ensure_destination_not_reserved_basic(options.destination_path(), &resolved_version_folder)?;
 
     // Layer 1: acquire the job's kernel-enforced OS exclusive lock BEFORE scanning or modifying
     // endpoints. Dropped cleanly on return/error without unlinking the lock file while the job exists.
@@ -334,8 +338,7 @@ pub async fn restore_job_version(
         job
     };
 
-    let version_folder = resolve_version_folder_name(&job.config.versioning).to_owned();
-    validate_single_segment("version_folder", &version_folder)?;
+    let version_folder = resolve_nfc_version_folder(&job.config.versioning)?;
     ensure_destination_not_reserved_basic(options.destination_path(), &version_folder)?;
 
     let left_cfg = EndpointConfig::from_json(&job.left_endpoint_json)?;
@@ -439,13 +442,12 @@ pub async fn restore_endpoint_version(
         return Err(RunnerError::Cancelled);
     }
 
+    let version_folder = resolve_nfc_version_folder(&job.config.versioning)?;
+    ensure_destination_not_reserved_basic(options.destination_path(), &version_folder)?;
+
     let os_lock = acquire_os_lock(&store, options.locks_dir_override.as_deref(), &job.job_id)?;
 
     verify_no_active_lease(&store, &job.job_id)?;
-
-    let version_folder = resolve_version_folder_name(&job.config.versioning).to_owned();
-    validate_single_segment("version_folder", &version_folder)?;
-    ensure_destination_not_reserved_basic(options.destination_path(), &version_folder)?;
 
     let mut raw_matches = Vec::new();
     for side in sides_to_scan(options.side) {
@@ -639,8 +641,9 @@ async fn execute_atomic_restore(
     let hash_alg = caps.preferred_hash.unwrap_or(HashAlgorithm::Blake3);
     let stream_state = StreamHashState::new(Some(hash_alg));
     let lease_err_cell: Arc<Mutex<Option<StateError>>> = Arc::new(Mutex::new(None));
+    let source_hash_cell: Arc<Mutex<Option<ContentHash>>> = Arc::new(Mutex::new(None));
 
-    let write_res: Result<sumsync_storage::WriteReceipt, RunnerError> = async {
+    let write_res: Result<(u64, Option<ContentHash>), RunnerError> = async {
         verify_no_active_lease(store, &job.job_id)?;
         if options.cancel.is_cancelled() {
             return Err(RunnerError::Cancelled);
@@ -666,6 +669,7 @@ async fn execute_atomic_restore(
             let store_c = Arc::clone(store);
             let job_id_c = job.job_id.clone();
             let lease_err_c = Arc::clone(&lease_err_cell);
+            let hash_out = Arc::clone(&source_hash_cell);
 
             PreCommitHook::new(move || async move {
                 if let Err(state_err) = check_no_active_lease_state(&store_c, &job_id_c) {
@@ -714,7 +718,12 @@ async fn execute_atomic_restore(
                     });
                 }
 
-                Ok(st.finalize_hash())
+                let computed = st.finalize_hash();
+                hash_out
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone_from(&computed);
+                Ok(computed)
             })
         };
 
@@ -734,6 +743,14 @@ async fn execute_atomic_restore(
             .await?;
 
         if receipt.bytes_written != snap_entry.size {
+            cleanup_unverified_restored_target(
+                store,
+                &job.job_id,
+                endpoint.as_ref(),
+                &dest_path,
+                &receipt.entry,
+            )
+            .await;
             return Err(RunnerError::Storage(StorageError::VerificationMismatch {
                 path: dest_path.clone(),
                 expected: format!("{} bytes", snap_entry.size),
@@ -741,12 +758,104 @@ async fn execute_atomic_restore(
             }));
         }
 
-        Ok(receipt)
+        let source_hash = source_hash_cell
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(src_h) = source_hash else {
+            cleanup_unverified_restored_target(
+                store,
+                &job.job_id,
+                endpoint.as_ref(),
+                &dest_path,
+                &receipt.entry,
+            )
+            .await;
+            return Err(RunnerError::Storage(StorageError::VerificationMismatch {
+                path: dest_path.clone(),
+                expected: "source pre-commit hash".to_owned(),
+                actual: "missing (before_commit did not run)".to_owned(),
+            }));
+        };
+
+        let mut target_verified_hash = receipt.verified_hash;
+        let already_matched_alg = target_verified_hash
+            .as_ref()
+            .is_some_and(|tgt_h| tgt_h.alg == src_h.alg);
+        if !already_matched_alg {
+            let readback_res = if caps.supported_hashes.contains(&src_h.alg) {
+                match endpoint.compute_hash(&dest_path, src_h.alg).await {
+                    Ok(h) => Ok(h),
+                    Err(StorageError::Unsupported { .. }) => {
+                        read_back_hash(endpoint.as_ref(), &dest_path, src_h.alg, &options.cancel)
+                            .await
+                    }
+                    Err(err) => Err(RunnerError::Storage(err)),
+                }
+            } else {
+                read_back_hash(endpoint.as_ref(), &dest_path, src_h.alg, &options.cancel).await
+            };
+            match readback_res {
+                Ok(h) => {
+                    target_verified_hash = Some(h);
+                }
+                Err(err) => {
+                    cleanup_unverified_restored_target(
+                        store,
+                        &job.job_id,
+                        endpoint.as_ref(),
+                        &dest_path,
+                        &receipt.entry,
+                    )
+                    .await;
+                    if options.cancel.is_cancelled() {
+                        return Err(RunnerError::Cancelled);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        if target_verified_hash.as_ref() != Some(&src_h) {
+            cleanup_unverified_restored_target(
+                store,
+                &job.job_id,
+                endpoint.as_ref(),
+                &dest_path,
+                &receipt.entry,
+            )
+            .await;
+            let actual_desc = target_verified_hash.as_ref().map_or_else(
+                || "missing".to_owned(),
+                |tgt_h| {
+                    if tgt_h.alg == src_h.alg {
+                        tgt_h.value.clone()
+                    } else {
+                        format!("{:?}:{}", tgt_h.alg, tgt_h.value)
+                    }
+                },
+            );
+            let expected_desc = if target_verified_hash
+                .as_ref()
+                .is_some_and(|tgt_h| tgt_h.alg != src_h.alg)
+            {
+                format!("{:?}:{}", src_h.alg, src_h.value)
+            } else {
+                src_h.value.clone()
+            };
+            return Err(RunnerError::Storage(StorageError::VerificationMismatch {
+                path: dest_path.clone(),
+                expected: expected_desc,
+                actual: actual_desc,
+            }));
+        }
+
+        Ok((receipt.bytes_written, target_verified_hash))
     }
     .await;
 
     match write_res {
-        Ok(receipt) => {
+        Ok((bytes_written, verified_hash)) => {
             let (overwritten, preserved_existing_path) = match preserved_victim {
                 Some((vpath, _)) => (true, Some(vpath)),
                 None => (false, None),
@@ -758,34 +867,39 @@ async fn execute_atomic_restore(
                 side: target_side,
                 snapshot,
                 restored_to: dest_path,
-                bytes_written: receipt.bytes_written,
-                verified_hash: receipt.verified_hash,
+                bytes_written,
+                verified_hash,
                 overwritten,
                 preserved_existing_path,
                 original_snapshot_intact: true,
             })
         }
         Err(err) => {
-            let _ = endpoint.cleanup_temp_files(Some(&restore_op_id)).await;
-
-            if let Some((vpath, _)) = preserved_victim {
-                rollback_preserved_victim(
-                    store,
-                    &job.job_id,
-                    endpoint.as_ref(),
-                    &caps,
-                    version_folder,
-                    &vpath,
-                    &dest_path,
-                )
-                .await;
-            }
-
-            if let Some(state_err) = lease_err_cell
+            let detected_lease_err = lease_err_cell
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .take()
-            {
+                .take();
+
+            // Never mutate the endpoint (temp cleanup or victim rollback) when an active SQLite
+            // job lease is held (Invariant I12).
+            if detected_lease_err.is_none() && verify_no_active_lease(store, &job.job_id).is_ok() {
+                let _ = endpoint.cleanup_temp_files(Some(&restore_op_id)).await;
+
+                if let Some((vpath, _)) = preserved_victim {
+                    rollback_preserved_victim(
+                        store,
+                        &job.job_id,
+                        endpoint.as_ref(),
+                        &caps,
+                        version_folder,
+                        &vpath,
+                        &dest_path,
+                    )
+                    .await;
+                }
+            }
+
+            if let Some(state_err) = detected_lease_err {
                 return Err(RunnerError::from_state(state_err));
             }
             if options.cancel.is_cancelled() {
@@ -794,6 +908,67 @@ async fn execute_atomic_restore(
             Err(err)
         }
     }
+}
+
+async fn cleanup_unverified_restored_target(
+    store: &Arc<Mutex<StateStore>>,
+    job_id: &str,
+    endpoint: &dyn StorageEndpoint,
+    dest_path: &RelPath,
+    written_entry: &FileEntry,
+) {
+    if verify_no_active_lease(store, job_id).is_err() {
+        debug!(
+            path = %dest_path,
+            "skipping unverified restored target cleanup because an active SQLite lease is held"
+        );
+        return;
+    }
+    let expected_written = ExpectedEntryState::from_entry(written_entry);
+    if let Err(err) = endpoint
+        .delete_entry_if_unchanged(dest_path, &expected_written)
+        .await
+    {
+        debug!(
+            path = %dest_path,
+            error = %err,
+            "best-effort cleanup of unverified restored target skipped"
+        );
+    }
+}
+
+async fn read_back_hash(
+    endpoint: &dyn StorageEndpoint,
+    path: &RelPath,
+    alg: HashAlgorithm,
+    cancel: &CancellationToken,
+) -> Result<ContentHash, RunnerError> {
+    if cancel.is_cancelled() {
+        return Err(RunnerError::Cancelled);
+    }
+    let mut stream = endpoint.read_stream(path, 0).await?;
+    let mut hasher = ContentHasher::new(alg);
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        if cancel.is_cancelled() {
+            return Err(RunnerError::Cancelled);
+        }
+        let read_res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(RunnerError::Cancelled),
+            res = stream.read(&mut buf) => res,
+        };
+        let n = read_res.map_err(|err| {
+            RunnerError::Storage(StorageError::Transient(format!(
+                "failed reading back restored target '{path}' for verification: {err}"
+            )))
+        })?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize())
 }
 
 async fn rollback_preserved_victim(
@@ -821,6 +996,9 @@ async fn rollback_preserved_victim(
     if !caps.supports_atomic_rename {
         if let Ok(Some(partial)) = endpoint.stat(dest_path).await {
             if partial.kind == EntryKind::File {
+                if verify_no_active_lease(store, job_id).is_err() {
+                    return;
+                }
                 let expected_partial = ExpectedEntryState::from_entry(&partial);
                 let _ = endpoint
                     .delete_entry_if_unchanged(dest_path, &expected_partial)
@@ -831,6 +1009,14 @@ async fn rollback_preserved_victim(
 
     match endpoint.stat(vpath).await {
         Ok(Some(victim_entry)) => {
+            if verify_no_active_lease(store, job_id).is_err() {
+                debug!(
+                    from = %vpath,
+                    to = %dest_path,
+                    "aborting restore victim rollback before move because an active SQLite lease appeared"
+                );
+                return;
+            }
             let expected_src = ExpectedEntryState::from_entry(&victim_entry);
             match endpoint
                 .move_entry_if_unchanged(
@@ -854,6 +1040,9 @@ async fn rollback_preserved_victim(
                             break;
                         };
                         if dir_entry.kind != EntryKind::Directory {
+                            break;
+                        }
+                        if verify_no_active_lease(store, job_id).is_err() {
                             break;
                         }
                         let expected_dir = ExpectedEntryState::from_entry(&dir_entry);
@@ -971,8 +1160,14 @@ fn select_snapshot_to_restore(
             let top = tied_in_top_sec[0];
             let second = tied_in_top_sec[1];
 
-            let same_run_missing_op_order = top.snapshot.run_id == second.snapshot.run_id
-                && (top.journal_op_index.is_none() || second.journal_op_index.is_none());
+            let top_run_candidates: Vec<&&OrderedSnapshot> = tied_in_top_sec
+                .iter()
+                .filter(|s| s.snapshot.run_id == top.snapshot.run_id)
+                .collect();
+            let same_run_missing_op_order = top_run_candidates.len() > 1
+                && top_run_candidates
+                    .iter()
+                    .any(|s| s.journal_op_index.is_none());
 
             let strictly_newer = all_tracked_runs
                 && !same_run_missing_op_order
@@ -1114,7 +1309,38 @@ fn scan_local_version_root(
         }
     };
 
-    let version_root = canonical_root.join(version_folder);
+    // Locate `version_folder` (already canonical NFC) inside `canonical_root` with NFC
+    // normalization matching and fail-closed NFC collision detection.
+    let root_entries = fs::read_dir(&canonical_root).map_err(|source| RunnerError::Io {
+        path: canonical_root.clone(),
+        source,
+    })?;
+    let mut matched_version_roots: Vec<PathBuf> = Vec::new();
+    for item in root_entries {
+        let entry = item.map_err(|source| RunnerError::Io {
+            path: canonical_root.clone(),
+            source,
+        })?;
+        let raw_name = entry.file_name();
+        let Some(name_str) = raw_name.to_str() else {
+            continue;
+        };
+        let Ok(seg_rel) = RelPath::from_segments([name_str]) else {
+            continue;
+        };
+        if seg_rel.as_str() == version_folder {
+            matched_version_roots.push(entry.path());
+        }
+    }
+    if matched_version_roots.len() > 1 {
+        return Err(RunnerError::Storage(StorageError::Permanent(format!(
+            "NFC normalization collision for version root '{version_folder}' inside '{}'",
+            canonical_root.display()
+        ))));
+    }
+    let Some(version_root) = matched_version_roots.into_iter().next() else {
+        return Ok(Vec::new());
+    };
     let root_meta = match fs::symlink_metadata(&version_root) {
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1398,6 +1624,7 @@ fn walk_local_op_dir(
     Ok(child_count)
 }
 
+#[allow(clippy::too_many_lines)]
 async fn scan_endpoint_version_root(
     endpoint: &dyn StorageEndpoint,
     version_folder: &str,
@@ -1415,6 +1642,33 @@ async fn scan_endpoint_version_root(
 
     let version_prefix = RelPath::from_segments([version_folder])?;
 
+    // Fail closed on scan issues (NFC normalization collisions or permission barriers) at or
+    // beneath `version_prefix` so hidden or colliding snapshots can never be silently omitted.
+    for issue in &snapshot.issues {
+        match issue {
+            ScanIssue::NormalizationCollision {
+                normalized_path,
+                raw_names,
+            } if normalized_path == &version_prefix
+                || normalized_path.is_descendant_of(&version_prefix) =>
+            {
+                return Err(RunnerError::Storage(StorageError::Permanent(format!(
+                    "NFC normalization collision inside version snapshot root at '{normalized_path}': {raw_names:?}"
+                ))));
+            }
+            ScanIssue::PermissionDenied { path, message, .. }
+                if path == &version_prefix || path.is_descendant_of(&version_prefix) =>
+            {
+                return Err(RunnerError::Storage(StorageError::PermissionDenied(
+                    format!(
+                        "permission denied while scanning version snapshot root at '{path}': {message}"
+                    ),
+                )));
+            }
+            _ => {}
+        }
+    }
+
     // Check if the version root itself is a symlink on the endpoint.
     if let Some(root_entry) = snapshot.entries.get(&version_prefix) {
         if root_entry.kind == EntryKind::Symlink {
@@ -1424,9 +1678,24 @@ async fn scan_endpoint_version_root(
         }
     }
 
+    let symlink_paths: HashSet<&RelPath> = snapshot
+        .entries
+        .iter()
+        .filter(|(p, e)| {
+            e.kind == EntryKind::Symlink
+                && (*p == &version_prefix || p.is_descendant_of(&version_prefix))
+        })
+        .map(|(p, _)| p)
+        .collect();
+
     let mut non_empty_dirs: HashSet<RelPath> = HashSet::new();
     for path in snapshot.entries.keys() {
-        if path.is_descendant_of(&version_prefix) {
+        if path.is_descendant_of(&version_prefix)
+            && !path
+                .ancestors()
+                .iter()
+                .any(|anc| symlink_paths.contains(anc))
+        {
             if let Some(parent) = path.parent() {
                 non_empty_dirs.insert(parent);
             }
@@ -1438,6 +1707,14 @@ async fn scan_endpoint_version_root(
         let Some(under_versions) = full_path.strip_prefix(&version_prefix) else {
             continue;
         };
+        // Never traverse entries beneath a symlink ancestor inside `version_prefix`.
+        if full_path
+            .ancestors()
+            .iter()
+            .any(|anc| symlink_paths.contains(anc))
+        {
+            continue;
+        }
         let mut segs = under_versions.segments();
         let Some(run_bucket) = segs.next() else {
             continue;
@@ -1675,6 +1952,12 @@ async fn check_endpoint_destination_containment(
     }
 
     Ok(())
+}
+
+fn resolve_nfc_version_folder(policy: &VersioningPolicy) -> Result<String, RunnerError> {
+    let raw = resolve_version_folder_name(policy);
+    validate_single_segment("version_folder", raw)?;
+    Ok(RelPath::from_segments([raw])?.as_str().to_owned())
 }
 
 fn validate_single_segment(label: &str, value: &str) -> Result<(), RunnerError> {
