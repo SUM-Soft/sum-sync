@@ -848,28 +848,28 @@ async fn overwrite_rollback_on_write_error_real_local_and_memory_endpoints() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn symlink_containment_and_case_aliasing_guards() {
-    let ws = TempWorkspace::new("containment");
-    let store = ws.open_store();
-    let job = ws.create_local_job(&store, "Contain-Job", JobConfig::default());
-
-    let external_dir = ws.root.join("external_secrets");
-    fs::create_dir_all(&external_dir).unwrap();
-    let external_secret = external_dir.join("secret.txt");
-    fs::write(&external_secret, b"top-secret-outside").unwrap();
-
-    // 1. Real valid snapshot on Left so we can test destination symlink escapes and case aliasing.
-    seed_local_version_file(
-        &ws.left,
-        ".sumsync-versions",
-        "2025-12-06_13-00-00_run-ok",
-        "op-ok",
-        "good.txt",
-        b"restorable-payload",
-    );
-
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
+
+        let ws = TempWorkspace::new("containment");
+        let store = ws.open_store();
+        let job = ws.create_local_job(&store, "Contain-Job", JobConfig::default());
+
+        let external_dir = ws.root.join("external_secrets");
+        fs::create_dir_all(&external_dir).unwrap();
+        let external_secret = external_dir.join("secret.txt");
+        fs::write(&external_secret, b"top-secret-outside").unwrap();
+
+        // 1. Real valid snapshot on Left so we can test destination symlink escapes and case aliasing.
+        seed_local_version_file(
+            &ws.left,
+            ".sumsync-versions",
+            "2025-12-06_13-00-00_run-ok",
+            "op-ok",
+            "good.txt",
+            b"restorable-payload",
+        );
 
         // 1a. Symlinked `.sumsync-versions` root on Right -> MUST fail closed with PermissionDenied!
         let right_versions_link = ws.right.join(".sumsync-versions");
