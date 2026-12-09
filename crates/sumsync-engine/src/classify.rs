@@ -567,6 +567,29 @@ fn classify_mirror(state: &mut PlannerState<'_>, path: &RelPath) {
 
     let mut rec = PathRecord::new(path.clone(), DecisionReason::UnchangedBothSides);
 
+    // Mirror mode is strictly unidirectional (`Left -> Right`). During conflict resolution,
+    // any non-`PreferLeft` strategy (`right`, `keep-both`, `newer`) MUST preserve `Mirror`
+    // `DeleteModifySubtree` conflicts untouched rather than silently deleting on Right or
+    // mutating Left, and preserve nested directories under an unresolved `DeleteModifySubtree`
+    // ancestor without synthesizing phantom conflicts.
+    if state.is_resolution_mode()
+        && state.effective_conflict_policy(path) != ConflictPolicy::PreferLeft
+    {
+        if let Some(detected) = state.detected_conflict(path).cloned() {
+            mark_for_review(&mut rec, detected);
+            state.insert_record(rec);
+            return;
+        }
+        if state
+            .selected_ancestor_delete_modify_subtree_state(path)
+            .is_some_and(|(_, anc_resolved)| !anc_resolved)
+        {
+            rec.reason = DecisionReason::PreservedNonEmptyAncestor;
+            state.insert_record(rec);
+            return;
+        }
+    }
+
     match (left_entry, right_entry) {
         (None, None) => {
             if base_entry.is_some() {

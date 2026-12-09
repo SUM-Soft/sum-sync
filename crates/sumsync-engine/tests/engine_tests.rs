@@ -6883,4 +6883,93 @@ fn regression_r1_conflict_resolution_modify_delete_dir_and_nested_dms_fallback()
             .conflict
             .is_none()
     );
+
+    // 3. `Mirror` mode `DeleteModifySubtree` (Left File `mproj`, Right Dir `mproj` containing
+    //    excluded `mproj/secret.log`, normal `mproj/a.txt`, and empty subdir `mproj/empty_sub`):
+    //    Resolving root OR child under `PreferRight`, `KeepBothRename`, or `PreferNewerMtime`
+    //    MUST emit 0 actions (never deleting `mproj/a.txt` or `mproj/empty_sub` on Right, and
+    //    never emitting a phantom conflict on `mproj/empty_sub`), while `PreferLeft` on standalone
+    //    `mproj/a.txt` deletes ONLY `mproj/a.txt` on Right!
+    let mirror_cfg = JobConfig {
+        mode: SyncMode::Mirror,
+        filters: FilterRules {
+            exclude_globs: vec!["**/*.log".to_owned()],
+            ..FilterRules::default()
+        },
+        ..JobConfig::default()
+    };
+    let mirror_left = snap(vec![file_entry("mproj", 8, 2000, Some("Lm"), Some(b3(55)))]);
+    let mirror_right = snap(vec![
+        dir_entry("mproj", 1000, Some("Rm")),
+        dir_entry("mproj/empty_sub", 1000, Some("Re")),
+        file_entry("mproj/a.txt", 12, 1000, Some("Ra"), Some(b3(56))),
+        file_entry("mproj/secret.log", 20, 1000, Some("Rs"), Some(b3(57))),
+    ]);
+
+    for policy in [
+        ConflictPolicy::PreferRight,
+        ConflictPolicy::KeepBothRename,
+        ConflictPolicy::PreferNewerMtime,
+    ] {
+        for selection in [Some(&["mproj"][..]), Some(&["mproj/a.txt"][..]), None] {
+            let res = run_resolve(
+                &mirror_left,
+                &mirror_right,
+                &BaselineMap::new(),
+                &linux,
+                &linux,
+                &mirror_cfg,
+                selection,
+                policy,
+                false,
+            );
+            assert_empty(&res.actions);
+            let paths: Vec<&str> = res.conflicts.iter().map(|c| c.path.as_str()).collect();
+            assert_eq!(paths, vec!["mproj", "mproj/a.txt"]);
+            assert!(
+                !paths.contains(&"mproj/empty_sub"),
+                "must not synthesize phantom conflict on Mirror empty subdir"
+            );
+        }
+    }
+
+    // `PreferLeft` on root `mproj` still respects the excluded-file ReplaceSubtree veto (0 actions).
+    let res_m_root_left = run_resolve(
+        &mirror_left,
+        &mirror_right,
+        &BaselineMap::new(),
+        &linux,
+        &linux,
+        &mirror_cfg,
+        Some(&["mproj"]),
+        ConflictPolicy::PreferLeft,
+        false,
+    );
+    assert_empty(&res_m_root_left.actions);
+    assert_eq!(res_m_root_left.conflicts.len(), 2);
+
+    // `PreferLeft` on standalone child `mproj/a.txt` deletes ONLY `mproj/a.txt` on Right.
+    let res_m_child_left = run_resolve(
+        &mirror_left,
+        &mirror_right,
+        &BaselineMap::new(),
+        &linux,
+        &linux,
+        &mirror_cfg,
+        Some(&["mproj/a.txt"]),
+        ConflictPolicy::PreferLeft,
+        false,
+    );
+    assert_eq!(res_m_child_left.actions.len(), 1);
+    assert!(matches!(
+        &res_m_child_left.actions[0],
+        Action::Delete { side: Side::Right, path, kind: EntryKind::File, .. }
+            if path.as_str() == "mproj/a.txt"
+    ));
+    let left_child_remaining: Vec<&str> = res_m_child_left
+        .conflicts
+        .iter()
+        .map(|c| c.path.as_str())
+        .collect();
+    assert_eq!(left_child_remaining, vec!["mproj"]);
 }

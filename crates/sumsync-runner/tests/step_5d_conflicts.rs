@@ -1260,6 +1260,100 @@ async fn regression_r1_modify_delete_dir_deletion_and_nested_dms_no_phantom_conf
     assert!(!listed_paths.contains(&"proj/sub"));
 }
 
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn regression_r2_mirror_delete_modify_subtree_preserves_right_under_non_left_choices() {
+    let ws = TempWorkspace::new("r2-mirror-dms");
+    let store = ws.open_store();
+    let mirror_cfg = JobConfig {
+        mode: SyncMode::Mirror,
+        filters: sumsync_model::FilterRules {
+            exclude_globs: vec!["**/*.log".to_owned()],
+            ..sumsync_model::FilterRules::default()
+        },
+        ..JobConfig::default()
+    };
+    let job = ws.create_local_job(&store, "mirror-dms-job", mirror_cfg);
+
+    // Left has File `mproj`; Right has Dir `mproj` containing excluded `secret.log`,
+    // normal `a.txt`, and an empty subdirectory `empty_sub/`.
+    write_file(&ws.left, "mproj", b"left-file");
+    write_file(&ws.right, "mproj/a.txt", b"right-file-a");
+    write_file(&ws.right, "mproj/secret.log", b"excluded-secret");
+    fs::create_dir_all(ws.right.join("mproj/empty_sub")).unwrap();
+
+    // Resolving root or child with `right`, `keep-both`, or `newer` MUST NOT delete
+    // `mproj/a.txt` or `mproj/empty_sub`, MUST NOT mutate Left, and MUST NOT create a phantom
+    // conflict on `mproj/empty_sub`!
+    for choice in [
+        ConflictChoice::Right,
+        ConflictChoice::KeepBoth,
+        ConflictChoice::Newer,
+    ] {
+        for selection in [
+            ConflictSelection::Path(rp("mproj/a.txt")),
+            ConflictSelection::Path(rp("mproj")),
+            ConflictSelection::All,
+        ] {
+            let out = resolve_job_conflicts(
+                Arc::clone(&store),
+                "mirror-dms-job",
+                ResolveConflictsOptions::new(selection, choice),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out.run.status, RunStatus::Completed);
+            assert_eq!(out.actions_executed, 0);
+            assert_empty(&out.resolved_paths);
+            assert_eq!(
+                fs::read(ws.right.join("mproj/a.txt")).unwrap(),
+                b"right-file-a"
+            );
+            assert!(ws.right.join("mproj/empty_sub").is_dir());
+            assert_eq!(fs::read(ws.left.join("mproj")).unwrap(), b"left-file");
+
+            let rem_paths: Vec<&str> = out
+                .remaining_conflicts
+                .iter()
+                .map(|c| c.path.as_str())
+                .collect();
+            assert_eq!(rem_paths, vec!["mproj", "mproj/a.txt"]);
+
+            let listed = {
+                let guard = store.lock().unwrap();
+                list_job_conflicts(&guard, &job.job_id, None).unwrap()
+            };
+            let listed_paths: Vec<&str> =
+                listed.conflicts.iter().map(|c| c.path.as_str()).collect();
+            assert_eq!(listed_paths, vec!["mproj", "mproj/a.txt"]);
+        }
+    }
+
+    // Resolving standalone child `mproj/a.txt --choose left` deletes ONLY `mproj/a.txt` on Right
+    // (with versioning) while leaving `mproj`, `secret.log`, and `empty_sub/` intact.
+    let out_left_child = resolve_job_conflicts(
+        Arc::clone(&store),
+        "mirror-dms-job",
+        ResolveConflictsOptions::new(
+            ConflictSelection::Path(rp("mproj/a.txt")),
+            ConflictChoice::Left,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_left_child.run.status, RunStatus::Completed);
+    assert_eq!(out_left_child.resolved_paths, vec![rp("mproj/a.txt")]);
+    assert!(!ws.right.join("mproj/a.txt").exists());
+    assert!(ws.right.join("mproj/secret.log").exists());
+    assert!(ws.right.join("mproj/empty_sub").is_dir());
+    let right_files = collect_all_files(&ws.right);
+    assert!(
+        right_files
+            .iter()
+            .any(|p| p.starts_with(".sumsync-versions/") && p.ends_with("/mproj/a.txt"))
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Deterministic `proptest` verifying Invariants I1 & I2 across targeted/bulk resolution
 // ---------------------------------------------------------------------------
