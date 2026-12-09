@@ -642,6 +642,8 @@ async fn execute_atomic_restore(
     let stream_state = StreamHashState::new(Some(hash_alg));
     let lease_err_cell: Arc<Mutex<Option<StateError>>> = Arc::new(Mutex::new(None));
     let source_hash_cell: Arc<Mutex<Option<ContentHash>>> = Arc::new(Mutex::new(None));
+    let mut write_stream_started = false;
+    let mut write_stream_committed = false;
 
     let write_res: Result<(u64, Option<ContentHash>), RunnerError> = async {
         verify_no_active_lease(store, &job.job_id)?;
@@ -650,6 +652,14 @@ async fn execute_atomic_restore(
         }
 
         let raw_stream = endpoint.read_stream(&snapshot_storage_path, 0).await?;
+        // Re-verify active SQLite lease and cancellation after opening source stream and strictly
+        // BEFORE invoking `write_stream` so no temp file or non-atomic write occurs after lease
+        // contention (Invariant I12).
+        verify_no_active_lease(store, &job.job_id)?;
+        if options.cancel.is_cancelled() {
+            return Err(RunnerError::Cancelled);
+        }
+
         let wrapped_stream: BoxAsyncRead = Box::pin(HashingProgressStream::new(
             raw_stream,
             Arc::clone(&stream_state),
@@ -727,6 +737,7 @@ async fn execute_atomic_restore(
             })
         };
 
+        write_stream_started = true;
         let receipt = endpoint
             .write_stream(
                 &restore_op_id,
@@ -741,6 +752,7 @@ async fn execute_atomic_restore(
                 before_commit,
             )
             .await?;
+        write_stream_committed = true;
 
         if receipt.bytes_written != snap_entry.size {
             cleanup_unverified_restored_target(
@@ -883,14 +895,27 @@ async fn execute_atomic_restore(
             // Never mutate the endpoint (temp cleanup or victim rollback) when an active SQLite
             // job lease is held (Invariant I12).
             if detected_lease_err.is_none() && verify_no_active_lease(store, &job.job_id).is_ok() {
-                let _ = endpoint.cleanup_temp_files(Some(&restore_op_id)).await;
+                if write_stream_started {
+                    let _ = endpoint.cleanup_temp_files(Some(&restore_op_id)).await;
+                }
+
+                // Only remove a non-atomic partial file at `dest_path` when `write_stream`
+                // actually started, did NOT commit, and did NOT fail with `PreconditionFailed`
+                // (so a concurrently created file at `dest_path` is never silently deleted, I2).
+                let allow_non_atomic_partial_cleanup = !caps.supports_atomic_rename
+                    && write_stream_started
+                    && !write_stream_committed
+                    && !matches!(
+                        err,
+                        RunnerError::Storage(StorageError::PreconditionFailed { .. })
+                    );
 
                 if let Some((vpath, _)) = preserved_victim {
                     rollback_preserved_victim(
                         store,
                         &job.job_id,
                         endpoint.as_ref(),
-                        &caps,
+                        allow_non_atomic_partial_cleanup,
                         version_folder,
                         &vpath,
                         &dest_path,
@@ -975,7 +1000,7 @@ async fn rollback_preserved_victim(
     store: &Arc<Mutex<StateStore>>,
     job_id: &str,
     endpoint: &dyn StorageEndpoint,
-    caps: &EndpointCapabilities,
+    allow_non_atomic_partial_cleanup: bool,
     version_folder: &str,
     vpath: &RelPath,
     dest_path: &RelPath,
@@ -989,11 +1014,11 @@ async fn rollback_preserved_victim(
         return;
     }
 
-    // On non-atomic endpoints, a mid-stream failure may have left a partial file at `dest_path`.
-    // Only clean up that partial target when `!supports_atomic_rename`; on atomic endpoints
-    // `write_stream` never mutates `dest_path` before verified rename, so anything present is an
-    // external concurrent edit that must never be deleted.
-    if !caps.supports_atomic_rename {
+    // On non-atomic endpoints, a mid-stream failure after `write_stream` started (without
+    // committing and without a `PreconditionFailed` conflict) may have left a partial file at
+    // `dest_path`. Never delete `dest_path` on atomic endpoints, when `write_stream` did not
+    // start, when `PreconditionFailed` fired, or after `write_stream` committed (Invariant I2).
+    if allow_non_atomic_partial_cleanup {
         if let Ok(Some(partial)) = endpoint.stat(dest_path).await {
             if partial.kind == EntryKind::File {
                 if verify_no_active_lease(store, job_id).is_err() {
@@ -1379,6 +1404,9 @@ fn scan_local_version_root(
         )));
     }
 
+    let nfc_run_id_filter = normalize_optional_segment_nfc(run_id_filter)?;
+    let nfc_op_id_filter = normalize_optional_segment_nfc(op_id_filter)?;
+
     let mut out = Vec::new();
     let bucket_entries =
         fs::read_dir(&canonical_version_root).map_err(|source| RunnerError::Io {
@@ -1386,23 +1414,43 @@ fn scan_local_version_root(
             source,
         })?;
 
+    // Collect and NFC-normalize all sibling bucket names upfront so duplicate NFC siblings fail
+    // closed deterministically regardless of `read_dir` order or filters.
+    let mut seen_bucket_nfc: HashSet<String> = HashSet::new();
+    let mut candidate_buckets: Vec<(PathBuf, String)> = Vec::new();
     for bucket_item in bucket_entries {
         let bucket_entry = bucket_item.map_err(|source| RunnerError::Io {
             path: canonical_version_root.clone(),
             source,
         })?;
         let bucket_name_os = bucket_entry.file_name();
-        let Some(bucket_name) = bucket_name_os.to_str() else {
+        let Some(raw_bucket_name) = bucket_name_os.to_str() else {
             continue;
         };
-        let Some((ts_str, ts_ms, run_id)) = parse_run_bucket(bucket_name) else {
+        let Ok(bucket_seg) = RelPath::from_segments([raw_bucket_name]) else {
             continue;
         };
-        if run_id_filter.is_some_and(|want| want != run_id) {
+        let nfc_bucket = bucket_seg.as_str().to_owned();
+        if !seen_bucket_nfc.insert(nfc_bucket.clone()) {
+            return Err(RunnerError::Storage(StorageError::Permanent(format!(
+                "NFC normalization collision inside version root '{}'",
+                canonical_version_root.display()
+            ))));
+        }
+        candidate_buckets.push((bucket_entry.path(), nfc_bucket));
+    }
+
+    for (bucket_path, nfc_bucket) in candidate_buckets {
+        let Some((ts_str, ts_ms, run_id)) = parse_run_bucket(&nfc_bucket) else {
+            continue;
+        };
+        if nfc_run_id_filter
+            .as_deref()
+            .is_some_and(|want| want != run_id)
+        {
             continue;
         }
 
-        let bucket_path = bucket_entry.path();
         let bucket_meta = match fs::symlink_metadata(&bucket_path) {
             Ok(m) => m,
             Err(err) if err.kind() == ErrorKind::NotFound => continue,
@@ -1435,23 +1483,38 @@ fn scan_local_version_root(
             }
         };
 
+        let mut seen_op_nfc: HashSet<String> = HashSet::new();
+        let mut candidate_ops: Vec<(PathBuf, String)> = Vec::new();
         for op_item in op_entries {
             let op_entry = op_item.map_err(|source| RunnerError::Io {
                 path: canonical_bucket.clone(),
                 source,
             })?;
             let op_name_os = op_entry.file_name();
-            let Some(op_id) = op_name_os.to_str() else {
+            let Some(raw_op_id) = op_name_os.to_str() else {
                 continue;
             };
-            if RelPath::from_segments([op_id]).is_err() {
+            let Ok(op_seg) = RelPath::from_segments([raw_op_id]) else {
                 continue;
+            };
+            let nfc_op_id = op_seg.as_str().to_owned();
+            if !seen_op_nfc.insert(nfc_op_id.clone()) {
+                return Err(RunnerError::Storage(StorageError::Permanent(format!(
+                    "NFC normalization collision inside version run bucket '{}'",
+                    canonical_bucket.display()
+                ))));
             }
-            if op_id_filter.is_some_and(|want| want != op_id) {
+            candidate_ops.push((op_entry.path(), nfc_op_id));
+        }
+
+        for (op_path, nfc_op_id) in candidate_ops {
+            if nfc_op_id_filter
+                .as_deref()
+                .is_some_and(|want| want != nfc_op_id)
+            {
                 continue;
             }
 
-            let op_path = op_entry.path();
             let op_meta = match fs::symlink_metadata(&op_path) {
                 Ok(m) => m,
                 Err(err) if err.kind() == ErrorKind::NotFound => continue,
@@ -1475,11 +1538,11 @@ fn scan_local_version_root(
 
             let ctx = WalkContext {
                 canonical_op_root: &canonical_op,
-                run_bucket: bucket_name,
+                run_bucket: &nfc_bucket,
                 timestamp: ts_str,
                 timestamp_ms: ts_ms,
                 run_id,
-                op_id,
+                op_id: &nfc_op_id,
                 side,
                 path_mode,
             };
@@ -1702,6 +1765,9 @@ async fn scan_endpoint_version_root(
         }
     }
 
+    let nfc_run_id_filter = normalize_optional_segment_nfc(run_id_filter)?;
+    let nfc_op_id_filter = normalize_optional_segment_nfc(op_id_filter)?;
+
     let mut out = Vec::new();
     for (full_path, entry) in &snapshot.entries {
         let Some(under_versions) = full_path.strip_prefix(&version_prefix) else {
@@ -1729,10 +1795,16 @@ async fn scan_endpoint_version_root(
         let Some((ts_str, ts_ms, run_id)) = parse_run_bucket(run_bucket) else {
             continue;
         };
-        if run_id_filter.is_some_and(|want| want != run_id) {
+        if nfc_run_id_filter
+            .as_deref()
+            .is_some_and(|want| want != run_id)
+        {
             continue;
         }
-        if op_id_filter.is_some_and(|want| want != op_id) {
+        if nfc_op_id_filter
+            .as_deref()
+            .is_some_and(|want| want != op_id)
+        {
             continue;
         }
 
@@ -1952,6 +2024,11 @@ async fn check_endpoint_destination_containment(
     }
 
     Ok(())
+}
+
+fn normalize_optional_segment_nfc(raw: Option<&str>) -> Result<Option<String>, RunnerError> {
+    raw.map(|value| Ok(RelPath::from_segments([value])?.as_str().to_owned()))
+        .transpose()
 }
 
 fn resolve_nfc_version_folder(policy: &VersioningPolicy) -> Result<String, RunnerError> {
