@@ -443,6 +443,39 @@ proptest! {
                         }
                     }
                     SyncMode::TwoWay => {
+                        let tol = i64::try_from(
+                            harness
+                                .left
+                                .capabilities()
+                                .mtime_granularity_ms
+                                .max(harness.right.capabilities().mtime_granularity_ms),
+                        )
+                        .unwrap_or(1);
+
+                        let side_untouched_at = |other: Side,
+                                                 other_snap: &sumsync_model::EndpointSnapshot,
+                                                 path: &RelPath|
+                         -> bool {
+                            let no_non_dir_ancestor = !path.ancestors().into_iter().any(|anc| {
+                                other_snap
+                                    .entries
+                                    .get(&anc)
+                                    .is_some_and(|e| e.kind != EntryKind::Directory)
+                            });
+                            if !no_non_dir_ancestor {
+                                return false;
+                            }
+                            match (other_snap.entries.get(path), baseline_before.get(path)) {
+                                (None, None) => true,
+                                (Some(oe), Some(b)) => {
+                                    oe.kind == b.kind
+                                        && oe.etag.as_deref() == b.etag_on(other)
+                                        && (oe.kind != EntryKind::File || oe.size == b.size)
+                                }
+                                _ => false,
+                            }
+                        };
+
                         match conflict_policy {
                             ConflictPolicy::MarkForReview | ConflictPolicy::KeepBothRename => {
                                 // Neither MarkForReview nor KeepBothRename may discard modified
@@ -466,6 +499,16 @@ proptest! {
                                          modified Left file '{path}' vanished"
                                     );
                                 }
+                                // Every non-conflicting modified Right file MUST also survive!
+                                for (path, bytes) in &right_modified {
+                                    if side_untouched_at(Side::Left, &left_snap_before, path) {
+                                        assert!(
+                                            preserved.contains(bytes),
+                                            "I2 violated (TwoWay + PreferLeft + PermanentDelete): \
+                                             non-conflicting modified Right file '{path}' vanished"
+                                        );
+                                    }
+                                }
                             }
                             ConflictPolicy::PreferRight => {
                                 // Right always wins conflicts; no modified Right file may vanish.
@@ -476,32 +519,74 @@ proptest! {
                                          modified Right file '{path}' vanished"
                                     );
                                 }
-                            }
-                            ConflictPolicy::PreferNewerMtime => {
-                                // At least one of the two modified versions survives whenever
-                                // both sides exist; unmodified-other-side edits ALWAYS survive.
-                                // Check that no single-sided modified file (absent conflict on the
-                                // other side) ever vanishes!
+                                // Every non-conflicting modified Left file MUST also survive!
                                 for (path, bytes) in &left_modified {
-                                    let right_absent_or_unmodified =
-                                        match (right_snap_before.entries.get(path), baseline_before.get(path)) {
-                                            (None, None) => true,
-                                            (Some(re), Some(b)) => {
-                                                re.kind == b.kind
-                                                    && re.etag.as_deref() == b.right_etag.as_deref()
-                                            }
-                                            _ => false,
-                                        };
-                                    let right_has_ancestor_conflict = path
-                                        .ancestors()
-                                        .into_iter()
-                                        .any(|anc| right_snap_before.entries.get(&anc).is_some_and(|e| e.kind != EntryKind::Directory));
-                                    if right_absent_or_unmodified && !right_has_ancestor_conflict {
+                                    if side_untouched_at(Side::Right, &right_snap_before, path) {
                                         assert!(
                                             preserved.contains(bytes),
-                                            "I2 violated (TwoWay + PreferNewerMtime + PermanentDelete): \
-                                             non-conflicting Left file '{path}' vanished"
+                                            "I2 violated (TwoWay + PreferRight + PermanentDelete): \
+                                             non-conflicting modified Left file '{path}' vanished"
                                         );
+                                    }
+                                }
+                            }
+                            ConflictPolicy::PreferNewerMtime => {
+                                // Under PreferNewerMtime + PermanentDelete, a modified file on
+                                // EITHER side `S` MUST survive unless `other` has a strictly newer
+                                // entry at `path` (`other.mtime > self.mtime + tol`) OR a non-dir
+                                // entry at a strict ancestor of `path` (which may replace the dir).
+                                // This verifies single-sided edits on BOTH sides, `ModifyDelete`
+                                // fallback to MarkForReview on BOTH sides, mtime ties within `tol`
+                                // on BOTH sides, AND strictly-newer winners on BOTH sides!
+                                for (side, modified, self_snap, other_snap) in [
+                                    (
+                                        Side::Left,
+                                        &left_modified,
+                                        &left_snap_before,
+                                        &right_snap_before,
+                                    ),
+                                    (
+                                        Side::Right,
+                                        &right_modified,
+                                        &right_snap_before,
+                                        &left_snap_before,
+                                    ),
+                                ] {
+                                    for (path, bytes) in modified {
+                                        let other_has_non_dir_ancestor =
+                                            path.ancestors().into_iter().any(|anc| {
+                                                other_snap
+                                                    .entries
+                                                    .get(&anc)
+                                                    .is_some_and(|e| e.kind != EntryKind::Directory)
+                                            });
+                                        if other_has_non_dir_ancestor {
+                                            continue;
+                                        }
+                                        let other_strictly_newer_at_path = match (
+                                            self_snap.entries.get(path),
+                                            other_snap.entries.get(path),
+                                        ) {
+                                            (Some(se), Some(oe)) => {
+                                                // If other is unmodified vs baseline, self wins
+                                                // regardless of mtime; only a conflicting strictly
+                                                // newer entry on `other` may overwrite `self`.
+                                                !side_untouched_at(side.other(), other_snap, path)
+                                                    && oe.mtime_ms
+                                                        > se.mtime_ms.saturating_add(tol)
+                                            }
+                                            // `other` is Absent -> either brand-new create OR
+                                            // `ModifyDelete` (which falls back to MarkForReview):
+                                            // MUST ALWAYS survive!
+                                            _ => false,
+                                        };
+                                        if !other_strictly_newer_at_path {
+                                            assert!(
+                                                preserved.contains(bytes),
+                                                "I2 violated (TwoWay + PreferNewerMtime + PermanentDelete): \
+                                                 protected {side:?} file '{path}' vanished"
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -737,10 +822,10 @@ enum CompoundGroupScenario {
         right_payload: Vec<u8>,
         nested_payload: Vec<u8>,
     },
-    /// 4-op Swap Cycle (`a <-> b` files OR `d <-> e` directories with nested files).
+    /// 4-op Swap Cycle (case-fold file swap `a.txt -> B.txt` & `b.txt -> A.txt`, OR
+    /// case-fold directory swap `d -> E` & `e -> D` with nested files, on `linux_ext4 -> windows_ntfs`).
     SwapCycle {
         swap_dirs: bool,
-        side: Side,
         payload_a: Vec<u8>,
         payload_b: Vec<u8>,
     },
@@ -794,10 +879,9 @@ fn arb_compound_group_scenario() -> impl Strategy<Value = CompoundGroupScenario>
                 }
             },
         ),
-        2 => (any::<bool>(), arb_side(), arb_payload(), arb_payload()).prop_map(
-            |(swap_dirs, side, payload_a, payload_b)| CompoundGroupScenario::SwapCycle {
+        2 => (any::<bool>(), arb_payload(), arb_payload()).prop_map(
+            |(swap_dirs, payload_a, payload_b)| CompoundGroupScenario::SwapCycle {
                 swap_dirs,
-                side,
                 payload_a,
                 payload_b,
             },
@@ -943,7 +1027,6 @@ async fn setup_compound_scenario(
         }
         CompoundGroupScenario::SwapCycle {
             swap_dirs,
-            side,
             payload_a,
             payload_b,
         } => {
@@ -952,54 +1035,70 @@ async fn setup_compound_scenario(
                 pb.push(0xAA);
             }
             if *swap_dirs {
+                // Case-fold directory swap cycle (`d -> E` & `e -> D`) from case-sensitive
+                // `linux_ext4` -> case-insensitive `windows_ntfs` emits a genuine 4-op
+                // `.sumsync.swap.*` directory swap group!
                 h.left
                     .seed_file(&rp("d/f1.txt"), payload_a.clone(), init_ts)
                     .unwrap();
                 h.left.seed_file(&rp("e/x.txt"), pb, init_ts).unwrap();
+                let init = h.sync_at(init_ts + 2_000).await.unwrap();
+                assert_eq!(init.run.status, RunStatus::Completed);
+
+                let ld = h.left.stat(&rp("d")).await.unwrap().unwrap();
+                let le = h.left.stat(&rp("e")).await.unwrap().unwrap();
+                h.left
+                    .move_entry_if_unchanged(
+                        &rp("d"),
+                        &rp("E"),
+                        &ExpectedEntryState::from_entry(&ld),
+                        &ExpectedEntryState::absent(),
+                    )
+                    .await
+                    .unwrap();
+                h.left
+                    .move_entry_if_unchanged(
+                        &rp("e"),
+                        &rp("D"),
+                        &ExpectedEntryState::from_entry(&le),
+                        &ExpectedEntryState::absent(),
+                    )
+                    .await
+                    .unwrap();
+                Side::Right
             } else {
+                // Case-fold file swap cycle (`a.txt -> B.txt` & `b.txt -> A.txt`) from case-sensitive
+                // `linux_ext4` -> case-insensitive `windows_ntfs` emits a genuine 4-op `.sumsync.swap.*`
+                // file swap group!
                 h.left
                     .seed_file(&rp("a.txt"), payload_a.clone(), init_ts)
                     .unwrap();
-                h.left.seed_file(&rp("b.bin"), pb, init_ts).unwrap();
-            }
-            let init = h.sync_at(init_ts + 2_000).await.unwrap();
-            assert_eq!(init.run.status, RunStatus::Completed);
+                h.left.seed_file(&rp("b.txt"), pb, init_ts).unwrap();
+                let init = h.sync_at(init_ts + 2_000).await.unwrap();
+                assert_eq!(init.run.status, RunStatus::Completed);
 
-            let (p1, p2) = if *swap_dirs {
-                (rp("d"), rp("e"))
-            } else {
-                (rp("a.txt"), rp("b.bin"))
-            };
-            let ep = h.endpoint(*side);
-            let e1 = ep.stat(&p1).await.unwrap().unwrap();
-            let e2 = ep.stat(&p2).await.unwrap().unwrap();
-            let tmp = rp("swap_stage_local");
-            let m1 = ep
-                .move_entry_if_unchanged(
-                    &p1,
-                    &tmp,
-                    &ExpectedEntryState::from_entry(&e1),
-                    &ExpectedEntryState::absent(),
-                )
-                .await
-                .unwrap();
-            ep.move_entry_if_unchanged(
-                &p2,
-                &p1,
-                &ExpectedEntryState::from_entry(&e2),
-                &ExpectedEntryState::absent(),
-            )
-            .await
-            .unwrap();
-            ep.move_entry_if_unchanged(
-                &tmp,
-                &p2,
-                &ExpectedEntryState::from_entry(&m1),
-                &ExpectedEntryState::absent(),
-            )
-            .await
-            .unwrap();
-            side.other()
+                let la = h.left.stat(&rp("a.txt")).await.unwrap().unwrap();
+                let lb = h.left.stat(&rp("b.txt")).await.unwrap().unwrap();
+                h.left
+                    .move_entry_if_unchanged(
+                        &rp("a.txt"),
+                        &rp("B.txt"),
+                        &ExpectedEntryState::from_entry(&la),
+                        &ExpectedEntryState::absent(),
+                    )
+                    .await
+                    .unwrap();
+                h.left
+                    .move_entry_if_unchanged(
+                        &rp("b.txt"),
+                        &rp("A.txt"),
+                        &ExpectedEntryState::from_entry(&lb),
+                        &ExpectedEntryState::absent(),
+                    )
+                    .await
+                    .unwrap();
+                Side::Right
+            }
         }
         CompoundGroupScenario::CaseOnlyRenamePlusEdit {
             initial_payload,
@@ -1015,13 +1114,27 @@ async fn setup_compound_scenario(
             let init = h.sync_at(init_ts + 2_000).await.unwrap();
             assert_eq!(init.run.status, RunStatus::Completed);
 
-            // Rename `readme.txt -> README.txt` preserving `file_id` on Linux Left, then edit.
+            // On case-insensitive `windows_ntfs` Left, perform a 2-step case-only rename
+            // `readme.txt -> .hop_case_tmp -> README.txt` + edit so Pass 3.2B emits a genuine
+            // grouped `Move { case_only: true, action_group_id: Some(gid) } + Copy { action_group_id: Some(gid) }`
+            // on Right (`windows_ntfs`, `supports_case_only_rename = false`)!
             let e = h.left.stat(&rp("readme.txt")).await.unwrap().unwrap();
-            h.left
+            let hop = rp("hop_case_stage_tmp");
+            let moved = h
+                .left
                 .move_entry_if_unchanged(
                     &rp("readme.txt"),
-                    &rp("README.txt"),
+                    &hop,
                     &ExpectedEntryState::from_entry(&e),
+                    &ExpectedEntryState::absent(),
+                )
+                .await
+                .unwrap();
+            h.left
+                .move_entry_if_unchanged(
+                    &hop,
+                    &rp("README.txt"),
+                    &ExpectedEntryState::from_entry(&moved),
                     &ExpectedEntryState::absent(),
                 )
                 .await
@@ -1055,6 +1168,10 @@ proptest! {
         run_async(async {
             let (left_caps, right_caps) = match &scenario {
                 CompoundGroupScenario::CaseOnlyRenamePlusEdit { .. } => (
+                    EndpointCapabilities::windows_ntfs(),
+                    EndpointCapabilities::windows_ntfs(),
+                ),
+                CompoundGroupScenario::SwapCycle { .. } => (
                     EndpointCapabilities::linux_ext4(),
                     EndpointCapabilities::windows_ntfs(),
                 ),
@@ -1106,6 +1223,94 @@ proptest! {
             oracle.right.reset_op_counter();
             let o_out = oracle.sync_at(sync_ts).await.expect("oracle compound sync");
             assert_eq!(o_out.run.status, RunStatus::Completed);
+            // Verify EVERY compound-group scenario genuinely emits an `action_group_id` of the
+            // expected shape (never silently degrading to ungrouped ops!).
+            assert!(
+                o_out.plan.actions.iter().any(|a| a.action_group_id().is_some()),
+                "compound group scenario {scenario:?} failed to emit any action_group_id: {:?}",
+                o_out.plan.actions
+            );
+            match &scenario {
+                CompoundGroupScenario::ReplaceSubtreeDirToFile { .. }
+                | CompoundGroupScenario::ReplaceSubtreeDirToSymlink { .. } => {
+                    assert!(
+                        o_out.plan.actions.iter().any(|a| matches!(a, Action::ReplaceSubtree { .. })),
+                        "expected Action::ReplaceSubtree for {scenario:?}, got {:?}",
+                        o_out.plan.actions
+                    );
+                }
+                CompoundGroupScenario::PreReplaceFileToDir { .. } => {
+                    assert!(
+                        o_out.plan.actions.iter().any(|a| matches!(
+                            a,
+                            Action::Delete {
+                                pre_replace: true,
+                                action_group_id: Some(_),
+                                ..
+                            }
+                        )),
+                        "expected grouped PreReplaceDelete for {scenario:?}, got {:?}",
+                        o_out.plan.actions
+                    );
+                }
+                CompoundGroupScenario::KeepBothConflict { .. } => {
+                    assert!(
+                        o_out.plan.actions.iter().any(|a| matches!(
+                            a,
+                            Action::Move {
+                                action_group_id: Some(_),
+                                ..
+                            }
+                        )),
+                        "expected grouped Move for KeepBothConflict, got {:?}",
+                        o_out.plan.actions
+                    );
+                }
+                CompoundGroupScenario::SwapCycle { .. } => {
+                    let swap_moves = o_out
+                        .plan
+                        .actions
+                        .iter()
+                        .filter(|a| {
+                            matches!(
+                                a,
+                                Action::Move {
+                                    from,
+                                    to,
+                                    action_group_id: Some(_),
+                                    ..
+                                } if from.as_str().contains(".sumsync.swap.")
+                                    || to.as_str().contains(".sumsync.swap.")
+                            )
+                        })
+                        .count();
+                    assert!(
+                        swap_moves >= 4,
+                        "expected >= 4 grouped .sumsync.swap.* Moves for SwapCycle, got {:?}",
+                        o_out.plan.actions
+                    );
+                }
+                CompoundGroupScenario::CaseOnlyRenamePlusEdit { .. } => {
+                    assert!(
+                        o_out.plan.actions.iter().any(|a| matches!(
+                            a,
+                            Action::Move {
+                                case_only: true,
+                                action_group_id: Some(_),
+                                ..
+                            }
+                        )) && o_out.plan.actions.iter().any(|a| matches!(
+                            a,
+                            Action::Copy {
+                                action_group_id: Some(_),
+                                ..
+                            }
+                        )),
+                        "expected grouped Move(case_only: true) + Copy for CaseOnlyRenamePlusEdit, got {:?}",
+                        o_out.plan.actions
+                    );
+                }
+            }
             let default_ops = oracle.endpoint(default_target_side).op_count();
             let other_side = default_target_side.other();
             let other_ops = oracle.endpoint(other_side).op_count();
@@ -2221,5 +2426,336 @@ async fn regression_i1_time_and_size_mirror_and_update_on_non_mtime_preserving_e
         harness
             .assert_idempotent_i1(DEFAULT_BASE_NOW_MS + 72_000)
             .await;
+    }
+}
+
+/// Regression test (Review Cycle 1, Blocker 1): When `supports_dir_move == true`,
+/// `restore_replace_subtree_no_clobber` MUST return directly after `restore_versioned_victim_no_clobber`
+/// and NEVER fall through into leaf-by-leaf restoration if an external directory now occupies `path`
+/// (which would pull archived snapshot files out of `.sumsync-versions` into the user's directory).
+#[tokio::test]
+async fn regression_r1_b1_supports_dir_move_replace_subtree_never_falls_through_into_external_dir()
+{
+    let init_ts = DEFAULT_BASE_NOW_MS;
+    let mut_ts = init_ts + 20_000;
+    let sync_ts = init_ts + 60_000;
+
+    let cfg = build_config(
+        SyncMode::TwoWay,
+        ConflictPolicy::MarkForReview,
+        CompareMethod::HashIfAvailable,
+        SymlinkPolicy::Skip,
+        VerifyPolicy::StreamHash,
+        VersioningPolicy::default(),
+    );
+    let harness = ChaosHarness::new(
+        "reg-r1-b1-ext-dir",
+        cfg,
+        EndpointCapabilities::linux_ext4(),
+        EndpointCapabilities::linux_ext4(),
+    );
+    harness
+        .left
+        .seed_file(&rp("d/old.txt"), b"archived-old-file".as_slice(), init_ts)
+        .unwrap();
+    let r0 = harness.sync_at(init_ts + 2_000).await.unwrap();
+    assert_eq!(r0.run.status, RunStatus::Completed);
+
+    // Left replaces `d/` with regular file `d`.
+    delete_subtree_on(&harness.left, &rp("d")).await;
+    harness
+        .left
+        .seed_file(&rp("d"), b"replacement-file".as_slice(), mut_ts)
+        .unwrap();
+
+    // On Right (`supports_dir_move == true`):
+    // op 0 = create_dir_all(.sumsync-versions/...), op 1 = move d/ -> .sumsync-versions/.../d,
+    // op 2 = write_stream(d) -> inject failure on op 2!
+    harness.right.reset_op_counter();
+    harness.right.fail_on_op_index(2);
+    let r1 = harness.sync_at(sync_ts).await.unwrap();
+    assert_eq!(r1.run.status, RunStatus::Failed);
+    harness.right.clear_faults();
+
+    // Before Run 2, an external user creates a brand-new directory `d/` with `d/external.txt`!
+    harness
+        .right
+        .seed_file(
+            &rp("d/external.txt"),
+            b"user-external-file".as_slice(),
+            sync_ts + 100,
+        )
+        .unwrap();
+
+    // Run 2 Startup Reconciliation MUST NOT pull `old.txt` out of `.sumsync-versions` into `d/`.
+    let r2 = harness.sync_at(sync_ts + 2_000).await.unwrap();
+    assert_eq!(r2.run.status, RunStatus::Completed);
+    assert!(
+        harness
+            .right
+            .stat(&rp("d/old.txt"))
+            .await
+            .unwrap()
+            .is_none(),
+        "archived d/old.txt must NOT be pulled out of .sumsync-versions into external dir d/"
+    );
+    assert_eq!(
+        read_all_bytes(harness.right.as_ref(), &rp("d/external.txt")).await,
+        b"user-external-file"
+    );
+    let ver = versioned_files(&harness.right, harness.version_folder()).await;
+    assert!(
+        ver.values().any(|b| b == b"archived-old-file"),
+        "archived d/old.txt must remain safely preserved inside .sumsync-versions"
+    );
+}
+
+/// Regression test (Review Cycle 1, Blocker 2): On `!supports_dir_move` endpoints with
+/// `MoveToTrashFolder`, if `ReplaceSubtree` deletes deeper empty subdirectories (`d/empty_sub/deep`)
+/// and crashes BEFORE versioning any leaf file (`d/f1.txt`), Startup Reconciliation MUST forget
+/// those permanently deleted empty directories from `baseline_entries` so no stale baseline rows
+/// trigger false conflicts or data loss on restart.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn regression_r1_b2_no_dir_move_replace_subtree_forgets_deleted_empty_subdirs_before_leaf_backup()
+ {
+    let init_ts = DEFAULT_BASE_NOW_MS;
+    let mut_ts = init_ts + 20_000;
+    let sync_ts = init_ts + 60_000;
+
+    let mut no_dir_caps = EndpointCapabilities::linux_ext4();
+    no_dir_caps.supports_dir_move = false;
+
+    let cfg = build_config(
+        SyncMode::TwoWay,
+        ConflictPolicy::PreferRight,
+        CompareMethod::HashIfAvailable,
+        SymlinkPolicy::Skip,
+        VerifyPolicy::StreamHash,
+        VersioningPolicy::default(),
+    );
+    let (oracle, subject) = ChaosHarness::pair(
+        "reg-r1-b2-empty-subdirs",
+        cfg,
+        EndpointCapabilities::linux_ext4(),
+        no_dir_caps,
+    );
+    for h in [&oracle, &subject] {
+        h.left
+            .create_dir_all(&rp("d/empty_sub/deep_empty"))
+            .await
+            .unwrap();
+        h.left
+            .seed_file(&rp("d/f1.txt"), b"leaf-content".as_slice(), init_ts)
+            .unwrap();
+        let r0 = h.sync_at(init_ts + 2_000).await.unwrap();
+        assert_eq!(r0.run.status, RunStatus::Completed);
+        delete_subtree_on(&h.left, &rp("d")).await;
+        h.left
+            .seed_file(&rp("d"), b"replacement-file".as_slice(), mut_ts)
+            .unwrap();
+    }
+    let o_out = oracle.sync_at(sync_ts).await.unwrap();
+    assert_eq!(o_out.run.status, RunStatus::Completed);
+
+    // On Right (`!supports_dir_move`, `descendants_deepest_first`):
+    //   op 0 = delete d/empty_sub/deep_empty (depth 3, Directory)
+    //   op 1 = delete d/empty_sub (depth 2, Directory)
+    //   op 2 = create_dir_all(.sumsync-versions/.../d) before moving d/f1.txt -> CRASH HERE!
+    subject.right.reset_op_counter();
+    subject.right.fail_on_op_index(2);
+    let r1 = subject.sync_at(sync_ts).await.unwrap();
+    assert_eq!(r1.run.status, RunStatus::Failed);
+    subject.right.clear_faults();
+
+    // Confirm empty subdirs are gone while leaf `d/f1.txt` is still untouched (no leaf backup!).
+    assert!(
+        subject
+            .right
+            .stat(&rp("d/empty_sub/deep_empty"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        subject
+            .right
+            .stat(&rp("d/empty_sub"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(subject.right.stat(&rp("d/f1.txt")).await.unwrap().is_some());
+
+    // Even if Left's user re-creates a file inside `d/empty_sub` OR keeps `File("d")`,
+    // Run 2 MUST reconcile cleanly without stale `d/empty_sub` baseline entries!
+    let r2 = subject.sync_at(sync_ts + 200).await.unwrap();
+    assert_eq!(r2.run.status, RunStatus::Completed);
+    assert_eq!(r2.plan.conflicts.len(), 0);
+    subject.assert_oracle_parity(&oracle).await;
+    subject.assert_idempotent_i1(sync_ts + 2_000).await;
+
+    // Subcase B: Directly verify `baseline["d/empty_sub"]` and `baseline["d/empty_sub/deep_empty"]`
+    // are forgotten during Startup Reconciliation so a post-crash edit creating `d/empty_sub/new.txt`
+    // on Left does NOT trigger a false `DeleteModifySubtree` conflict or lose data under `PreferRight`!
+    {
+        let mut no_dir_caps_b = EndpointCapabilities::linux_ext4();
+        no_dir_caps_b.supports_dir_move = false;
+        let cfg_b = build_config(
+            SyncMode::TwoWay,
+            ConflictPolicy::PreferRight,
+            CompareMethod::HashIfAvailable,
+            SymlinkPolicy::Skip,
+            VerifyPolicy::StreamHash,
+            VersioningPolicy::default(),
+        );
+        let subj_b = ChaosHarness::new(
+            "reg-r1-b2-empty-subdirs-post-edit",
+            cfg_b,
+            EndpointCapabilities::linux_ext4(),
+            no_dir_caps_b,
+        );
+        subj_b
+            .left
+            .create_dir_all(&rp("d/empty_sub/deep_empty"))
+            .await
+            .unwrap();
+        subj_b
+            .left
+            .seed_file(&rp("d/f1.txt"), b"leaf-content".as_slice(), init_ts)
+            .unwrap();
+        let r0 = subj_b.sync_at(init_ts + 2_000).await.unwrap();
+        assert_eq!(r0.run.status, RunStatus::Completed);
+
+        delete_subtree_on(&subj_b.left, &rp("d")).await;
+        subj_b
+            .left
+            .seed_file(&rp("d"), b"replacement-file".as_slice(), mut_ts)
+            .unwrap();
+
+        subj_b.right.reset_op_counter();
+        subj_b.right.fail_on_op_index(2);
+        let r1 = subj_b.sync_at(sync_ts).await.unwrap();
+        assert_eq!(r1.run.status, RunStatus::Failed);
+        subj_b.right.clear_faults();
+
+        // Post-crash user on Left restores `d/` and writes a brand-new file inside `d/empty_sub/`!
+        delete_subtree_on(&subj_b.left, &rp("d")).await;
+        subj_b
+            .left
+            .seed_file(&rp("d/f1.txt"), b"leaf-content".as_slice(), sync_ts + 100)
+            .unwrap();
+        subj_b
+            .left
+            .seed_file(
+                &rp("d/empty_sub/new.txt"),
+                b"fresh-file-in-subdir".as_slice(),
+                sync_ts + 100,
+            )
+            .unwrap();
+
+        let r2 = subj_b.sync_at(sync_ts + 500).await.unwrap();
+        assert_eq!(r2.run.status, RunStatus::Completed);
+        assert_eq!(r2.plan.conflicts.len(), 0);
+        assert_eq!(
+            read_all_bytes(subj_b.right.as_ref(), &rp("d/empty_sub/new.txt")).await,
+            b"fresh-file-in-subdir"
+        );
+        assert!(
+            !subj_b
+                .baseline()
+                .contains_key(&rp("d/empty_sub/deep_empty"))
+        );
+        subj_b.assert_idempotent_i1(sync_ts + 2_500).await;
+    }
+}
+
+/// Regression test (discovered by chaos I3): On a case-insensitive endpoint (`windows_ntfs`),
+/// if Swap Leg 1 #1 (`a.txt -> .sumsync.swap.*`) hits `crash_after_write_before_ack(0)` while
+/// sibling swap group #2 (`b.txt -> .sumsync.swap.* -> A.txt`) completes, `A.txt` now occupies
+/// `a.txt`'s case-folded slot (`stat("a.txt") == None`, but moving back to `a.txt` fails with
+/// `PreconditionFailed`). Startup Reconciliation Case 2 MUST fall through to complete
+/// `.sumsync.swap.* -> B.txt` no-clobber rather than leaving `.sumsync.swap.*` stranded forever!
+#[tokio::test]
+async fn regression_i3_case_fold_swap_leg1_dual_write_crash_completes_into_vacant_dest() {
+    let init_ts = DEFAULT_BASE_NOW_MS;
+    let sync_ts = init_ts + 60_000;
+
+    for swap_dirs in [false, true] {
+        let cfg = build_config(
+            SyncMode::TwoWay,
+            ConflictPolicy::MarkForReview,
+            CompareMethod::HashIfAvailable,
+            SymlinkPolicy::Skip,
+            VerifyPolicy::StreamHash,
+            VersioningPolicy::default(),
+        );
+        let (oracle, subject) = ChaosHarness::pair(
+            "reg-swap-case-alias",
+            cfg,
+            EndpointCapabilities::linux_ext4(),
+            EndpointCapabilities::windows_ntfs(),
+        );
+        for h in [&oracle, &subject] {
+            if swap_dirs {
+                h.left
+                    .seed_file(&rp("d/f1.txt"), b"dir-d-bytes".as_slice(), init_ts)
+                    .unwrap();
+                h.left
+                    .seed_file(&rp("e/x.txt"), b"dir-e-bytes".as_slice(), init_ts)
+                    .unwrap();
+            } else {
+                h.left
+                    .seed_file(&rp("a.txt"), b"file-a-bytes".as_slice(), init_ts)
+                    .unwrap();
+                h.left
+                    .seed_file(&rp("b.txt"), b"file-b-bytes".as_slice(), init_ts)
+                    .unwrap();
+            }
+            let r0 = h.sync_at(init_ts + 2_000).await.unwrap();
+            assert_eq!(r0.run.status, RunStatus::Completed);
+
+            let (p1, dst1, p2, dst2) = if swap_dirs {
+                (rp("d"), rp("E"), rp("e"), rp("D"))
+            } else {
+                (rp("a.txt"), rp("B.txt"), rp("b.txt"), rp("A.txt"))
+            };
+            let e1 = h.left.stat(&p1).await.unwrap().unwrap();
+            let e2 = h.left.stat(&p2).await.unwrap().unwrap();
+            h.left
+                .move_entry_if_unchanged(
+                    &p1,
+                    &dst1,
+                    &ExpectedEntryState::from_entry(&e1),
+                    &ExpectedEntryState::absent(),
+                )
+                .await
+                .unwrap();
+            h.left
+                .move_entry_if_unchanged(
+                    &p2,
+                    &dst2,
+                    &ExpectedEntryState::from_entry(&e2),
+                    &ExpectedEntryState::absent(),
+                )
+                .await
+                .unwrap();
+        }
+        let o_out = oracle.sync_at(sync_ts).await.unwrap();
+        assert_eq!(o_out.run.status, RunStatus::Completed);
+
+        // Dual-write crash on Op 0 (Leg 1 #1): evacuates p1 to `.sumsync.swap.*`, returns Transient,
+        // while sibling swap group #2 completes (`p2 -> swap2 -> dst2`, occupying p1's case-folded slot!).
+        subject.right.reset_op_counter();
+        subject.right.crash_after_write_before_ack(0);
+        let r1 = subject.sync_at(sync_ts).await.unwrap();
+        assert_eq!(r1.run.status, RunStatus::Failed);
+        subject.right.clear_faults();
+
+        let r2 = subject.sync_at(sync_ts + 200).await.unwrap();
+        assert_eq!(r2.run.status, RunStatus::Completed);
+        assert_eq!(r2.plan.conflicts.len(), 0);
+        subject.assert_oracle_parity(&oracle).await;
+        subject.assert_idempotent_i1(sync_ts + 2_000).await;
     }
 }

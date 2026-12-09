@@ -1163,9 +1163,13 @@ impl<'a> ReconcileCtx<'a> {
         // Case 2: Incomplete swap group (Leg 2 never started or already aborted/failed, while
         // Leg 1 is `Done`, `ReconcileRequired`, or `Pending`).
         if let Some(swap_entry) = ep.stat(swap_path).await? {
-            let orig_now = ep.stat(orig_from).await?;
-            if orig_now.is_none() {
-                // Roll back `swap_path -> orig_from` no-clobber to restore exact pre-swap state.
+            let mut rolled_back_to_origin = false;
+            if ep.stat(orig_from).await?.is_none() {
+                // First try rolling back `swap_path -> orig_from` no-clobber to restore exact
+                // pre-swap state. On case-insensitive endpoints (`windows_ntfs`, `macos_apfs`,
+                // `onedrive`), a completed sibling swap leg may occupy a case-colliding alias of
+                // `orig_from` (e.g. `A.txt` colliding with `a.txt`), causing `PreconditionFailed`
+                // even when exact `stat(orig_from)` is `None` — fall through to `final_dest` below!
                 self.verify_lease()?;
                 let swap_exp = ExpectedEntryState::from_entry(&swap_entry);
                 match ep
@@ -1177,57 +1181,56 @@ impl<'a> ReconcileCtx<'a> {
                     )
                     .await
                 {
-                    Ok(_) => {}
-                    Err(StorageError::PreconditionFailed { .. }) => {
+                    Ok(_) => {
+                        rolled_back_to_origin = true;
+                    }
+                    Err(StorageError::PreconditionFailed { .. }) => {}
+                    Err(err) => return Err(RunnerError::Storage(err)),
+                }
+            }
+
+            if !rolled_back_to_origin {
+                // `orig_from` (or its case-folded slot) is already occupied (e.g. another
+                // completed swap leg moved into it). Re-stat `swap_path` and, if `final_dest` is
+                // vacant and `swap_entry` matches `expected_source`, complete `swap_path -> final_dest`
+                // no-clobber so the entry is never stranded!
+                if let Some(live_swap) = ep.stat(swap_path).await? {
+                    let dst_now = ep.stat(final_dest).await?;
+                    if dst_now.is_none()
+                        && entry_matches_moved_source(&live_swap, leg2_expected_source)
+                    {
+                        self.verify_lease()?;
+                        let swap_exp = ExpectedEntryState::from_entry(&live_swap);
+                        match ep
+                            .move_entry_if_unchanged(
+                                swap_path,
+                                final_dest,
+                                &swap_exp,
+                                &ExpectedEntryState::absent(),
+                            )
+                            .await
+                        {
+                            Ok(_) => {}
+                            Err(StorageError::PreconditionFailed { .. }) => {
+                                self.push_recovery_audit(
+                                    leg1,
+                                    AuditOutcome::Failed,
+                                    "startup_reconciliation:stranded_swap_blocked",
+                                    "stranded_swap_complete_precondition_failed",
+                                    "stranded .sumsync.swap.* completion blocked by concurrent precondition race; staging entry preserved",
+                                );
+                            }
+                            Err(err) => return Err(RunnerError::Storage(err)),
+                        }
+                    } else {
                         self.push_recovery_audit(
                             leg1,
                             AuditOutcome::Failed,
                             "startup_reconciliation:stranded_swap_blocked",
-                            "stranded_swap_rollback_precondition_failed",
-                            "stranded .sumsync.swap.* rollback blocked by concurrent precondition race; staging entry preserved",
+                            "stranded_swap_both_slots_occupied",
+                            "stranded .sumsync.swap.* entry left intact because both original and destination slots are occupied",
                         );
                     }
-                    Err(err) => return Err(RunnerError::Storage(err)),
-                }
-            } else {
-                // `orig_from` is already occupied (e.g. another completed swap leg moved into it).
-                // If `final_dest` is vacant and `swap_entry` matches `expected_source`, complete
-                // `swap_path -> final_dest` no-clobber so the entry is never stranded!
-                let dst_now = ep.stat(final_dest).await?;
-                if dst_now.is_none()
-                    && entry_matches_moved_source(&swap_entry, leg2_expected_source)
-                {
-                    self.verify_lease()?;
-                    let swap_exp = ExpectedEntryState::from_entry(&swap_entry);
-                    match ep
-                        .move_entry_if_unchanged(
-                            swap_path,
-                            final_dest,
-                            &swap_exp,
-                            &ExpectedEntryState::absent(),
-                        )
-                        .await
-                    {
-                        Ok(_) => {}
-                        Err(StorageError::PreconditionFailed { .. }) => {
-                            self.push_recovery_audit(
-                                leg1,
-                                AuditOutcome::Failed,
-                                "startup_reconciliation:stranded_swap_blocked",
-                                "stranded_swap_complete_precondition_failed",
-                                "stranded .sumsync.swap.* completion blocked by concurrent precondition race; staging entry preserved",
-                            );
-                        }
-                        Err(err) => return Err(RunnerError::Storage(err)),
-                    }
-                } else {
-                    self.push_recovery_audit(
-                        leg1,
-                        AuditOutcome::Failed,
-                        "startup_reconciliation:stranded_swap_blocked",
-                        "stranded_swap_both_slots_occupied",
-                        "stranded .sumsync.swap.* entry left intact because both original and destination slots are occupied",
-                    );
                 }
             }
         }
@@ -1576,12 +1579,9 @@ impl<'a> ReconcileCtx<'a> {
                 descendants_deepest_first,
                 ..
             } => {
-                let unversioned_empty_dir_fallback = prior_ver.is_some()
-                    && !self.caps(*target_side).supports_dir_move
-                    && descendants_deepest_first
-                        .iter()
-                        .all(|(_, kind)| *kind == EntryKind::Directory);
-                if prior_ver.is_some() && !unversioned_empty_dir_fallback {
+                let is_unversioned_dir_fallback =
+                    prior_ver.is_some() && !self.caps(*target_side).supports_dir_move;
+                if prior_ver.is_some() && !is_unversioned_dir_fallback {
                     return Ok(());
                 }
                 let ep = self.endpoint(*target_side);
@@ -1600,8 +1600,20 @@ impl<'a> ReconcileCtx<'a> {
                         }
                     }
                 }
-                for (desc_path, _) in descendants_deepest_first {
-                    if root_absent || ep.stat(desc_path).await?.is_none() {
+                for (desc_path, desc_kind) in descendants_deepest_first {
+                    if is_unversioned_dir_fallback {
+                        // Under `!supports_dir_move` with `MoveToTrashFolder`, files/symlinks are
+                        // moved to `.sumsync-versions` while empty directories are deleted directly
+                        // via `delete_entry_if_unchanged` (no backup). Forget any confirmed-absent
+                        // directory descendant (and all descendants if `root_absent` because no
+                        // leaf backups existed to restore).
+                        if root_absent
+                            || (*desc_kind == EntryKind::Directory
+                                && ep.stat(desc_path).await?.is_none())
+                        {
+                            out.insert(desc_path.clone());
+                        }
+                    } else if root_absent || ep.stat(desc_path).await?.is_none() {
                         out.insert(desc_path.clone());
                     }
                 }
@@ -3132,12 +3144,13 @@ impl<'a> ReconcileCtx<'a> {
             return Ok(false);
         };
         // Fast path (`supports_dir_move == true`): entire directory was moved to `vpath`.
-        if self.caps(side).supports_dir_move
-            && self
+        // MUST return directly (never falling through into leaf restoration) so an occupied
+        // replacement/external directory at `path` never has archived files pulled into it
+        // out of `.sumsync-versions` (`docs/specs/state.md` §7.4).
+        if self.caps(side).supports_dir_move {
+            return self
                 .restore_versioned_victim_no_clobber(side, Some(ver), op_id, path)
-                .await?
-        {
-            return Ok(true);
+                .await;
         }
 
         // Fallback path (`supports_dir_move == false`): leaf entries were versioned individually.
