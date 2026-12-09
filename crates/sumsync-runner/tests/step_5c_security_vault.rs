@@ -2068,13 +2068,23 @@ fn windows_keyfile_and_vault_reject_broad_dacls_and_enforce_owner_only() {
         "failed vault persist must roll back in-memory mutation"
     );
 
-    // 8. Restoring owner-only read-only DACL on vault permits reopening and reading secrets.
+    // 8. Restoring owner-only read-only DACL on vault (removing the explicit BUILTIN\Users ACE
+    //    added in step 7) permits reopening and reading secrets.
+    restrict_path_owner_only(&vault_path).unwrap();
+    if user_sid != "S-1-5-18" {
+        run_icacls(&[vault_path.to_str().unwrap(), "/remove:g", "*S-1-5-18"]);
+    }
     run_icacls(&[
         vault_path.to_str().unwrap(),
         "/inheritance:r",
         "/grant:r",
         &grant_ro,
     ]);
+    let ro_snap = inspect_windows_dacl(&vault_path).unwrap();
+    assert!(
+        !ro_snap.aces.iter().any(|a| a.sid == "S-1-5-32-545"),
+        "BUILTIN\\Users ACE must be removed before read-only reopen: {ro_snap:?}"
+    );
     let ro_reopen = EncryptedFileSecretStore::open(&vault_path, &unlock);
     restrict_path_owner_only(&vault_path).unwrap();
     let ro_store = ro_reopen.expect("owner-only read-only vault must reopen cleanly");

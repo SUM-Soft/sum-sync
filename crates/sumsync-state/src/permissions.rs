@@ -348,16 +348,14 @@ pub(crate) fn ensure_parent_dir(file_path: &Path) -> Result<(), StateError> {
 pub(crate) fn ensure_owner_only_file(path: &Path) -> Result<(), StateError> {
     ensure_parent_dir(path)?;
 
-    if !path.exists() {
-        match create_new_owner_only_file_handle(path) {
-            Ok(_) => return Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(source) => {
-                return Err(StateError::Io {
-                    path: path.to_path_buf(),
-                    source,
-                });
-            }
+    match create_new_owner_only_file_handle(path) {
+        Ok(_) => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(source) => {
+            return Err(StateError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
         }
     }
 
@@ -387,17 +385,15 @@ pub(crate) fn restrict_file_permissions(path: &Path) -> Result<(), StateError> {
 /// Restricts permissions (`0600` on Unix; protected owner-only DACL on Windows) on `db_path` and
 /// any SQLite WAL/SHM sidecar files (`-wal`, `-shm`) that currently exist on disk.
 pub(crate) fn restrict_sqlite_sidecars(db_path: &Path) -> Result<(), StateError> {
-    if db_path.exists() {
-        restrict_file_permissions(db_path)?;
-    }
-    for suffix in ["-wal", "-shm"] {
-        let sidecar = append_suffix(db_path, suffix);
-        if sidecar.exists() {
-            match restrict_file_permissions(&sidecar) {
-                Ok(()) => {}
-                Err(StateError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => return Err(err),
-            }
+    for candidate in [
+        db_path.to_path_buf(),
+        append_suffix(db_path, "-wal"),
+        append_suffix(db_path, "-shm"),
+    ] {
+        match restrict_file_permissions(&candidate) {
+            Ok(()) => {}
+            Err(StateError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
     }
     Ok(())

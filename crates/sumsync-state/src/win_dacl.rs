@@ -177,9 +177,6 @@ fn encode_wide_nul(path: &Path) -> io::Result<Vec<u16>> {
 /// `CreateFileW` / `CreateDirectoryW` work reliably for deeply nested state, lock, and vault dirs.
 fn maybe_to_extended_path(path: &Path) -> PathBuf {
     let raw_wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    if raw_wide.len() < 248 {
-        return path.to_path_buf();
-    }
     let already_prefixed = raw_wide.len() >= 4
         && raw_wide[0] == u16::from(b'\\')
         && raw_wide[1] == u16::from(b'\\')
@@ -188,11 +185,23 @@ fn maybe_to_extended_path(path: &Path) -> PathBuf {
     if already_prefixed {
         return path.to_path_buf();
     }
+    if path.is_absolute() && raw_wide.len() < 248 {
+        return path.to_path_buf();
+    }
 
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+        match std::env::current_dir() {
+            Ok(cwd) => {
+                let joined = cwd.join(path);
+                if joined.as_os_str().encode_wide().count() < 248 {
+                    return path.to_path_buf();
+                }
+                joined
+            }
+            Err(_) => return path.to_path_buf(),
+        }
     };
 
     let mut prefix_str = OsString::new();
@@ -543,6 +552,12 @@ pub(crate) fn ensure_owner_only_dir(dir: &Path) -> io::Result<()> {
     if dir.as_os_str().is_empty() {
         return Ok(());
     }
+    // Normalize paths approaching MAX_PATH to `\\?\` once up front so every
+    // `fs::metadata`, `fs::symlink_metadata`, and `CreateDirectoryW` call sees
+    // the exact same extended-length path on default Windows (`LongPathsEnabled = 0`).
+    let normalized = maybe_to_extended_path(dir);
+    let dir = normalized.as_path();
+
     match fs::metadata(dir) {
         Ok(meta) if meta.is_dir() => return Ok(()),
         Ok(_) => {

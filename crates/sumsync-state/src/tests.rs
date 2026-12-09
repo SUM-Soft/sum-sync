@@ -772,3 +772,40 @@ fn windows_create_new_owner_only_file_supports_write_flush_sync_and_rename() {
     fs::rename(&tmp, &final_path).expect("rename");
     assert_windows_protected_owner_only_dacl(&final_path, false);
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_ensure_owner_only_dir_handles_long_paths_on_create_and_reopen() {
+    use crate::permissions::{
+        create_new_owner_only_file_handle, ensure_owner_only_dir, restrict_path_owner_only,
+    };
+
+    let dir = TempDir::new("win-long-dacl");
+    let mut deep = dir.path.clone();
+    // Push non-verbatim path well beyond Windows MAX_PATH (260 chars).
+    for i in 0..8 {
+        deep = deep.join(format!("segment_{i}_0123456789abcdef0123456789abcdef"));
+    }
+    assert!(
+        deep.as_os_str().len() >= 260,
+        "expected long path >= 260 chars, got {}",
+        deep.as_os_str().len()
+    );
+
+    // 1. Initial creation succeeds and hardens the deep directory.
+    ensure_owner_only_dir(&deep).expect("create long owner-only dir");
+    assert_windows_protected_owner_only_dacl(&deep, true);
+
+    // 2. Re-calling on the already-existing long path must be an idempotent Ok(()).
+    ensure_owner_only_dir(&deep).expect("reopen existing long owner-only dir");
+
+    // 3. Creating & hardening a file inside the long path also works.
+    let file_path = deep.join("state.db");
+    drop(create_new_owner_only_file_handle(&file_path).expect("create long owner-only file"));
+    restrict_path_owner_only(&file_path).expect("harden existing long owner-only file");
+    assert_windows_protected_owner_only_dacl(&file_path, false);
+
+    // Clean up deep tree via extended-length prefix so TempDir::drop doesn't hit MAX_PATH.
+    let ext_root = PathBuf::from(format!(r"\\?\{}", dir.path.display()));
+    let _ = fs::remove_dir_all(&ext_root);
+}
