@@ -85,7 +85,14 @@ fn write_file_with_mode(path: &Path, bytes: &[u8], unix_mode: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(unix_mode))
             .expect("set test file unix mode");
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if (unix_mode & !0o600) == 0 {
+            sumsync_state::permissions::restrict_path_owner_only(path)
+                .expect("harden Windows test file DACL");
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = unix_mode;
     }
@@ -1796,4 +1803,319 @@ fn memory_secret_store_upload_session_cipher_persistence_roundtrip() {
             "https://u.test/1"
         );
     });
+}
+
+#[cfg(windows)]
+fn assert_windows_protected_owner_only_dacl(path: &Path, is_dir: bool) {
+    use std::collections::BTreeSet;
+
+    use sumsync_state::permissions::{
+        WIN_ACE_FLAG_CONTAINER_INHERIT, WIN_ACE_FLAG_INHERITED, WIN_ACE_FLAG_OBJECT_INHERIT,
+        WIN_ACE_TYPE_ACCESS_ALLOWED, inspect_windows_dacl,
+    };
+
+    let display = path.display();
+    let snap = inspect_windows_dacl(path)
+        .unwrap_or_else(|err| panic!("inspect_windows_dacl({display}) failed: {err}"));
+    assert!(snap.dacl_present, "DACL must be present on {display}");
+    assert!(
+        snap.dacl_protected,
+        "SE_DACL_PROTECTED must be set on {display}"
+    );
+
+    let mut expected_sids = BTreeSet::new();
+    expected_sids.insert(snap.current_user_sid.clone());
+    expected_sids.insert("S-1-5-18".to_owned());
+
+    let expected_flags = if is_dir {
+        WIN_ACE_FLAG_OBJECT_INHERIT | WIN_ACE_FLAG_CONTAINER_INHERIT
+    } else {
+        0
+    };
+
+    let mut observed_sids = BTreeSet::new();
+    for ace in &snap.aces {
+        assert_eq!(
+            ace.ace_flags & WIN_ACE_FLAG_INHERITED,
+            0,
+            "unexpected inherited ACE on {display}: {ace:?}"
+        );
+        assert_eq!(
+            ace.ace_type, WIN_ACE_TYPE_ACCESS_ALLOWED,
+            "expected only ACCESS_ALLOWED ACEs on {display}: {ace:?}"
+        );
+        assert_eq!(
+            ace.ace_flags, expected_flags,
+            "unexpected ACE flags on {display}: {ace:?}"
+        );
+        assert_ne!(
+            ace.sid, "S-1-1-0",
+            "Everyone (S-1-1-0) must not appear on {display}"
+        );
+        assert_ne!(
+            ace.sid, "S-1-5-32-545",
+            "BUILTIN\\Users (S-1-5-32-545) must not appear on {display}"
+        );
+        assert_ne!(
+            ace.sid, "S-1-5-32-544",
+            "BUILTIN\\Administrators (S-1-5-32-544) must not appear on {display}"
+        );
+        observed_sids.insert(ace.sid.clone());
+    }
+    assert_eq!(
+        observed_sids, expected_sids,
+        "unexpected trustee SIDs on {display}: {snap:?}"
+    );
+}
+
+#[cfg(windows)]
+fn run_icacls(args: &[&str]) {
+    let output = std::process::Command::new("icacls")
+        .args(args)
+        .output()
+        .expect("spawn icacls");
+    assert!(
+        output.status.success(),
+        "icacls {args:?} failed (status={}): stdout={}, stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_lock_dir_and_lock_file_enforce_protected_owner_only_dacl() {
+    use sumsync_runner::{OsJobLock, RunnerError};
+    use sumsync_state::permissions::inspect_windows_dacl;
+
+    let dir = TestDir::new("win-lock-dacl");
+    let broad_parent = dir.path().join("broad");
+    fs::create_dir_all(&broad_parent).unwrap();
+    let broad_str = broad_parent.to_str().expect("UTF-8 temp path");
+    run_icacls(&[broad_str, "/grant", "*S-1-1-0:(OI)(CI)(R)"]);
+    run_icacls(&[broad_str, "/grant", "*S-1-5-32-545:(OI)(CI)(R)"]);
+
+    let locks_dir = broad_parent.join("locks");
+    let lock = OsJobLock::acquire(&locks_dir, "job-win-dacl").expect("acquire OS job lock");
+    let lock_path = lock.path().to_path_buf();
+
+    assert_windows_protected_owner_only_dacl(&locks_dir, true);
+    assert_windows_protected_owner_only_dacl(&lock_path, false);
+
+    // Concurrent acquisition while lock is held must still fail with JobAlreadyRunning.
+    let contention = OsJobLock::acquire(&locks_dir, "job-win-dacl");
+    assert!(
+        matches!(contention, Err(RunnerError::JobAlreadyRunning { ref job_id }) if job_id == "job-win-dacl"),
+        "expected JobAlreadyRunning contention error, got {contention:?}"
+    );
+
+    drop(lock);
+
+    // Weakening an existing lock file's DACL must be re-hardened on the next acquire.
+    let lock_str = lock_path.to_str().expect("UTF-8 lock path");
+    run_icacls(&[lock_str, "/grant", "*S-1-1-0:(R)"]);
+    run_icacls(&[lock_str, "/grant", "*S-1-5-32-545:(R)"]);
+    let weakened = inspect_windows_dacl(&lock_path).unwrap();
+    assert!(weakened.aces.iter().any(|a| a.sid == "S-1-1-0"));
+
+    let reacquired = OsJobLock::acquire(&locks_dir, "job-win-dacl").expect("re-acquire OS lock");
+    assert_windows_protected_owner_only_dacl(reacquired.path(), false);
+
+    reacquired.unlock_and_remove().unwrap();
+    assert!(!lock_path.exists());
+}
+
+#[cfg(windows)]
+#[test]
+#[allow(clippy::too_many_lines)]
+fn windows_keyfile_and_vault_reject_broad_dacls_and_enforce_owner_only() {
+    use sumsync_state::permissions::{inspect_windows_dacl, restrict_path_owner_only};
+
+    let dir = TestDir::new("win-vault-dacl");
+    let broad_parent = dir.path().join("broad");
+    fs::create_dir_all(&broad_parent).unwrap();
+    let broad_str = broad_parent.to_str().expect("UTF-8 temp path");
+    run_icacls(&[broad_str, "/grant", "*S-1-1-0:(OI)(CI)(R)"]);
+    run_icacls(&[broad_str, "/grant", "*S-1-5-32-545:(OI)(CI)(R)"]);
+
+    // 1. Keyfile inheriting Everyone + BUILTIN\Users from broad_parent must be rejected.
+    let inherited_key = broad_parent.join("inherited.key");
+    fs::write(&inherited_key, [0xAA; 48]).unwrap();
+    let err = DaemonUnlockSource::keyfile(&inherited_key)
+        .load_master_key()
+        .unwrap_err();
+    assert!(
+        matches!(err, VaultError::InsecureWindowsDacl { .. }),
+        "expected InsecureWindowsDacl for inherited broad keyfile, got {err:?}"
+    );
+    assert!(matches!(
+        StorageError::from(err),
+        StorageError::PermissionDenied(_)
+    ));
+
+    // 2. Explicit non-owner read ACEs for Everyone, BUILTIN\Users, and Authenticated Users must
+    //    each be rejected individually.
+    for (label, sid) in [
+        ("everyone", "S-1-1-0"),
+        ("users", "S-1-5-32-545"),
+        ("auth_users", "S-1-5-11"),
+    ] {
+        let bad_key = broad_parent.join(format!("bad_{label}.key"));
+        fs::write(&bad_key, [0xBB; 40]).unwrap();
+        restrict_path_owner_only(&bad_key).unwrap();
+        let grant_arg = format!("*{sid}:(R)");
+        run_icacls(&[bad_key.to_str().unwrap(), "/grant", &grant_arg]);
+
+        let err = DaemonUnlockSource::keyfile(&bad_key)
+            .load_master_key()
+            .unwrap_err();
+        assert!(
+            matches!(err, VaultError::InsecureWindowsDacl { ref reason, .. } if reason.contains(sid)),
+            "principal {label} ({sid}) must be rejected with SID in reason, got {err:?}"
+        );
+    }
+
+    // 3. Valid hardened owner-only keyfile is accepted.
+    let secure_key = broad_parent.join("secure.key");
+    fs::write(&secure_key, [0xCC; 48]).unwrap();
+    restrict_path_owner_only(&secure_key).unwrap();
+    let user_sid = inspect_windows_dacl(&secure_key).unwrap().current_user_sid;
+    let _master = DaemonUnlockSource::keyfile(&secure_key)
+        .load_master_key()
+        .expect("hardened owner-only keyfile must load");
+
+    // 4. Auto mode fails closed on an insecure $CREDENTIALS_DIRECTORY/<name> (must NOT fall back
+    //    to a secure $SUMSYNC_KEYFILE).
+    let creds_dir = broad_parent.join("creds");
+    fs::create_dir_all(&creds_dir).unwrap();
+    let bad_cred = creds_dir.join(DEFAULT_SYSTEMD_CREDENTIAL_NAME);
+    fs::write(&bad_cred, [0xDD; 48]).unwrap();
+    let env_vars = vec![
+        (
+            SYSTEMD_CREDENTIALS_DIR_ENV,
+            creds_dir.as_os_str().to_owned(),
+        ),
+        (KEYFILE_ENV, secure_key.as_os_str().to_owned()),
+    ];
+    let auto_err = DaemonUnlockSource::auto()
+        .load_master_key_with_env(make_env_lookup(&env_vars))
+        .unwrap_err();
+    assert!(
+        matches!(auto_err, VaultError::InsecureWindowsDacl { .. }),
+        "Auto mode must fail closed on insecure credential DACL, got {auto_err:?}"
+    );
+
+    // 5. Read-only owner-only keyfile (analogous to Unix 0400) and standard private profile
+    //    keyfile ({CurrentUser, SYSTEM, BUILTIN\Administrators}) are both accepted.
+    let ro_key = broad_parent.join("readonly.key");
+    fs::write(&ro_key, [0xEE; 32]).unwrap();
+    let grant_ro = format!("*{user_sid}:(R)");
+    run_icacls(&[
+        ro_key.to_str().unwrap(),
+        "/inheritance:r",
+        "/grant:r",
+        &grant_ro,
+    ]);
+    let ro_res = DaemonUnlockSource::keyfile(&ro_key).load_master_key();
+    // Restore owner full control before assertions so TestDir Drop always cleans up cleanly.
+    restrict_path_owner_only(&ro_key).unwrap();
+    ro_res.expect("owner-only read-only keyfile must be accepted");
+
+    let admin_private_key = broad_parent.join("admin_private.key");
+    fs::write(&admin_private_key, [0xEF; 32]).unwrap();
+    restrict_path_owner_only(&admin_private_key).unwrap();
+    run_icacls(&[
+        admin_private_key.to_str().unwrap(),
+        "/grant",
+        "*S-1-5-32-544:(F)",
+    ]);
+    DaemonUnlockSource::keyfile(&admin_private_key)
+        .load_master_key()
+        .expect("private file with CurrentUser + SYSTEM + Administrators must be accepted");
+
+    // 6. Newly created vault parent dir and vault file carry protected owner-only DACLs, and
+    //    remain hardened across atomic updates.
+    let nested_vault_dir = broad_parent.join("nested-vault-dir");
+    let vault_path = nested_vault_dir.join("secrets.vault");
+    let unlock = DaemonUnlockSource::keyfile(&secure_key);
+    let store = EncryptedFileSecretStore::open(&vault_path, &unlock).unwrap();
+    store
+        .set_secret_sync("token", SecretString::from("my-oauth-refresh-token"))
+        .unwrap();
+
+    assert_windows_protected_owner_only_dacl(&nested_vault_dir, true);
+    assert_windows_protected_owner_only_dacl(&vault_path, false);
+
+    store
+        .set_secret_sync("token2", SecretString::from("second-secret"))
+        .unwrap();
+    assert_windows_protected_owner_only_dacl(&vault_path, false);
+
+    // 7. Weakening vault DACL with BUILTIN\Users:(R) causes BOTH reopen AND in-place
+    //    set_secret_sync to fail closed with InsecureWindowsDacl (rolling back in-memory state).
+    run_icacls(&[vault_path.to_str().unwrap(), "/grant", "*S-1-5-32-545:(R)"]);
+    assert!(matches!(
+        EncryptedFileSecretStore::open(&vault_path, &unlock),
+        Err(VaultError::InsecureWindowsDacl { .. })
+    ));
+    assert!(matches!(
+        store.set_secret_sync("blocked", SecretString::from("value")),
+        Err(VaultError::InsecureWindowsDacl { .. })
+    ));
+    assert!(
+        store.get_secret_sync("blocked").unwrap().is_none(),
+        "failed vault persist must roll back in-memory mutation"
+    );
+
+    // 8. Restoring owner-only read-only DACL on vault permits reopening and reading secrets.
+    run_icacls(&[
+        vault_path.to_str().unwrap(),
+        "/inheritance:r",
+        "/grant:r",
+        &grant_ro,
+    ]);
+    let ro_reopen = EncryptedFileSecretStore::open(&vault_path, &unlock);
+    restrict_path_owner_only(&vault_path).unwrap();
+    let ro_store = ro_reopen.expect("owner-only read-only vault must reopen cleanly");
+    assert_eq!(
+        ro_store
+            .get_secret_sync("token")
+            .unwrap()
+            .unwrap()
+            .expose_secret(),
+        "my-oauth-refresh-token"
+    );
+
+    // 9. Directory junction (Windows reparse point, creatable without SeCreateSymbolicLinkPrivilege)
+    //    is refused as SymlinkRefused on both keyfile and vault open.
+    let target_dir = broad_parent.join("junction_target");
+    fs::create_dir_all(&target_dir).unwrap();
+    let junction = broad_parent.join("reparse_junction");
+    let mklink = std::process::Command::new("cmd")
+        .args([
+            "/C",
+            "mklink",
+            "/J",
+            junction.to_str().unwrap(),
+            target_dir.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn cmd mklink /J");
+    assert!(
+        mklink.status.success(),
+        "mklink /J failed: {}",
+        String::from_utf8_lossy(&mklink.stderr)
+    );
+    let key_junc = DaemonUnlockSource::keyfile(&junction).load_master_key();
+    let vault_junc = EncryptedFileSecretStore::open(&junction, &unlock);
+    let _ = fs::remove_dir(&junction);
+    assert!(
+        matches!(key_junc, Err(VaultError::SymlinkRefused { .. })),
+        "junction keyfile must return SymlinkRefused, got {key_junc:?}"
+    );
+    assert!(
+        matches!(vault_junc, Err(VaultError::SymlinkRefused { .. })),
+        "junction vault must return SymlinkRefused, got {vault_junc:?}"
+    );
 }

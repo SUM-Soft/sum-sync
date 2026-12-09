@@ -163,7 +163,7 @@ CREATE TABLE run_audit_events (
 ### 7.3 Two-Layer Mutual Exclusion: OS Exclusive Process Lock + Monotonic `fencing_token`
 To eliminate the single-host split-brain race where a paused Process A resumes after its SQLite lease expires while Process B is running:
 1. **Layer 1 — Kernel-Enforced OS Exclusive Lock (Acquired FIRST):**
-   - Derive `<canonical_db_dir>/locks/<job_id>.lock` from the canonicalized `state.db` directory (`0600` permissions) and acquire a non-blocking exclusive OS lock:
+   - Derive `<canonical_db_dir>/locks/<job_id>.lock` from the canonicalized `state.db` directory (`0600` on Unix; protected owner-only DACL on Windows) and acquire a non-blocking exclusive OS lock:
      - **Linux / macOS:** `flock(LOCK_EX | LOCK_NB)`
      - **Windows:** `LockFileEx(LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY)`
    - Hold the open file descriptor for the **entire duration** of the run. If another local process tries to run the same job while Process A is alive (even if Process A is paused by the OS scheduler or stalled on I/O), the kernel rejects Process B immediately with `RunnerError::JobAlreadyRunning`. If Process A crashes (`SIGKILL` / power loss), the OS kernel automatically releases the lock!

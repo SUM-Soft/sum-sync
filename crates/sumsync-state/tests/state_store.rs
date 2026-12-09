@@ -158,6 +158,20 @@ fn file_backed_store_creates_nested_dir_and_owner_only_permissions() {
             }
         }
     }
+
+    #[cfg(windows)]
+    {
+        assert_windows_protected_owner_only_dacl(&nested_dir, true);
+        assert_windows_protected_owner_only_dacl(&db_path, false);
+        for suffix in ["-wal", "-shm"] {
+            let mut os = db_path.as_os_str().to_os_string();
+            os.push(suffix);
+            let sidecar = PathBuf::from(os);
+            if sidecar.exists() {
+                assert_windows_protected_owner_only_dacl(&sidecar, false);
+            }
+        }
+    }
 }
 
 #[test]
@@ -2275,4 +2289,184 @@ fn set_journal_expected_hash_enforces_in_progress_fencing_and_validation() {
         .unwrap();
     assert_eq!(reconciled_req.len(), 1);
     assert_eq!(reconciled_req[0].expected_hash.as_ref(), Some(&valid_hash));
+}
+
+#[cfg(windows)]
+fn assert_windows_protected_owner_only_dacl(path: &std::path::Path, is_dir: bool) {
+    use std::collections::BTreeSet;
+
+    use sumsync_state::permissions::{
+        WIN_ACE_FLAG_CONTAINER_INHERIT, WIN_ACE_FLAG_INHERITED, WIN_ACE_FLAG_OBJECT_INHERIT,
+        WIN_ACE_TYPE_ACCESS_ALLOWED, inspect_windows_dacl,
+    };
+
+    let display = path.display();
+    let snap = inspect_windows_dacl(path)
+        .unwrap_or_else(|err| panic!("inspect_windows_dacl({display}) failed: {err}"));
+    assert!(snap.dacl_present, "DACL must be present on {display}");
+    assert!(
+        snap.dacl_protected,
+        "SE_DACL_PROTECTED must be set on {display}"
+    );
+
+    let mut expected_sids = BTreeSet::new();
+    expected_sids.insert(snap.current_user_sid.clone());
+    expected_sids.insert("S-1-5-18".to_owned());
+
+    let expected_flags = if is_dir {
+        WIN_ACE_FLAG_OBJECT_INHERIT | WIN_ACE_FLAG_CONTAINER_INHERIT
+    } else {
+        0
+    };
+
+    let mut observed_sids = BTreeSet::new();
+    for ace in &snap.aces {
+        assert_eq!(
+            ace.ace_flags & WIN_ACE_FLAG_INHERITED,
+            0,
+            "unexpected inherited ACE on {display}: {ace:?}"
+        );
+        assert_eq!(
+            ace.ace_type, WIN_ACE_TYPE_ACCESS_ALLOWED,
+            "expected only ACCESS_ALLOWED ACEs on {display}: {ace:?}"
+        );
+        assert_eq!(
+            ace.ace_flags, expected_flags,
+            "unexpected ACE flags on {display}: {ace:?}"
+        );
+        assert_ne!(
+            ace.sid, "S-1-1-0",
+            "Everyone (S-1-1-0) must not appear on {display}"
+        );
+        assert_ne!(
+            ace.sid, "S-1-5-32-545",
+            "BUILTIN\\Users (S-1-5-32-545) must not appear on {display}"
+        );
+        assert_ne!(
+            ace.sid, "S-1-5-32-544",
+            "BUILTIN\\Administrators (S-1-5-32-544) must not appear on {display}"
+        );
+        observed_sids.insert(ace.sid.clone());
+    }
+    assert_eq!(
+        observed_sids, expected_sids,
+        "unexpected trustee SIDs on {display}: {snap:?}"
+    );
+}
+
+#[cfg(windows)]
+fn run_icacls(args: &[&str]) {
+    let output = std::process::Command::new("icacls")
+        .args(args)
+        .output()
+        .expect("spawn icacls");
+    assert!(
+        output.status.success(),
+        "icacls {args:?} failed (status={}): stdout={}, stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_state_db_sidecars_and_dirs_strip_inherited_broad_aces() {
+    use sumsync_state::permissions::inspect_windows_dacl;
+
+    let dir = TempDir::new("win-dacl");
+    let broad_parent = dir.path.join("broad");
+    fs::create_dir_all(&broad_parent).unwrap();
+    let broad_str = broad_parent.to_str().expect("UTF-8 temp path");
+    run_icacls(&[broad_str, "/grant", "*S-1-1-0:(OI)(CI)(R)"]);
+    run_icacls(&[broad_str, "/grant", "*S-1-5-32-545:(OI)(CI)(R)"]);
+
+    // 1. Nested state dirs, state.db, -wal, and -shm all strip inherited Everyone / Users ACEs.
+    let nested_root = broad_parent.join("nested");
+    let nested_state = nested_root.join("state");
+    let nested_db = nested_state.join("state.db");
+    {
+        let mut store = StateStore::open(&nested_db).expect("open nested store");
+        store
+            .create_job(&sample_job("job-nested", "Nested"))
+            .unwrap();
+
+        assert_windows_protected_owner_only_dacl(&nested_root, true);
+        assert_windows_protected_owner_only_dacl(&nested_state, true);
+        assert_windows_protected_owner_only_dacl(&nested_db, false);
+
+        let mut saw_sidecar = false;
+        for suffix in ["-wal", "-shm"] {
+            let mut os = nested_db.as_os_str().to_os_string();
+            os.push(suffix);
+            let sidecar = PathBuf::from(os);
+            if sidecar.exists() {
+                saw_sidecar = true;
+                assert_windows_protected_owner_only_dacl(&sidecar, false);
+            }
+        }
+        assert!(
+            saw_sidecar,
+            "expected at least one WAL/SHM sidecar file while connection is open"
+        );
+    }
+
+    // Pre-existing broad parent directory must not have its DACL overwritten.
+    let broad_snap = inspect_windows_dacl(&broad_parent).unwrap();
+    assert!(
+        broad_snap.aces.iter().any(|a| a.sid == "S-1-1-0"),
+        "pre-existing parent directory must retain its original ACL"
+    );
+
+    // 2. Direct DB inside broad parent: open -> close (removes sidecars) -> reopen -> write
+    //    must harden both state.db and lazily recreated -wal / -shm sidecars.
+    let direct_db = broad_parent.join("direct.db");
+    {
+        let mut store = StateStore::open(&direct_db).expect("open direct store");
+        store
+            .create_job(&sample_job("job-direct", "Direct"))
+            .unwrap();
+        assert_windows_protected_owner_only_dacl(&direct_db, false);
+        for suffix in ["-wal", "-shm"] {
+            let mut os = direct_db.as_os_str().to_os_string();
+            os.push(suffix);
+            let sidecar = PathBuf::from(os);
+            if sidecar.exists() {
+                assert_windows_protected_owner_only_dacl(&sidecar, false);
+            }
+        }
+    }
+    {
+        let mut reopened = StateStore::open(&direct_db).expect("reopen direct store");
+        reopened
+            .update_job(
+                "job-direct",
+                "Direct-Renamed",
+                &JobConfig::default(),
+                r#"{"kind":"local","path":"C:/left"}"#,
+                r#"{"kind":"local","path":"C:/right"}"#,
+                1_700_000_000_500,
+            )
+            .unwrap();
+        assert_windows_protected_owner_only_dacl(&direct_db, false);
+        for suffix in ["-wal", "-shm"] {
+            let mut os = direct_db.as_os_str().to_os_string();
+            os.push(suffix);
+            let sidecar = PathBuf::from(os);
+            if sidecar.exists() {
+                assert_windows_protected_owner_only_dacl(&sidecar, false);
+            }
+        }
+    }
+
+    // 3. Pre-existing weak DB file (inheriting Everyone + Users) is hardened on StateStore::open.
+    let weak_db = broad_parent.join("preexisting.db");
+    fs::write(&weak_db, b"").unwrap();
+    let weak_before = inspect_windows_dacl(&weak_db).unwrap();
+    assert!(
+        weak_before.aces.iter().any(|a| a.sid == "S-1-1-0"),
+        "expected broad inherited Everyone ACE before StateStore::open"
+    );
+    let _hardened = StateStore::open(&weak_db).expect("open & harden pre-existing empty db");
+    assert_windows_protected_owner_only_dacl(&weak_db, false);
 }
