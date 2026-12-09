@@ -772,11 +772,33 @@ async fn overwrite_rollback_on_write_error_real_local_and_memory_endpoints() {
         .expect_err("mid-stream drop must fail restore");
         assert!(matches!(err, RunnerError::Storage(_)));
 
-        // Live destination rolled back cleanly to `"live-payload-v2"`!
-        assert_eq!(
-            read_endpoint_bytes(ep.as_ref(), &rp("payload.bin")).await,
-            b"live-payload-v2"
-        );
+        if atomic {
+            // Atomic endpoint: `write_stream` never mutates `dest_path` before verified rename,
+            // so strict no-clobber rollback restores `"live-payload-v2"` cleanly!
+            assert_eq!(
+                read_endpoint_bytes(ep.as_ref(), &rp("payload.bin")).await,
+                b"live-payload-v2"
+            );
+        } else {
+            // Non-atomic endpoint (Invariant I4(c)): rollback never deletes an occupied
+            // `dest_path`, keeping `"live-payload-v2"` safely preserved inside `.sumsync-versions`!
+            let snap_now = ep.snapshot().unwrap();
+            let mut found_backup = false;
+            for (p, e) in &snap_now.entries {
+                if e.kind == EntryKind::File
+                    && p.as_str().starts_with(".sumsync-versions/")
+                    && p != &snap_path
+                    && read_endpoint_bytes(ep.as_ref(), p).await == b"live-payload-v2"
+                {
+                    found_backup = true;
+                    break;
+                }
+            }
+            assert!(
+                found_backup,
+                "non-atomic mid-stream failure must keep prior destination safe in .sumsync-versions"
+            );
+        }
         // Original snapshot intact!
         assert_eq!(
             read_endpoint_bytes(ep.as_ref(), &snap_path).await,
@@ -1922,9 +1944,18 @@ async fn regression_r5_upfront_reserved_dest_validation_before_lock_and_nfd_vers
     );
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConcurrentRaceFailureMode {
+    PreconditionFailed,
+    TransientBeforePrecondition,
+    CancelledAfterRead,
+}
+
 struct ConcurrentDestCreateOnReadEndpoint {
     inner: Arc<MemoryEndpoint>,
     dest_path: RelPath,
+    mode: ConcurrentRaceFailureMode,
+    cancel: tokio_util::sync::CancellationToken,
     injected: std::sync::atomic::AtomicBool,
 }
 
@@ -1965,6 +1996,16 @@ impl StorageEndpoint for ConcurrentDestCreateOnReadEndpoint {
                     1_700_000_009_000,
                 )
                 .unwrap();
+            match self.mode {
+                ConcurrentRaceFailureMode::PreconditionFailed => {}
+                ConcurrentRaceFailureMode::TransientBeforePrecondition => {
+                    // Fail the immediately following `write_stream` call BEFORE its precondition check!
+                    self.inner.fail_on_op_index(self.inner.op_count());
+                }
+                ConcurrentRaceFailureMode::CancelledAfterRead => {
+                    self.cancel.cancel();
+                }
+            }
         }
         self.inner.read_stream(path, offset).await
     }
@@ -2056,70 +2097,91 @@ impl StorageEndpoint for ConcurrentDestCreateOnReadEndpoint {
 }
 
 #[tokio::test]
-async fn regression_r6_non_atomic_concurrent_dest_preserved_on_precondition_failure() {
-    let store = Arc::new(Mutex::new(StateStore::open_in_memory().unwrap()));
-    let job = create_mem_job(&store, "r6-non-atomic-race", JobConfig::default());
-    let inner = Arc::new(MemoryEndpoint::non_atomic_webdav("right"));
-    let snap_path = rp(".sumsync-versions/2025-12-06_13-00-00_run-1/op-1/doc.txt");
-    inner
-        .seed_file(&snap_path, b"older-snap-v1".as_slice(), 1_700_000_000_000)
-        .unwrap();
-    inner
-        .seed_file(
-            &rp("doc.txt"),
-            b"prior-live-v2".as_slice(),
-            1_700_000_001_000,
-        )
-        .unwrap();
+async fn regression_r6_non_atomic_concurrent_dest_preserved_across_all_failure_modes() {
+    for mode in [
+        ConcurrentRaceFailureMode::PreconditionFailed,
+        ConcurrentRaceFailureMode::TransientBeforePrecondition,
+        ConcurrentRaceFailureMode::CancelledAfterRead,
+    ] {
+        let store = Arc::new(Mutex::new(StateStore::open_in_memory().unwrap()));
+        let job = create_mem_job(&store, "r6-non-atomic-race", JobConfig::default());
+        let inner = Arc::new(MemoryEndpoint::non_atomic_webdav("right"));
+        let snap_path = rp(".sumsync-versions/2025-12-06_13-00-00_run-1/op-1/doc.txt");
+        inner
+            .seed_file(&snap_path, b"older-snap-v1".as_slice(), 1_700_000_000_000)
+            .unwrap();
+        inner
+            .seed_file(
+                &rp("doc.txt"),
+                b"prior-live-v2".as_slice(),
+                1_700_000_001_000,
+            )
+            .unwrap();
 
-    let ep: Arc<dyn StorageEndpoint> = Arc::new(ConcurrentDestCreateOnReadEndpoint {
-        inner: Arc::clone(&inner),
-        dest_path: rp("doc.txt"),
-        injected: std::sync::atomic::AtomicBool::new(false),
-    });
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let ep: Arc<dyn StorageEndpoint> = Arc::new(ConcurrentDestCreateOnReadEndpoint {
+            inner: Arc::clone(&inner),
+            dest_path: rp("doc.txt"),
+            mode,
+            cancel: cancel.clone(),
+            injected: std::sync::atomic::AtomicBool::new(false),
+        });
 
-    let mut opts = RestoreVersionOptions::new(rp("doc.txt"));
-    opts.side = Some(Side::Right);
-    opts.overwrite = true;
-    opts.now_ms_override = Some(1_765_026_900_000);
-    let err = restore_endpoint_version(Arc::clone(&store), &job, None, Some(ep), opts)
-        .await
-        .expect_err("concurrent destination creation must fail with PreconditionFailed");
-    assert!(
-        matches!(
-            err,
-            RunnerError::Storage(StorageError::PreconditionFailed { .. })
-        ),
-        "expected PreconditionFailed, got {err:?}"
-    );
-
-    // Concurrently created user file at `doc.txt` MUST survive untouched (Invariant I2)!
-    assert_eq!(
-        read_endpoint_bytes(inner.as_ref(), &rp("doc.txt")).await,
-        b"concurrent-user-edit"
-    );
-    // Original snapshot stays intact!
-    assert_eq!(
-        read_endpoint_bytes(inner.as_ref(), &snap_path).await,
-        b"older-snap-v1"
-    );
-    // Overwritten prior live bytes (`"prior-live-v2"`) remain safely preserved in `.sumsync-versions`!
-    let snap_now = inner.snapshot().unwrap();
-    let mut found_backup = false;
-    for (p, e) in &snap_now.entries {
-        if e.kind == EntryKind::File
-            && p.as_str().starts_with(".sumsync-versions/")
-            && p != &snap_path
-            && read_endpoint_bytes(inner.as_ref(), p).await == b"prior-live-v2"
-        {
-            found_backup = true;
-            break;
+        let mut opts = RestoreVersionOptions::new(rp("doc.txt"));
+        opts.side = Some(Side::Right);
+        opts.overwrite = true;
+        opts.now_ms_override = Some(1_765_026_900_000);
+        opts.cancel = cancel;
+        let err = restore_endpoint_version(Arc::clone(&store), &job, None, Some(ep), opts)
+            .await
+            .expect_err("concurrent destination race must fail restore");
+        match mode {
+            ConcurrentRaceFailureMode::PreconditionFailed => assert!(
+                matches!(
+                    err,
+                    RunnerError::Storage(StorageError::PreconditionFailed { .. })
+                ),
+                "mode={mode:?}: expected PreconditionFailed, got {err:?}"
+            ),
+            ConcurrentRaceFailureMode::TransientBeforePrecondition => assert!(
+                matches!(err, RunnerError::Storage(StorageError::Transient(_))),
+                "mode={mode:?}: expected Transient, got {err:?}"
+            ),
+            ConcurrentRaceFailureMode::CancelledAfterRead => assert!(
+                matches!(err, RunnerError::Cancelled),
+                "mode={mode:?}: expected Cancelled, got {err:?}"
+            ),
         }
+
+        // Concurrently created user file at `doc.txt` MUST survive untouched (Invariant I2)!
+        assert_eq!(
+            read_endpoint_bytes(inner.as_ref(), &rp("doc.txt")).await,
+            b"concurrent-user-edit",
+            "mode={mode:?}: concurrent user edit at dest_path was lost!"
+        );
+        // Original snapshot stays intact!
+        assert_eq!(
+            read_endpoint_bytes(inner.as_ref(), &snap_path).await,
+            b"older-snap-v1"
+        );
+        // Overwritten prior live bytes (`"prior-live-v2"`) remain safely preserved in `.sumsync-versions`!
+        let snap_now = inner.snapshot().unwrap();
+        let mut found_backup = false;
+        for (p, e) in &snap_now.entries {
+            if e.kind == EntryKind::File
+                && p.as_str().starts_with(".sumsync-versions/")
+                && p != &snap_path
+                && read_endpoint_bytes(inner.as_ref(), p).await == b"prior-live-v2"
+            {
+                found_backup = true;
+                break;
+            }
+        }
+        assert!(
+            found_backup,
+            "mode={mode:?}: prior live destination must remain safely preserved in .sumsync-versions when rollback cannot clobber concurrent edit"
+        );
     }
-    assert!(
-        found_backup,
-        "prior live destination must remain safely preserved in .sumsync-versions when rollback cannot clobber concurrent edit"
-    );
 }
 
 #[cfg(unix)]
@@ -2414,16 +2476,37 @@ proptest! {
             .await;
             prop_assert!(res.is_err());
 
-            // Prior destination bytes MUST be restored verbatim.
-            let after_live = read_endpoint_bytes(ep.as_ref(), &rp("data.bin")).await;
-            prop_assert_eq!(after_live, live_payload);
+            // Invariant I4(b)/(c):
+            // - On atomic endpoints, prior destination MUST be rolled back verbatim to `data.bin`.
+            // - On non-atomic endpoints, strict no-clobber rollback never deletes an occupied
+            //   `data.bin`, and prior destination bytes MUST remain safely preserved in
+            //   `.sumsync-versions` (or rolled back to `data.bin`).
+            let final_snap = ep.snapshot().unwrap();
+            if atomic {
+                let after_live = read_endpoint_bytes(ep.as_ref(), &rp("data.bin")).await;
+                prop_assert_eq!(after_live, live_payload);
+            } else {
+                let mut found_live = false;
+                for (p, e) in &final_snap.entries {
+                    if e.kind == EntryKind::File
+                        && p != &snap_path
+                        && read_endpoint_bytes(ep.as_ref(), p).await == live_payload
+                    {
+                        found_live = true;
+                        break;
+                    }
+                }
+                prop_assert!(
+                    found_live,
+                    "non-atomic mid-stream failure lost prior destination bytes (I2/I4)"
+                );
+            }
 
             // Original snapshot MUST remain intact.
             let after_snap = read_endpoint_bytes(ep.as_ref(), &snap_path).await;
             prop_assert_eq!(after_snap, snap_payload);
 
             // Zero temp files left behind.
-            let final_snap = ep.snapshot().unwrap();
             prop_assert!(
                 !final_snap
                     .entries

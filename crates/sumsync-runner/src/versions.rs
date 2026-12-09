@@ -643,7 +643,6 @@ async fn execute_atomic_restore(
     let lease_err_cell: Arc<Mutex<Option<StateError>>> = Arc::new(Mutex::new(None));
     let source_hash_cell: Arc<Mutex<Option<ContentHash>>> = Arc::new(Mutex::new(None));
     let mut write_stream_started = false;
-    let mut write_stream_committed = false;
 
     let write_res: Result<(u64, Option<ContentHash>), RunnerError> = async {
         verify_no_active_lease(store, &job.job_id)?;
@@ -752,7 +751,6 @@ async fn execute_atomic_restore(
                 before_commit,
             )
             .await?;
-        write_stream_committed = true;
 
         if receipt.bytes_written != snap_entry.size {
             cleanup_unverified_restored_target(
@@ -899,23 +897,11 @@ async fn execute_atomic_restore(
                     let _ = endpoint.cleanup_temp_files(Some(&restore_op_id)).await;
                 }
 
-                // Only remove a non-atomic partial file at `dest_path` when `write_stream`
-                // actually started, did NOT commit, and did NOT fail with `PreconditionFailed`
-                // (so a concurrently created file at `dest_path` is never silently deleted, I2).
-                let allow_non_atomic_partial_cleanup = !caps.supports_atomic_rename
-                    && write_stream_started
-                    && !write_stream_committed
-                    && !matches!(
-                        err,
-                        RunnerError::Storage(StorageError::PreconditionFailed { .. })
-                    );
-
                 if let Some((vpath, _)) = preserved_victim {
                     rollback_preserved_victim(
                         store,
                         &job.job_id,
                         endpoint.as_ref(),
-                        allow_non_atomic_partial_cleanup,
                         version_folder,
                         &vpath,
                         &dest_path,
@@ -1000,7 +986,6 @@ async fn rollback_preserved_victim(
     store: &Arc<Mutex<StateStore>>,
     job_id: &str,
     endpoint: &dyn StorageEndpoint,
-    allow_non_atomic_partial_cleanup: bool,
     version_folder: &str,
     vpath: &RelPath,
     dest_path: &RelPath,
@@ -1014,24 +999,10 @@ async fn rollback_preserved_victim(
         return;
     }
 
-    // On non-atomic endpoints, a mid-stream failure after `write_stream` started (without
-    // committing and without a `PreconditionFailed` conflict) may have left a partial file at
-    // `dest_path`. Never delete `dest_path` on atomic endpoints, when `write_stream` did not
-    // start, when `PreconditionFailed` fired, or after `write_stream` committed (Invariant I2).
-    if allow_non_atomic_partial_cleanup {
-        if let Ok(Some(partial)) = endpoint.stat(dest_path).await {
-            if partial.kind == EntryKind::File {
-                if verify_no_active_lease(store, job_id).is_err() {
-                    return;
-                }
-                let expected_partial = ExpectedEntryState::from_entry(&partial);
-                let _ = endpoint
-                    .delete_entry_if_unchanged(dest_path, &expected_partial)
-                    .await;
-            }
-        }
-    }
-
+    // Strict no-clobber rollback (`ExpectedEntryState::absent()`): never delete an occupied
+    // `dest_path` so any concurrent user write (or partial non-atomic state) cannot be silently
+    // overwritten; if `dest_path` is occupied, the preserved victim remains safely intact inside
+    // `version_folder` (Invariants I2 & I4, `docs/specs/cli.md` §11.4).
     match endpoint.stat(vpath).await {
         Ok(Some(victim_entry)) => {
             if verify_no_active_lease(store, job_id).is_err() {
