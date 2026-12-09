@@ -889,9 +889,12 @@ fn ensure_ancestors_for_writes(state: &mut PlannerState<'_>) {
                 action_group_id: None,
             });
             state.synthesized_ancestor_dirs.insert(op_id);
-            state.records.entry(dir_path.clone()).or_insert_with(|| {
+            let rec = state.records.entry(dir_path.clone()).or_insert_with(|| {
                 PathRecord::new(dir_path.clone(), DecisionReason::PreservedNonEmptyAncestor)
             });
+            if rec.suppressed_out_of_scope {
+                rec.reason = DecisionReason::PreservedNonEmptyAncestor;
+            }
             state.attach_op(&dir_path, op_id);
         }
     }

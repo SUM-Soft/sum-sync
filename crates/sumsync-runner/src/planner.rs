@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use sumsync_engine::{BaselineMap, PlanInput, PlanOptions};
+use sumsync_engine::{BaselineMap, ConflictResolutionSpec, PlanInput, PlanOptions};
 use sumsync_model::{
     DiffPlan, EndpointCapabilities, EndpointSnapshot, ExecutionEvent, HashAlgorithm, JobConfig,
     RelPath, RootInfo, ScanIssue, Side,
@@ -163,6 +163,110 @@ pub async fn plan_endpoints(
         baseline,
         plan_now_ms,
     })
+}
+
+/// Runs `sumsync_engine::plan_conflict_resolution` against already-scanned snapshots with a
+/// bounded hash-resolution loop in case the chosen resolution strategy requires any additional
+/// content hashes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn plan_conflict_resolution_from_outcome(
+    left: &dyn StorageEndpoint,
+    right: &dyn StorageEndpoint,
+    outcome: &mut PlanOutcome,
+    config: &JobConfig,
+    options: PlanOptions,
+    resolution: &ConflictResolutionSpec,
+    cancel: &CancellationToken,
+) -> Result<DiffPlan, RunnerError> {
+    if cancel.is_cancelled() {
+        return Err(RunnerError::Cancelled);
+    }
+
+    let mut attempted_hashes: HashSet<(Side, RelPath, HashAlgorithm)> = HashSet::new();
+    let mut diff_plan = sumsync_engine::plan_conflict_resolution(
+        &PlanInput {
+            left: &outcome.left_snapshot,
+            right: &outcome.right_snapshot,
+            baseline: &outcome.baseline,
+            left_caps: &outcome.left_caps,
+            right_caps: &outcome.right_caps,
+            config,
+            plan_now_ms: outcome.plan_now_ms,
+            options,
+        },
+        resolution,
+    )?;
+
+    while !diff_plan.hash_requests.is_empty() {
+        if cancel.is_cancelled() {
+            return Err(RunnerError::Cancelled);
+        }
+
+        let mut made_progress = false;
+        let requests = std::mem::take(&mut diff_plan.hash_requests);
+
+        for (side, rel_path, alg) in requests {
+            if cancel.is_cancelled() {
+                return Err(RunnerError::Cancelled);
+            }
+            if !attempted_hashes.insert((side, rel_path.clone(), alg)) {
+                continue;
+            }
+            made_progress = true;
+
+            let endpoint: &dyn StorageEndpoint = match side {
+                Side::Left => left,
+                Side::Right => right,
+            };
+            let snapshot = match side {
+                Side::Left => &mut outcome.left_snapshot,
+                Side::Right => &mut outcome.right_snapshot,
+            };
+
+            match endpoint.compute_hash(&rel_path, alg).await {
+                Ok(content_hash) => {
+                    if let Some(entry) = snapshot.entries.get_mut(&rel_path) {
+                        entry.hash = Some(content_hash);
+                    }
+                }
+                Err(StorageError::PermissionDenied(message)) => {
+                    snapshot.issues.push(ScanIssue::PermissionDenied {
+                        path: rel_path,
+                        is_directory: false,
+                        message,
+                    });
+                }
+                Err(err) => return Err(RunnerError::Storage(err)),
+            }
+        }
+
+        if !made_progress {
+            return Err(RunnerError::HashResolutionFailed(
+                "conflict resolution planner continued requesting hashes that were already attempted"
+                    .to_owned(),
+            ));
+        }
+
+        diff_plan = sumsync_engine::plan_conflict_resolution(
+            &PlanInput {
+                left: &outcome.left_snapshot,
+                right: &outcome.right_snapshot,
+                baseline: &outcome.baseline,
+                left_caps: &outcome.left_caps,
+                right_caps: &outcome.right_caps,
+                config,
+                plan_now_ms: outcome.plan_now_ms,
+                options,
+            },
+            resolution,
+        )?;
+    }
+
+    if cancel.is_cancelled() {
+        return Err(RunnerError::Cancelled);
+    }
+
+    Ok(diff_plan)
 }
 
 fn extract_full_snapshot(

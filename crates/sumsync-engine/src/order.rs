@@ -60,7 +60,16 @@ pub(crate) fn finalize_plan(mut state: PlannerState<'_>) -> DiffPlan {
             conflicts.push(conflict.clone());
         }
 
+        let is_suppressed = rec.suppressed_out_of_scope
+            && action_indices.is_empty()
+            && rec.conflict.is_none()
+            && rec.issue_indices.is_empty();
+        if is_suppressed {
+            continue;
+        }
+
         let is_plain_unchanged = rec.reason == DecisionReason::UnchangedBothSides
+            && !rec.suppressed_out_of_scope
             && action_indices.is_empty()
             && rec.conflict.is_none()
             && rec.issue_indices.is_empty();

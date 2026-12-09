@@ -6341,3 +6341,287 @@ fn regression_cycle4_symlink_skip_before_size_boundary_and_mirror_case_dir_hash_
             if from.as_str() == "docs" && to.as_str() == "Docs"
     ));
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn plan_conflict_resolution_scopes_actions_preserves_siblings_ties_and_case_safety() {
+    use std::collections::{BTreeMap, BTreeSet};
+    use sumsync_engine::{ConflictResolutionSpec, plan_conflict_resolution};
+    use sumsync_model::Conflict;
+
+    const PLAN_NOW_MS: i64 = 1_796_312_682_000;
+
+    let linux = EndpointCapabilities::linux_ext4();
+    let ntfs = EndpointCapabilities::windows_ntfs();
+    let fat32 = EndpointCapabilities::fat32_usb();
+    let cfg = JobConfig::default();
+
+    let run_resolve = |left: &EndpointSnapshot,
+                       right: &EndpointSnapshot,
+                       baseline: &BaselineMap,
+                       left_caps: &EndpointCapabilities,
+                       right_caps: &EndpointCapabilities,
+                       job_cfg: &JobConfig,
+                       selected: &[&str],
+                       strategy: ConflictPolicy,
+                       unattended: bool| {
+        let mut detect_cfg = job_cfg.clone();
+        detect_cfg.conflict_policy = ConflictPolicy::MarkForReview;
+        let detected = plan(&PlanInput {
+            left,
+            right,
+            baseline,
+            left_caps,
+            right_caps,
+            config: &detect_cfg,
+            plan_now_ms: PLAN_NOW_MS,
+            options: PlanOptions {
+                unattended,
+                verbose_decisions: false,
+            },
+        })
+        .unwrap();
+        let detected_map: BTreeMap<RelPath, Conflict> = detected
+            .conflicts
+            .into_iter()
+            .map(|c| (c.path.clone(), c))
+            .collect();
+        let spec = ConflictResolutionSpec {
+            selected_roots: selected.iter().map(|s| rp(s)).collect::<BTreeSet<_>>(),
+            strategy,
+            detected_conflicts: detected_map,
+        };
+        plan_conflict_resolution(
+            &PlanInput {
+                left,
+                right,
+                baseline,
+                left_caps,
+                right_caps,
+                config: job_cfg,
+                plan_now_ms: PLAN_NOW_MS,
+                options: PlanOptions {
+                    unattended,
+                    verbose_decisions: false,
+                },
+            },
+            &spec,
+        )
+        .unwrap()
+    };
+
+    // (a) Single-path resolution ignores unrelated creates/deletes (no rename cross-pairing),
+    //     preserves sibling conflict, and synthesizes ancestor CreateDir for ModifyDelete.
+    let base = base_map(vec![
+        base_file("a.txt", 10, 1000, Some("La"), Some("Ra"), Some(b3(1))),
+        base_file("b.txt", 10, 1000, Some("Lb"), Some("Rb"), Some(b3(2))),
+        base_file(
+            "unrel_del.txt",
+            10,
+            1000,
+            Some("Lu"),
+            Some("Ru"),
+            Some(b3(9)),
+        ),
+        base_dir("dir", 1000, Some("Ld"), Some("Rd")),
+        base_file("dir/c.txt", 10, 1000, Some("Lc"), Some("Rc"), Some(b3(3))),
+    ]);
+    let left = snap(vec![
+        file_entry("a.txt", 12, 2000, Some("La"), Some(b3(11))),
+        file_entry("b.txt", 12, 2000, Some("Lb"), Some(b3(21))),
+        file_entry("unrel_new.txt", 10, 2000, Some("Ln"), Some(b3(99))),
+    ]);
+    let right = snap(vec![
+        file_entry("a.txt", 14, 2000, Some("Ra"), Some(b3(12))),
+        file_entry("b.txt", 14, 3000, Some("Rb"), Some(b3(22))),
+        file_entry("unrel_del.txt", 10, 1000, Some("Ru"), Some(b3(9))),
+        dir_entry("dir", 1000, Some("Rd")),
+        file_entry("dir/c.txt", 20, 2500, Some("Rc"), Some(b3(32))),
+    ]);
+
+    // Resolving ONLY `dir/c.txt` with PreferRight -> CreateDir(Left, "dir") + Copy(Right->Left, "dir/c.txt").
+    let res_nested = run_resolve(
+        &left,
+        &right,
+        &base,
+        &linux,
+        &linux,
+        &cfg,
+        &["dir/c.txt"],
+        ConflictPolicy::PreferRight,
+        true, // unattended: 0 deletes planned for dir/c.txt, so must NOT trip UnattendedDeletesDisabled!
+    );
+    assert_empty(&res_nested.safety_violations);
+    assert_eq!(res_nested.actions.len(), 2);
+    assert!(matches!(
+        &res_nested.actions[0],
+        Action::CreateDir { side: Side::Left, path, .. } if path.as_str() == "dir"
+    ));
+    assert!(matches!(
+        &res_nested.actions[1],
+        Action::Copy { from: Side::Right, to: Side::Left, path, .. } if path.as_str() == "dir/c.txt"
+    ));
+    let remaining_paths: Vec<&str> = res_nested
+        .conflicts
+        .iter()
+        .map(|c| c.path.as_str())
+        .collect();
+    assert_eq!(remaining_paths, vec!["a.txt", "b.txt"]);
+
+    // Equal-mtime tie on `a.txt` under PreferNewerMtime -> 0 actions, all 3 conflicts preserved.
+    let res_tie = run_resolve(
+        &left,
+        &right,
+        &base,
+        &linux,
+        &linux,
+        &cfg,
+        &["a.txt"],
+        ConflictPolicy::PreferNewerMtime,
+        false,
+    );
+    assert_empty(&res_tie.actions);
+    assert_eq!(res_tie.conflicts.len(), 3);
+
+    // FAT32 2000ms tolerance tie on `b.txt` (2000ms vs 3000ms -> diff 1000ms <= 2000ms).
+    let res_fat_tie = run_resolve(
+        &left,
+        &right,
+        &base,
+        &linux,
+        &fat32,
+        &cfg,
+        &["b.txt"],
+        ConflictPolicy::PreferNewerMtime,
+        false,
+    );
+    assert_empty(&res_fat_tie.actions);
+    assert!(
+        res_fat_tie
+            .conflicts
+            .iter()
+            .any(|c| c.path.as_str() == "b.txt")
+    );
+
+    // (b) DeleteModifySubtree resolution on `proj` (Left replaced dir with File, Right modified proj/a.txt).
+    let dms_base = base_map(vec![
+        base_dir("proj", 1000, Some("Lp"), Some("Rp")),
+        base_file("proj/a.txt", 10, 1000, Some("La"), Some("Ra"), Some(b3(1))),
+        base_file(
+            "proj/same.txt",
+            10,
+            1000,
+            Some("Ls"),
+            Some("Rs"),
+            Some(b3(2)),
+        ),
+    ]);
+    let dms_left = snap(vec![file_entry("proj", 5, 2000, Some("Lf"), Some(b3(77)))]);
+    let dms_right = snap(vec![
+        dir_entry("proj", 1000, Some("Rp")),
+        file_entry("proj/a.txt", 15, 2500, Some("Ra"), Some(b3(88))),
+        file_entry("proj/same.txt", 10, 1000, Some("Rs"), Some(b3(2))),
+    ]);
+    // Choose Left -> ReplaceSubtree + Copy under one action_group_id.
+    let res_dms_l = run_resolve(
+        &dms_left,
+        &dms_right,
+        &dms_base,
+        &linux,
+        &linux,
+        &cfg,
+        &["proj"],
+        ConflictPolicy::PreferLeft,
+        false,
+    );
+    assert_empty(&res_dms_l.conflicts);
+    assert_eq!(res_dms_l.actions.len(), 2);
+    assert!(matches!(
+        &res_dms_l.actions[0],
+        Action::ReplaceSubtree { target_side: Side::Right, path, descendants_deepest_first, .. }
+            if path.as_str() == "proj" && descendants_deepest_first.len() == 2
+    ));
+    assert!(matches!(
+        &res_dms_l.actions[1],
+        Action::Copy { from: Side::Left, to: Side::Right, path, action_group_id: Some(_), .. }
+            if path.as_str() == "proj"
+    ));
+
+    // Choose Right -> PreReplaceDelete + CreateDir + Copy for both proj/a.txt and proj/same.txt.
+    let res_dms_r = run_resolve(
+        &dms_left,
+        &dms_right,
+        &dms_base,
+        &linux,
+        &linux,
+        &cfg,
+        &["proj"],
+        ConflictPolicy::PreferRight,
+        false,
+    );
+    assert_empty(&res_dms_r.conflicts);
+    assert!(res_dms_r.actions.iter().any(|a| matches!(
+        a,
+        Action::Delete { side: Side::Left, path, pre_replace: true, .. } if path.as_str() == "proj"
+    )));
+    assert!(res_dms_r.actions.iter().any(|a| matches!(
+        a,
+        Action::CreateDir { side: Side::Left, path, .. } if path.as_str() == "proj"
+    )));
+    assert!(res_dms_r.actions.iter().any(|a| matches!(
+        a,
+        Action::Copy { from: Side::Right, to: Side::Left, path, .. } if path.as_str() == "proj/a.txt"
+    )));
+    assert!(res_dms_r.actions.iter().any(|a| matches!(
+        a,
+        Action::Copy { from: Side::Right, to: Side::Left, path, .. } if path.as_str() == "proj/same.txt"
+    )));
+
+    // (c) Case-collision protection against an UNSELECTED sibling conflict on NTFS (Invariant I6):
+    //     Right (NTFS) has modified `report.txt` (unselected conflict), Left (Linux) has modified
+    //     `Report.txt` (selected conflict). Resolving `Report.txt --choose left` MUST emit
+    //     CaseCollision and emit 0 actions rather than clobbering `report.txt`!
+    let cc_base = base_map(vec![
+        base_file("Report.txt", 10, 1000, Some("L1"), Some("R1"), Some(b3(1))),
+        base_file("report.txt", 10, 1000, Some("L2"), Some("R2"), Some(b3(2))),
+    ]);
+    let cc_left = snap(vec![file_entry(
+        "Report.txt",
+        20,
+        2000,
+        Some("L1"),
+        Some(b3(11)),
+    )]);
+    let cc_right = snap(vec![file_entry(
+        "report.txt",
+        20,
+        2000,
+        Some("R2"),
+        Some(b3(22)),
+    )]);
+    let res_cc = run_resolve(
+        &cc_left,
+        &cc_right,
+        &cc_base,
+        &linux,
+        &ntfs,
+        &cfg,
+        &["Report.txt"],
+        ConflictPolicy::PreferLeft,
+        false,
+    );
+    assert_empty(&res_cc.actions);
+    assert!(res_cc.issues.iter().any(|i| matches!(
+        &i.kind,
+        PlanIssueKind::CaseCollision {
+            target_side: Side::Right,
+            ..
+        }
+    )));
+    assert!(
+        res_cc
+            .conflicts
+            .iter()
+            .any(|c| c.path.as_str() == "report.txt")
+    );
+}

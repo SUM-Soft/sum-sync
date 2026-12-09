@@ -16,6 +16,7 @@
 //! - Collision-free versioning before destructive operations and post-run retention cleanup
 //! - Structured [`sumsync_model::ExecutionEvent`] stream
 
+pub mod conflicts;
 pub mod crypto;
 pub mod endpoint_config;
 pub mod error;
@@ -28,6 +29,11 @@ pub mod vault;
 
 mod stream;
 mod versioning;
+
+pub use conflicts::{
+    ConflictChoice, ConflictListOutcome, ConflictResolveOutcome, ConflictSelection, ListedConflict,
+    ResolveConflictsOptions, list_job_conflicts, resolve_endpoint_conflicts, resolve_job_conflicts,
+};
 
 pub use crypto::{
     AdoptedUploadSession, CryptoError, EnvelopeHeader, UPLOAD_SESSION_KEYRING_SECRET_KEY,

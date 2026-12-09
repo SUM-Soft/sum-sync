@@ -8,6 +8,7 @@ use sumsync_model::{
     AuditOutcome, CompareMethod, ConflictPolicy, SymlinkPolicy, SyncMode, VerifyPolicy,
     VersioningPolicy,
 };
+use sumsync_runner::ConflictChoice;
 
 /// SumSync — deterministic, zero-silent-data-loss file synchronization CLI.
 #[derive(Debug, Parser)]
@@ -21,7 +22,7 @@ pub struct Cli {
     pub command: Command,
 }
 
-/// Top-level CLI subcommands (`v0.1` Local <-> Local MVP).
+/// Top-level CLI subcommands (`v0.1`–`v0.2` Local <-> Local CLI).
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Manage persisted sync job definitions.
@@ -35,6 +36,20 @@ pub enum Command {
     Sync(SyncArgs),
     /// Inspect persisted run summary, audit trail, and transfer journal for a run ID.
     Audit(AuditArgs),
+    /// Inspect and resolve unresolved sync conflicts.
+    Conflicts {
+        #[command(subcommand)]
+        action: ConflictsCommand,
+    },
+}
+
+/// `sumsync conflicts <subcommand>` actions.
+#[derive(Debug, Subcommand)]
+pub enum ConflictsCommand {
+    /// List unresolved conflicts from the latest sync run (or a specific `--run-id`).
+    List(ConflictsListArgs),
+    /// Resolve a specific conflict path or all unresolved conflicts under lock.
+    Resolve(ConflictsResolveArgs),
 }
 
 /// `sumsync job <subcommand>` actions.
@@ -389,6 +404,76 @@ pub struct AuditArgs {
     /// Emit machine-readable JSON output.
     #[arg(long)]
     pub json: bool,
+}
+
+/// Arguments for `sumsync conflicts list`.
+#[derive(Debug, Args)]
+pub struct ConflictsListArgs {
+    /// Job name or job ID.
+    pub job: String,
+
+    /// Inspect conflicts from a specific sync run UUID instead of the latest run.
+    #[arg(long, value_name = "RUN_ID")]
+    pub run_id: Option<String>,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `sumsync conflicts resolve`.
+#[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct ConflictsResolveArgs {
+    /// Job name or job ID.
+    pub job: String,
+
+    /// Relative path of the single conflicted entry to resolve (conflicts with `--all`).
+    #[arg(
+        value_name = "PATH",
+        conflicts_with = "all",
+        required_unless_present = "all"
+    )]
+    pub path: Option<String>,
+
+    /// Resolve all currently unresolved conflicts for this job (conflicts with `<PATH>`).
+    #[arg(long, conflicts_with = "path")]
+    pub all: bool,
+
+    /// Conflict resolution strategy (`left`, `right`, `keep-both`, `newer`).
+    #[arg(long, value_enum)]
+    pub choose: ConflictChoiceArg,
+
+    /// Run in unattended/non-interactive mode (forbidden with `--force-delete-override`).
+    #[arg(long)]
+    pub non_interactive: bool,
+
+    /// Interactive-only single-run override for `DeleteThresholdExceeded` (forbidden with `--non-interactive`).
+    #[arg(long)]
+    pub force_delete_override: bool,
+
+    /// Emit machine-readable JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ConflictChoiceArg {
+    Left,
+    Right,
+    KeepBoth,
+    Newer,
+}
+
+impl From<ConflictChoiceArg> for ConflictChoice {
+    fn from(value: ConflictChoiceArg) -> Self {
+        match value {
+            ConflictChoiceArg::Left => Self::Left,
+            ConflictChoiceArg::Right => Self::Right,
+            ConflictChoiceArg::KeepBoth => Self::KeepBoth,
+            ConflictChoiceArg::Newer => Self::Newer,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -787,6 +872,127 @@ mod tests {
             assert!(
                 Cli::try_parse_from(*bad_args).is_err(),
                 "expected conflict error for {bad_args:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn parses_conflicts_list_and_resolve_and_rejects_invalid_combinations() {
+        let list_latest = Cli::try_parse_from(["sumsync", "conflicts", "list", "Home"]).unwrap();
+        let Command::Conflicts {
+            action: ConflictsCommand::List(list_args),
+        } = list_latest.command
+        else {
+            panic!("expected conflicts list");
+        };
+        assert_eq!(list_args.job, "Home");
+        assert_eq!(list_args.run_id, None);
+        assert!(!list_args.json);
+
+        let list_run = Cli::try_parse_from([
+            "sumsync",
+            "conflicts",
+            "list",
+            "Home",
+            "--run-id",
+            "run-123",
+            "--json",
+        ])
+        .unwrap();
+        let Command::Conflicts {
+            action: ConflictsCommand::List(list_run_args),
+        } = list_run.command
+        else {
+            panic!("expected conflicts list");
+        };
+        assert_eq!(list_run_args.run_id.as_deref(), Some("run-123"));
+        assert!(list_run_args.json);
+
+        let resolve_single = Cli::try_parse_from([
+            "sumsync",
+            "conflicts",
+            "resolve",
+            "Home",
+            "docs/notes.txt",
+            "--choose",
+            "keep-both",
+            "--json",
+        ])
+        .unwrap();
+        let Command::Conflicts {
+            action: ConflictsCommand::Resolve(single_args),
+        } = resolve_single.command
+        else {
+            panic!("expected conflicts resolve");
+        };
+        assert_eq!(single_args.job, "Home");
+        assert_eq!(single_args.path.as_deref(), Some("docs/notes.txt"));
+        assert!(!single_args.all);
+        assert_eq!(single_args.choose, ConflictChoiceArg::KeepBoth);
+        assert!(single_args.json);
+
+        let resolve_all = Cli::try_parse_from([
+            "sumsync",
+            "conflicts",
+            "resolve",
+            "Home",
+            "--all",
+            "--choose",
+            "newer",
+            "--non-interactive",
+        ])
+        .unwrap();
+        let Command::Conflicts {
+            action: ConflictsCommand::Resolve(all_args),
+        } = resolve_all.command
+        else {
+            panic!("expected conflicts resolve");
+        };
+        assert!(all_args.all);
+        assert_eq!(all_args.path, None);
+        assert_eq!(all_args.choose, ConflictChoiceArg::Newer);
+        assert!(all_args.non_interactive);
+
+        // Invalid combinations rejected by clap:
+        let bad_cases: &[&[&str]] = &[
+            // Both `<path>` and `--all`
+            &[
+                "sumsync",
+                "conflicts",
+                "resolve",
+                "Home",
+                "a.txt",
+                "--all",
+                "--choose",
+                "left",
+            ],
+            // Neither `<path>` nor `--all`
+            &[
+                "sumsync",
+                "conflicts",
+                "resolve",
+                "Home",
+                "--choose",
+                "left",
+            ],
+            // Missing `--choose`
+            &["sumsync", "conflicts", "resolve", "Home", "a.txt"],
+            // Unsupported `--choose` value
+            &[
+                "sumsync",
+                "conflicts",
+                "resolve",
+                "Home",
+                "a.txt",
+                "--choose",
+                "mark-for-review",
+            ],
+        ];
+        for bad in bad_cases {
+            assert!(
+                Cli::try_parse_from(*bad).is_err(),
+                "expected parse error for {bad:?}"
             );
         }
     }
