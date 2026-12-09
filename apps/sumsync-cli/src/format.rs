@@ -5,11 +5,11 @@ use std::fmt::Write as _;
 use serde::Serialize;
 use sumsync_model::{
     Action, ConflictKind, DiffPlan, EntryKind, ExecutionEvent, FileEntry, HashAlgorithm,
-    JournalStatus, RelPath, SyncMode,
+    JournalStatus, RelPath, Side, SyncMode,
 };
 use sumsync_runner::{
     ConflictChoice, ConflictListOutcome, ConflictResolveOutcome, ConflictSelection, EndpointConfig,
-    SyncOutcome,
+    SyncOutcome, VersionListOutcome, VersionRestoreOutcome,
 };
 use sumsync_state::{JobRecord, RunAuditEvent, SyncRun, TransferJournalEntry};
 
@@ -514,6 +514,113 @@ pub fn format_conflict_resolve(outcome: &ConflictResolveOutcome) -> String {
         let _ = writeln!(out, "  error_summary={err}");
     }
     out
+}
+
+pub fn format_version_list(outcome: &VersionListOutcome) -> String {
+    let mut out = String::new();
+    let mut filters = Vec::new();
+    if let Some(side) = outcome.side_filter {
+        filters.push(format!("side={}", side_label(side)));
+    }
+    if let Some(ref path) = outcome.path_filter {
+        filters.push(format!("path={path}"));
+    }
+    let filter_note = if filters.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", filters.join(", "))
+    };
+
+    if outcome.snapshots.is_empty() {
+        let _ = writeln!(
+            out,
+            "No version snapshots found for job '{}' (id={}, folder={}){filter_note}.",
+            outcome.job_name, outcome.job_id, outcome.version_folder
+        );
+        return out;
+    }
+
+    let _ = writeln!(
+        out,
+        "Version snapshots for '{}' (id={}, folder={}){filter_note}: {} snapshot(s)",
+        outcome.job_name,
+        outcome.job_id,
+        outcome.version_folder,
+        outcome.snapshots.len()
+    );
+    let _ = writeln!(
+        out,
+        "{:<19} {:<6} {:<9} {:>10}  {:<36}  {:<36}  PATH",
+        "TIMESTAMP (UTC)", "SIDE", "KIND", "SIZE", "RUN ID", "OP ID"
+    );
+    for snap in &outcome.snapshots {
+        let _ = writeln!(
+            out,
+            "{:<19} {:<6} {:<9} {:>10}  {:<36}  {:<36}  {}",
+            snap.timestamp,
+            side_label(snap.side),
+            kind_label(snap.kind),
+            snap.size,
+            snap.run_id,
+            snap.op_id,
+            snap.rel_path
+        );
+    }
+    out
+}
+
+pub fn format_version_restore(outcome: &VersionRestoreOutcome) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Restored '{}' on {} for job '{}' (id={}).",
+        outcome.snapshot.rel_path,
+        side_label(outcome.side),
+        outcome.job_name,
+        outcome.job_id
+    );
+    let _ = writeln!(
+        out,
+        "  snapshot:    {} run_id={} op_id={}",
+        outcome.snapshot.timestamp, outcome.snapshot.run_id, outcome.snapshot.op_id
+    );
+    let _ = writeln!(out, "  restored_to: {}", outcome.restored_to);
+    let _ = writeln!(out, "  bytes:       {}", outcome.bytes_written);
+    if let Some(ref hash) = outcome.verified_hash {
+        let alg = match hash.alg {
+            HashAlgorithm::Blake3 => "blake3",
+            HashAlgorithm::QuickXor => "quick_xor",
+            HashAlgorithm::Sha256 => "sha256",
+        };
+        let _ = writeln!(out, "  verified:    {alg}:{} (VerifyReadBack)", hash.value);
+    }
+    if let Some(ref preserved) = outcome.preserved_existing_path {
+        let _ = writeln!(
+            out,
+            "  overwritten: prior destination preserved at {preserved}"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  history:     original snapshot remains intact in '{}'",
+        outcome.version_folder
+    );
+    out
+}
+
+const fn side_label(side: Side) -> &'static str {
+    match side {
+        Side::Left => "left",
+        Side::Right => "right",
+    }
+}
+
+const fn kind_label(kind: EntryKind) -> &'static str {
+    match kind {
+        EntryKind::File => "file",
+        EntryKind::Directory => "directory",
+        EntryKind::Symlink => "symlink",
+    }
 }
 
 fn format_conflict_kind(kind: &ConflictKind) -> String {

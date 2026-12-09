@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use sumsync_model::{ConfigError, PathError, RelPath, SafetyViolation};
+use sumsync_model::{ConfigError, EntryKind, PathError, RelPath, SafetyViolation, Side};
 use sumsync_state::StateError;
 use sumsync_storage::StorageError;
 use thiserror::Error;
@@ -34,6 +34,49 @@ pub enum RunnerError {
     /// Requested path is not currently in conflict on live endpoints.
     #[error("conflict not found at path '{0}' (already resolved or absent)")]
     ConflictNotFound(RelPath),
+
+    /// No version snapshot matched the requested path and filters.
+    #[error(
+        "version snapshot not found for path '{rel_path}'{}",
+        format_version_filters(*side, run_id.as_deref(), op_id.as_deref())
+    )]
+    VersionNotFound {
+        rel_path: RelPath,
+        side: Option<Side>,
+        run_id: Option<String>,
+        op_id: Option<String>,
+    },
+
+    /// Matching version snapshots exist on both Left and Right and `--side` was omitted.
+    #[error(
+        "ambiguous version snapshot for '{rel_path}': found {left_count} match(es) on left and {right_count} match(es) on right; specify --side left or --side right"
+    )]
+    AmbiguousVersionSide {
+        rel_path: RelPath,
+        left_count: usize,
+        right_count: usize,
+    },
+
+    /// Multiple matching version snapshots exist on the target side without deterministic disambiguation.
+    #[error("ambiguous version snapshot for '{rel_path}' on {side:?} ({matches} matches): {hint}")]
+    AmbiguousVersionSelection {
+        rel_path: RelPath,
+        side: Side,
+        matches: usize,
+        hint: String,
+    },
+
+    /// Restore destination already exists and `--overwrite` was not supplied.
+    #[error(
+        "destination '{path}' already exists on {side:?}; pass --overwrite to preserve the existing entry in a fresh version slot, or --to <dest-rel-path> to restore to another path"
+    )]
+    DestinationExists { path: RelPath, side: Side },
+
+    /// Matched snapshot is not a regular file and cannot be restored via `write_stream`.
+    #[error(
+        "cannot restore version snapshot '{rel_path}' of kind {kind:?} (only regular file snapshots are restorable)"
+    )]
+    UnsupportedSnapshotKind { rel_path: RelPath, kind: EntryKind },
 
     /// Another process or active run currently holds the OS exclusive lock for this job.
     #[error("job '{job_id}' is already running (exclusive OS lock held)")]
@@ -121,5 +164,27 @@ impl RunnerError {
             },
             other => Self::State(other),
         }
+    }
+}
+
+fn format_version_filters(side: Option<Side>, run_id: Option<&str>, op_id: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if let Some(side) = side {
+        let label = match side {
+            Side::Left => "left",
+            Side::Right => "right",
+        };
+        parts.push(format!("side={label}"));
+    }
+    if let Some(run_id) = run_id {
+        parts.push(format!("run_id={run_id}"));
+    }
+    if let Some(op_id) = op_id {
+        parts.push(format!("op_id={op_id}"));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
     }
 }

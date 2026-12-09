@@ -10,9 +10,9 @@ use sumsync_model::{
     FilterRules, JobConfig, JournalStatus, RelPath, SafetyPolicy, SyncMode, VersioningPolicy,
 };
 use sumsync_runner::{
-    ConflictSelection, EndpointConfig, EventEmitter, OsJobLock, ResolveConflictsOptions,
-    RunnerError, SyncOptions, list_job_conflicts, plan_job, resolve_job, resolve_job_conflicts,
-    sync_job,
+    ConflictSelection, EndpointConfig, EventEmitter, ListVersionsOptions, OsJobLock,
+    ResolveConflictsOptions, RestoreVersionOptions, RunnerError, SyncOptions, list_job_conflicts,
+    list_job_versions, plan_job, resolve_job, resolve_job_conflicts, restore_job_version, sync_job,
 };
 use sumsync_state::{NewJob, RunStatus, StateError, StateStore};
 use thiserror::Error;
@@ -22,13 +22,13 @@ use uuid::Uuid;
 use crate::cli::{
     AuditArgs, Command, ConflictsCommand, ConflictsListArgs, ConflictsResolveArgs, JobCommand,
     JobCreateArgs, JobDeleteArgs, JobListArgs, JobShowArgs, JobUpdateArgs, PlanArgs, SyncArgs,
-    parse_versioning_spec,
+    VersionsCommand, VersionsListArgs, VersionsRestoreArgs, parse_versioning_spec,
 };
 use crate::format::{
     AuditJournalRow, AuditReport, JobDeleteReport, JobShowReport, PlanReport, endpoint_uri_display,
     format_audit_report, format_conflict_list, format_conflict_resolve, format_execution_event,
     format_job_delete, format_job_list, format_job_show, format_plan_report, format_sync_outcome,
-    summarize_plan,
+    format_version_list, format_version_restore, summarize_plan,
 };
 
 /// Typed errors surfaced by CLI command handlers.
@@ -89,6 +89,12 @@ pub async fn dispatch(
             ConflictsCommand::List(args) => cmd_conflicts_list(state_db_path, &args),
             ConflictsCommand::Resolve(args) => {
                 cmd_conflicts_resolve(state_db_path, args, cancel).await
+            }
+        },
+        Command::Versions { action } => match action {
+            VersionsCommand::List(args) => cmd_versions_list(state_db_path, &args),
+            VersionsCommand::Restore(args) => {
+                cmd_versions_restore(state_db_path, args, cancel).await
             }
         },
     }
@@ -992,6 +998,59 @@ async fn cmd_conflicts_resolve(
     }
 
     Ok(rendered)
+}
+
+fn cmd_versions_list(state_db_path: &Path, args: &VersionsListArgs) -> Result<String, CliError> {
+    let path = args
+        .path
+        .as_deref()
+        .map(|raw| RelPath::new(raw).map_err(RunnerError::from))
+        .transpose()?;
+    let options = ListVersionsOptions {
+        side: args.side.map(Into::into),
+        path,
+    };
+
+    let store = StateStore::open(state_db_path)?;
+    let outcome = list_job_versions(&store, &args.job, &options)?;
+
+    if args.json {
+        Ok(format!("{}\n", serde_json::to_string_pretty(&outcome)?))
+    } else {
+        Ok(format_version_list(&outcome))
+    }
+}
+
+async fn cmd_versions_restore(
+    state_db_path: &Path,
+    args: VersionsRestoreArgs,
+    cancel: CancellationToken,
+) -> Result<String, CliError> {
+    let rel_path = RelPath::new(&args.rel_path).map_err(RunnerError::from)?;
+    let to = args
+        .to
+        .as_deref()
+        .map(|raw| RelPath::new(raw).map_err(RunnerError::from))
+        .transpose()?;
+
+    let mut options = RestoreVersionOptions::new(rel_path);
+    options.side = args.side.map(Into::into);
+    options.run_id = args.run_id;
+    options.op_id = args.op_id;
+    options.to = to;
+    options.overwrite = args.overwrite;
+    options.cancel = cancel;
+    options.validate()?;
+
+    let store = StateStore::open(state_db_path)?;
+    let shared_store = Arc::new(Mutex::new(store));
+    let outcome = restore_job_version(shared_store, &args.job, options).await?;
+
+    if args.json {
+        Ok(format!("{}\n", serde_json::to_string_pretty(&outcome)?))
+    } else {
+        Ok(format_version_restore(&outcome))
+    }
 }
 
 fn current_unix_ms() -> i64 {

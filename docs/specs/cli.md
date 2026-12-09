@@ -33,7 +33,8 @@ sumsync audit <run-id> --json
 sumsync conflicts list "Home-Backup" [--run-id <run-id>] [--json]
 sumsync conflicts resolve "Home-Backup" <path> --choose <left|right|keep-both|newer> [--non-interactive] [--force-delete-override] [--json]
 sumsync conflicts resolve "Home-Backup" --all --choose <left|right|keep-both|newer> [--non-interactive] [--force-delete-override] [--json]
-sumsync versions list "Home-Backup"
+sumsync versions list "Home-Backup" [--side <left|right>] [--path <rel-path>] [--json]
+sumsync versions restore "Home-Backup" <rel-path> [--side <left|right>] [--run-id <run-id>] [--op-id <op-id>] [--to <dest-rel-path>] [--overwrite] [--json]
 
 # Authenticate Microsoft account (v0.3+: PKCE or --device-code)
 sumsync auth login onedrive --name home
@@ -146,4 +147,96 @@ sumsync conflicts resolve <job> --all --choose <left|right|keep-both|newer> [--n
     - `plan`: scoped `DiffPlan`
     - `actions_executed`, `actions_skipped_concurrent`, `actions_failed`, `versions_pruned`, `history_runs_pruned`
   - Exits `0` when the run finishes with `status = completed` (including clean equal-mtime tie preservation under `--choose newer` and zero-conflict `--all` runs); exits non-zero on invalid flags, `JobNotFound`, `ConflictNotFound`, `JobAlreadyRunning`, `LeaseLost`, `SafetyBlocked`, cancellation, or `failed`/`aborted` runs.
+
+### 11.4 Version Snapshot Inspection & Atomic Restore (`sumsync versions list` / `restore`)
+
+```bash
+sumsync versions list <job> [--side <left|right>] [--path <rel-path>] [--json]
+sumsync versions restore <job> <rel-path> [--side <left|right>] [--run-id <run-id>] [--op-id <op-id>] [--to <dest-rel-path>] [--overwrite] [--json]
+```
+
+- **Version Root Resolution:**
+  - Uses `folder_name` when the job's `versioning` policy is `MoveToTrashFolder { folder_name, .. }`.
+  - Falls back to `DEFAULT_VERSIONS_FOLDER` (`.sumsync-versions`) when the job's current policy is `OsRecycleBin` or `PermanentDelete`, allowing inspection and safe restore/overwrite of historical `.sumsync-versions` snapshots without risking silent data loss.
+
+#### Listing Version Snapshots (`sumsync versions list`)
+
+- **Target Resolution (Read-Only):** Resolves `<job>` by unique job name first, then by `job_id` (consistent with `job show`, `conflicts list`, `plan`, and `sync`). Fails with `RunnerError::JobNotFound` without acquiring write locks or creating lock files if no matching job exists.
+- **Argument & Filter Semantics:**
+  - `--side <left|right>` limits scanning to a single local endpoint (the opposite endpoint does not need to be mounted). When omitted, scans both local endpoints.
+  - `--path <rel-path>` is validated and NFC-normalized upfront via `RelPath::new` (rejecting empty paths, leading/trailing `/`, empty segments, `.`/`..` traversal segments, and NUL bytes). Matches snapshots whose canonical `rel_path` equals `<rel-path>` OR is a strict segment-boundary descendant of `<rel-path>` (`rel_path.is_descendant_of(&filter)`).
+- **Canonical-Root & Symlink Containment:**
+  - Canonicalizes each scanned endpoint root (`StorageError::RootUnavailable` if the endpoint root itself is missing/unmounted).
+  - If `<canonical_root>/<version_folder>` does not exist, returns zero snapshots for that side cleanly.
+  - If `<canonical_root>/<version_folder>` is a symlink/Windows reparse point or resolves outside `<canonical_root>`, fails closed with `StorageError::PermissionDenied`.
+  - Walks `<YYYY-MM-DD_HH-MM-SS>_<run_id>/<op_id>/<rel_path>` strictly using `symlink_metadata` without following symlinks or reparse points:
+    - Skips non-matching bucket names, symlink/reparse-point `<run_bucket>` or `<op_id>` entries, and any directory whose canonical path escapes `canonical_version_root`.
+    - Never descends into symlinked entries inside `<op_id>/`; reports them as `kind = "symlink"` (`size = 0`) without dereferencing their target.
+    - Reports regular files (`kind = "file"`, byte `size`) and empty leaf directories (`kind = "directory"`, `size = 0`); omits non-empty intermediate container directories created to hold nested files.
+    - Fails closed with `StorageError::Permanent` if multiple raw siblings normalize to the same NFC `RelPath` within a directory.
+- **Deterministic Newest-First Ordering:**
+  - Orders snapshots newest-first by:
+    1. Bucket UTC timestamp `timestamp_ms` DESC (`YYYY-MM-DD_HH-MM-SS`, exact calendar date validation)
+    2. Persisted `sync_runs.started_at_ms` DESC (clamped to `[timestamp_ms, timestamp_ms + 999]` when a run row exists for `<job>`)
+    3. Persisted `sync_runs.fencing_token` DESC (`Some` before `None` for same-millisecond disambiguation across runs)
+    4. Persisted `transfer_journal.op_index` DESC (for multi-op runs within the same second)
+    5. Deterministic tie-breakers: `run_id` DESC, `op_id` DESC, `side` (`left` before `right`), `rel_path` ASC.
+- **Human-Readable & Structured Output (`--json`):**
+  - Human-readable output displays job identity, scanned version folder, snapshot count, and a table with `timestamp`, `side`, `kind`, `size`, `run_id`, `op_id`, and `rel_path`.
+  - `--json` emits a `VersionListOutcome` JSON object containing:
+    - `job_id`: string
+    - `job_name`: string
+    - `version_folder`: string
+    - `side_filter`: `"left" | "right" | null`
+    - `path_filter`: string or `null`
+    - `snapshots`: array of `VersionSnapshot` objects (`timestamp`, `timestamp_ms`, `run_id`, `op_id`, `side`, `rel_path`, `kind`, `size`, `mtime_ms`)
+
+#### Atomic Snapshot Restore (`sumsync versions restore`)
+
+- **Upfront Argument & Containment Validation (before acquiring locks or touching endpoints):**
+  - `<rel-path>` and optional `--to <dest-rel-path>` are validated and NFC-normalized via `RelPath::new` (rejecting empty paths, leading/trailing `/`, empty segments, `.`/`..` traversal segments, and NUL bytes).
+  - Optional `--run-id` and `--op-id` are validated as non-empty single path segments (rejecting `.`, `..`, `/`, `\`, and NUL bytes).
+  - Rejects destination paths targeting `<version_folder>`, `.sumsync-versions`, or reserved temp prefixes (`.sumsync.tmp.*`, `.sumsync.case.*`, `.sumsync.swap.*`), including case-folded aliases on case-insensitive endpoints.
+- **Mutual Exclusion & Baseline Isolation:**
+  1. Resolves `<job>` by unique job name first, then by `job_id` (fails with `RunnerError::JobNotFound` without creating lock files).
+  2. Acquires the Layer-1 kernel-enforced `OsJobLock` (`<canonical_db_dir>/locks/<job_id>.lock`) before scanning or modifying endpoints (`RunnerError::JobAlreadyRunning` if held).
+  3. Re-reads the job row under the OS lock and verifies `job_locks.owner_id IS NULL` (`StateError::JobLocked` if an active SQLite lease is held; re-verified immediately before endpoint mutations and target commit).
+  4. Releases the OS lock handle cleanly on completion or error without unlinking the lock file (unless the job row was confirmed absent under the lock).
+  - **Baseline Isolation:** Restoring a version snapshot modifies ONLY the target endpoint (and preserves any overwritten file in `<version_folder>`); it MUST NOT mutate SQLite `baseline_entries` or `sync_runs` so the next `sumsync plan` / `sumsync sync` propagates or flags conflicts cleanly via 3-way diff.
+- **Deterministic Selection & Ambiguity Guards:**
+  - Matches snapshots whose exact canonical `rel_path` equals `<rel-path>`, filtered by optional `--side`, `--run-id`, and `--op-id`.
+  - Fails closed with `RunnerError::VersionNotFound` when zero snapshots match.
+  - **Cross-Side Ambiguity:** When `--side` is omitted and matching snapshots exist on BOTH `left` and `right`, fails closed with `RunnerError::AmbiguousVersionSide` requesting explicit `--side left` or `--side right`.
+  - **Within-Side Selection:**
+    - When `--run-id` is specified without `--op-id` and multiple `op_id`s match on the target side, fails closed with `RunnerError::AmbiguousVersionSelection` requesting `--op-id`.
+    - When `--op-id` is specified without `--run-id` and multiple `run_id`s match on the target side, fails closed with `RunnerError::AmbiguousVersionSelection` requesting `--run-id`.
+    - When both `--run-id` and `--op-id` are specified and multiple buckets still match, fails closed with `RunnerError::AmbiguousVersionSelection`.
+    - When neither `--run-id` nor `--op-id` is specified, selects the newest snapshot if it sits in a strictly newer timestamp second than the runner-up, OR if all candidates tied at the newest second are tracked in `sync_runs` (and `transfer_journal` when sharing a `run_id`) with a strictly greater `(clamped_started_at_ms, fencing_token, op_index)`; otherwise fails closed with `RunnerError::AmbiguousVersionSelection` requesting `--run-id` / `--op-id`.
+  - Fails closed with `RunnerError::UnsupportedSnapshotKind` if the selected snapshot is not a regular file (`EntryKind::Symlink` or `EntryKind::Directory`).
+- **Containment & Case-Aliasing Guards:**
+  - Opens the target `LocalEndpoint` with `SymlinkPolicy::Skip` (strict no-follow) and calls `probe_root()` (validating root availability and dynamic macOS APFS case-sensitivity probing).
+  - Rejects symlink/junction ancestors along both source snapshot and destination paths (`StorageError::PermissionDenied`), non-directory destination ancestors, and overwriting a symlink sitting directly at the destination path.
+  - On case-insensitive endpoints (`!capabilities.is_case_sensitive()`), rejects case-aliasing collisions at any ancestor segment or the destination leaf (different exact NFC name folding identically under `capabilities.case_folding`) both with and without `--overwrite`.
+- **No-Clobber, Safe `--overwrite`, & Rollback:**
+  - Without `--overwrite`: fails closed with `RunnerError::DestinationExists` if an entry already exists at destination (`<rel-path>` or `--to <dest-rel-path>`).
+  - With `--overwrite`: if an entry (regular file, or directory when `supports_dir_move`) exists at destination, FIRST moves it via `move_entry_if_unchanged` into a fresh collision-free version slot `<version_folder>/<YYYY-MM-DD_HH-MM-SS>_restore-<uuid>/<restore_op_id>/<dest-rel-path>`.
+  - If the subsequent read or atomic restore write fails (I/O drop, `VerificationMismatch`, mid-read snapshot mutation, cancellation, or precondition failure), cleans up the temp file and rolls back the preserved destination atomically no-clobber (`ExpectedEntryState::absent()`) back to `<dest-rel-path>` (removing the empty rollback backup directories on success, or keeping the backup safely inside `<version_folder>` if a concurrent entry appeared at `<dest-rel-path>`).
+- **Atomic, Read-Back-Verified Write & Non-Destructive History:**
+  - Restores the file via `StorageEndpoint::write_stream` with `expected_target = Some(&ExpectedEntryState::absent())` (`O_EXCL` temp + `rename_noreplace`), `VerifyPolicy::VerifyReadBack`, and a `PreCommitHook` verifying source snapshot stability (`size`, `mtime_ms`, `file_id`, `etag`, `ctag`) and absence of an active SQLite lease strictly before atomic rename.
+  - Keeps the original snapshot intact in `<version_folder>` (`original_snapshot_intact: true`).
+- **Structured Output (`--json`) & Exit Status:**
+  - `--json` emits a `VersionRestoreOutcome` JSON object containing:
+    - `job_id`: string
+    - `job_name`: string
+    - `version_folder`: string
+    - `side`: `"left" | "right"`
+    - `snapshot`: restored `VersionSnapshot` object
+    - `restored_to`: canonical destination `RelPath`
+    - `bytes_written`: integer
+    - `verified_hash`: `ContentHash` object or `null`
+    - `overwritten`: boolean
+    - `preserved_existing_path`: relative path inside `<version_folder>` or `null`
+    - `original_snapshot_intact`: boolean (`true`)
+  - Exits `0` on successful verified restore; exits non-zero on invalid flags/paths, `JobNotFound`, `VersionNotFound`, `AmbiguousVersionSide`, `AmbiguousVersionSelection`, `DestinationExists`, `UnsupportedSnapshotKind`, `JobAlreadyRunning`, `JobLocked`, containment/case-aliasing rejection, cancellation, or storage/verification failure.
+
 

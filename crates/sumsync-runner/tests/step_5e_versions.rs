@@ -1,0 +1,1432 @@
+//! Step 5e integration & property-based test suite: version snapshot inspection and
+//! atomic, read-back-verified restore (`docs/specs/cli.md` §11.4, `docs/specs/runner.md` §8.4,
+//! Invariants I2, I4, I6, I12).
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use proptest::prelude::*;
+use sumsync_model::{
+    ContentHash, EndpointCapabilities, EntryKind, ExpectedEntryState, FileEntry, HashAlgorithm,
+    JobConfig, RelPath, RootInfo, Side, VerifyPolicy, VersioningPolicy,
+};
+use sumsync_runner::{
+    EndpointConfig, ListVersionsOptions, OsJobLock, RestoreVersionOptions, RunnerError,
+    SyncOptions, list_endpoint_versions, list_job_versions, restore_endpoint_version,
+    restore_job_version, sync_endpoints, sync_job,
+};
+use sumsync_state::{JobRecord, NewJob, RunStatus, StateError, StateStore};
+use sumsync_storage::{
+    BoxAsyncRead, CheckpointCallback, LocalEndpoint, MemoryEndpoint, PreCommitHook, ResumeContext,
+    ScanResult, StorageEndpoint, StorageError, WriteReceipt,
+};
+use tokio::io::AsyncReadExt;
+use uuid::Uuid;
+
+struct TempWorkspace {
+    root: PathBuf,
+    left: PathBuf,
+    right: PathBuf,
+    db_path: PathBuf,
+}
+
+impl TempWorkspace {
+    fn new(tag: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("sumsync-step5e-{tag}-{}", Uuid::new_v4()));
+        let left = root.join("left");
+        let right = root.join("right");
+        let db_path = root.join("state").join("state.db");
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        Self {
+            root,
+            left,
+            right,
+            db_path,
+        }
+    }
+
+    fn open_store(&self) -> Arc<Mutex<StateStore>> {
+        Arc::new(Mutex::new(StateStore::open(&self.db_path).unwrap()))
+    }
+
+    fn create_local_job(
+        &self,
+        store: &Arc<Mutex<StateStore>>,
+        name: &str,
+        config: JobConfig,
+    ) -> JobRecord {
+        let job_id = Uuid::new_v4().to_string();
+        let new_job = NewJob {
+            job_id,
+            name: name.to_owned(),
+            config,
+            left_endpoint_json: EndpointConfig::local(&self.left).to_json().unwrap(),
+            right_endpoint_json: EndpointConfig::local(&self.right).to_json().unwrap(),
+            now_ms: 1_700_000_000_000,
+        };
+        store.lock().unwrap().create_job(&new_job).unwrap()
+    }
+}
+
+impl Drop for TempWorkspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn rp(s: &str) -> RelPath {
+    RelPath::new(s).unwrap()
+}
+
+fn write_file(base: &Path, rel: &str, bytes: &[u8]) {
+    let full = base.join(rel);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(full, bytes).unwrap();
+}
+
+fn create_mem_job(store: &Arc<Mutex<StateStore>>, name: &str, config: JobConfig) -> JobRecord {
+    let new_job = NewJob {
+        job_id: Uuid::new_v4().to_string(),
+        name: name.to_owned(),
+        config,
+        left_endpoint_json: EndpointConfig::local("/virtual/left").to_json().unwrap(),
+        right_endpoint_json: EndpointConfig::local("/virtual/right").to_json().unwrap(),
+        now_ms: 1_700_000_000_000,
+    };
+    store.lock().unwrap().create_job(&new_job).unwrap()
+}
+
+async fn read_endpoint_bytes(ep: &dyn StorageEndpoint, path: &RelPath) -> Vec<u8> {
+    let mut stream = ep.read_stream(path, 0).await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    buf
+}
+
+fn seed_local_version_file(
+    root: &Path,
+    version_folder: &str,
+    bucket: &str,
+    op_id: &str,
+    rel: &str,
+    bytes: &[u8],
+) -> PathBuf {
+    let full = root.join(version_folder).join(bucket).join(op_id).join(rel);
+    if let Some(parent) = full.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(&full, bytes).unwrap();
+    full
+}
+
+/// Wrapper delegating all operations to a real [`LocalEndpoint`] while injecting a controlled
+/// `write_stream` failure (used to verify real-OS `--overwrite` victim rollback).
+struct FailingWriteEndpoint {
+    inner: Arc<LocalEndpoint>,
+}
+
+#[async_trait]
+impl StorageEndpoint for FailingWriteEndpoint {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+
+    fn capabilities(&self) -> EndpointCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn probe_root(&self) -> Result<RootInfo, StorageError> {
+        self.inner.probe_root().await
+    }
+
+    async fn scan(&self, cursor: Option<&str>) -> Result<ScanResult, StorageError> {
+        self.inner.scan(cursor).await
+    }
+
+    async fn stat(&self, path: &RelPath) -> Result<Option<FileEntry>, StorageError> {
+        self.inner.stat(path).await
+    }
+
+    async fn read_stream(&self, path: &RelPath, offset: u64) -> Result<BoxAsyncRead, StorageError> {
+        self.inner.read_stream(path, offset).await
+    }
+
+    async fn write_stream(
+        &self,
+        _op_id: &str,
+        path: &RelPath,
+        _total_size: u64,
+        _mtime_ms: i64,
+        _stream: BoxAsyncRead,
+        _expected_target: Option<&ExpectedEntryState>,
+        verify: VerifyPolicy,
+        _resume_ctx: Option<ResumeContext>,
+        _on_checkpoint: CheckpointCallback,
+        _before_commit: PreCommitHook,
+    ) -> Result<WriteReceipt, StorageError> {
+        // Assert restore ALWAYS requests VerifyReadBack even on the failing path.
+        assert_eq!(verify, VerifyPolicy::VerifyReadBack);
+        Err(StorageError::VerificationMismatch {
+            path: path.clone(),
+            expected: "deadbeef".to_owned(),
+            actual: "00000000".to_owned(),
+        })
+    }
+
+    async fn create_dir_all(&self, path: &RelPath) -> Result<(), StorageError> {
+        self.inner.create_dir_all(path).await
+    }
+
+    async fn create_symlink(
+        &self,
+        path: &RelPath,
+        target: &str,
+        expected_target: &ExpectedEntryState,
+    ) -> Result<FileEntry, StorageError> {
+        self.inner
+            .create_symlink(path, target, expected_target)
+            .await
+    }
+
+    async fn move_entry_if_unchanged(
+        &self,
+        from: &RelPath,
+        to: &RelPath,
+        expected_source: &ExpectedEntryState,
+        expected_target: &ExpectedEntryState,
+    ) -> Result<FileEntry, StorageError> {
+        self.inner
+            .move_entry_if_unchanged(from, to, expected_source, expected_target)
+            .await
+    }
+
+    async fn delete_entry_if_unchanged(
+        &self,
+        path: &RelPath,
+        expected: &ExpectedEntryState,
+    ) -> Result<(), StorageError> {
+        self.inner.delete_entry_if_unchanged(path, expected).await
+    }
+
+    async fn cleanup_temp_files(&self, op_id_filter: Option<&str>) -> Result<usize, StorageError> {
+        self.inner.cleanup_temp_files(op_id_filter).await
+    }
+
+    async fn compute_hash(
+        &self,
+        path: &RelPath,
+        alg: HashAlgorithm,
+    ) -> Result<ContentHash, StorageError> {
+        self.inner.compute_hash(path, alg).await
+    }
+
+    async fn compute_temp_hash(
+        &self,
+        op_id: &str,
+        path: &RelPath,
+        alg: HashAlgorithm,
+    ) -> Result<ContentHash, StorageError> {
+        self.inner.compute_temp_hash(op_id, path, alg).await
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn same_second_multi_op_listing_ordering_and_filters() {
+    let ws = TempWorkspace::new("same-sec-list");
+    let store = ws.open_store();
+    let job = ws.create_local_job(&store, "Versions-Job", JobConfig::default());
+
+    let t0 = 1_765_026_123_000_i64; // 2025-12-06_13-02-03 UTC
+
+    // Run 1 (baseline seed): alpha.txt, docs/beta.txt, docs/sub/gamma.txt.
+    write_file(&ws.left, "alpha.txt", b"alpha-v1");
+    write_file(&ws.left, "docs/beta.txt", b"beta-v1");
+    write_file(&ws.left, "docs/sub/gamma.txt", b"gamma-v1");
+    let r1 = sync_job(
+        Arc::clone(&store),
+        &job.name,
+        SyncOptions {
+            now_ms_override: Some(t0 - 10_000),
+            ..SyncOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r1.run.status, RunStatus::Completed);
+
+    // Run 2 at `t0 + 100ms`: overwrite alpha.txt and delete docs/beta.txt on Right (two ops in
+    // the exact same second + same run) AND overwrite docs/sub/gamma.txt on Left!
+    write_file(&ws.left, "alpha.txt", b"alpha-v2-longer");
+    fs::remove_file(ws.left.join("docs/beta.txt")).unwrap();
+    write_file(&ws.right, "docs/sub/gamma.txt", b"gamma-v2-from-right");
+    let r2 = sync_job(
+        Arc::clone(&store),
+        &job.name,
+        SyncOptions {
+            now_ms_override: Some(t0 + 100),
+            ..SyncOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r2.run.status, RunStatus::Completed);
+
+    // Run 3 in the EXACT SAME SECOND (`t0 + 800ms`): overwrite alpha.txt again on Right!
+    write_file(&ws.left, "alpha.txt", b"alpha-v3-newest");
+    let r3 = sync_job(
+        Arc::clone(&store),
+        &job.name,
+        SyncOptions {
+            now_ms_override: Some(t0 + 800),
+            ..SyncOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(r3.run.status, RunStatus::Completed);
+
+    // List all snapshots across both sides (resolve by job_id too!).
+    let all = {
+        let guard = store.lock().unwrap();
+        list_job_versions(&guard, &job.job_id, &ListVersionsOptions::default()).unwrap()
+    };
+    assert_eq!(all.job_id, job.job_id);
+    assert_eq!(all.job_name, "Versions-Job");
+    assert_eq!(all.version_folder, ".sumsync-versions");
+    assert_eq!(all.snapshots.len(), 4, "got {:?}", all.snapshots);
+
+    // Newest-first: Run 3's alpha.txt (`t0 + 800`, fencing_token=3) MUST appear BEFORE all Run 2
+    // snapshots (`t0 + 100`, fencing_token=2), even though both share `2025-12-06_13-02-03`!
+    assert_eq!(all.snapshots[0].run_id, r3.run.run_id);
+    assert_eq!(all.snapshots[0].rel_path, rp("alpha.txt"));
+    assert_eq!(all.snapshots[0].side, Side::Right);
+    assert_eq!(all.snapshots[0].kind, EntryKind::File);
+    assert_eq!(all.snapshots[0].size, b"alpha-v2-longer".len() as u64);
+    assert_eq!(all.snapshots[0].timestamp, "2025-12-06_13-02-03");
+
+    // All remaining 3 snapshots belong to Run 2 with distinct collision-free `op_id`s.
+    let r2_snaps = &all.snapshots[1..];
+    assert!(r2_snaps.iter().all(|s| s.run_id == r2.run.run_id));
+    let distinct_op_ids: BTreeSet<&str> = r2_snaps.iter().map(|s| s.op_id.as_str()).collect();
+    assert_eq!(distinct_op_ids.len(), 3);
+
+    // Side filtering: Left has only `docs/sub/gamma.txt`; Right has 3 snapshots.
+    let left_only = {
+        let guard = store.lock().unwrap();
+        list_job_versions(
+            &guard,
+            &job.name,
+            &ListVersionsOptions {
+                side: Some(Side::Left),
+                path: None,
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(left_only.snapshots.len(), 1);
+    assert_eq!(left_only.snapshots[0].rel_path, rp("docs/sub/gamma.txt"));
+    assert_eq!(left_only.snapshots[0].side, Side::Left);
+
+    let right_only = {
+        let guard = store.lock().unwrap();
+        list_job_versions(
+            &guard,
+            &job.name,
+            &ListVersionsOptions {
+                side: Some(Side::Right),
+                path: None,
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(right_only.snapshots.len(), 3);
+    assert!(right_only.snapshots.iter().all(|s| s.side == Side::Right));
+
+    // Exact `--path alpha.txt` filtering returns Run 3 BEFORE Run 2 (newest-first).
+    let alpha_only = {
+        let guard = store.lock().unwrap();
+        list_job_versions(
+            &guard,
+            &job.name,
+            &ListVersionsOptions {
+                side: None,
+                path: Some(rp("alpha.txt")),
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(alpha_only.snapshots.len(), 2);
+    assert_eq!(alpha_only.snapshots[0].run_id, r3.run.run_id);
+    assert_eq!(alpha_only.snapshots[1].run_id, r2.run.run_id);
+
+    // Subtree `--path docs` matches `docs/beta.txt` and `docs/sub/gamma.txt`, NOT `alpha.txt`.
+    let docs_tree = {
+        let guard = store.lock().unwrap();
+        list_job_versions(
+            &guard,
+            &job.name,
+            &ListVersionsOptions {
+                side: None,
+                path: Some(rp("docs")),
+            },
+        )
+        .unwrap()
+    };
+    assert_eq!(docs_tree.snapshots.len(), 2);
+    let doc_paths: BTreeSet<RelPath> = docs_tree
+        .snapshots
+        .iter()
+        .map(|s| s.rel_path.clone())
+        .collect();
+    assert_eq!(
+        doc_paths,
+        BTreeSet::from([rp("docs/beta.txt"), rp("docs/sub/gamma.txt")])
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn atomic_restore_keeps_history_intact_and_enforces_ambiguity_and_overwrite_guards() {
+    let ws = TempWorkspace::new("restore-core");
+    let store = ws.open_store();
+    let job = ws.create_local_job(&store, "Restore-Job", JobConfig::default());
+
+    let t1 = 1_765_026_100_000_i64; // 2025-12-06_13-01-40
+    let t2 = 1_765_026_200_000_i64; // 2025-12-06_13-03-20
+
+    // Seed snapshots of `shared.txt` on BOTH Left and Right, plus `deleted.txt` only on Right.
+    let left_snap_file = seed_local_version_file(
+        &ws.left,
+        ".sumsync-versions",
+        "2025-12-06_13-01-40_run-left",
+        "op-l1",
+        "shared.txt",
+        b"from-left-snapshot",
+    );
+    let right_snap_old = seed_local_version_file(
+        &ws.right,
+        ".sumsync-versions",
+        "2025-12-06_13-01-40_run-r1",
+        "op-r1",
+        "shared.txt",
+        b"from-right-v1",
+    );
+    let right_snap_new = seed_local_version_file(
+        &ws.right,
+        ".sumsync-versions",
+        "2025-12-06_13-03-20_run-r2",
+        "op-r2",
+        "shared.txt",
+        b"from-right-v2",
+    );
+    let deleted_snap = seed_local_version_file(
+        &ws.right,
+        ".sumsync-versions",
+        "2025-12-06_13-03-20_run-del",
+        "op-del",
+        "nested/deleted.txt",
+        b"recovered-deleted-bytes",
+    );
+
+    // 1. Fail-closed when `--side` is omitted and snapshots exist on BOTH Left and Right.
+    let ambig = restore_job_version(
+        Arc::clone(&store),
+        &job.name,
+        RestoreVersionOptions::new(rp("shared.txt")),
+    )
+    .await
+    .expect_err("must fail closed on cross-side ambiguity");
+    assert!(
+        matches!(
+            ambig,
+            RunnerError::AmbiguousVersionSide {
+                left_count: 1,
+                right_count: 2,
+                ..
+            }
+        ),
+        "unexpected error: {ambig:?}"
+    );
+    assert!(!ws.left.join("shared.txt").exists());
+    assert!(!ws.right.join("shared.txt").exists());
+
+    // 2. Unambiguous single-side restore (`nested/deleted.txt` only exists on Right) succeeds
+    //    without `--side`, creates parent dirs, verifies read-back hash, and keeps snapshot intact!
+    let restored_del = restore_job_version(
+        Arc::clone(&store),
+        &job.name,
+        RestoreVersionOptions::new(rp("nested/deleted.txt")),
+    )
+    .await
+    .unwrap();
+    assert_eq!(restored_del.side, Side::Right);
+    assert_eq!(restored_del.restored_to, rp("nested/deleted.txt"));
+    assert_eq!(
+        restored_del.bytes_written,
+        b"recovered-deleted-bytes".len() as u64
+    );
+    assert!(restored_del.verified_hash.is_some());
+    assert!(!restored_del.overwritten);
+    assert!(restored_del.preserved_existing_path.is_none());
+    assert!(restored_del.original_snapshot_intact);
+    assert_eq!(
+        fs::read(ws.right.join("nested/deleted.txt")).unwrap(),
+        b"recovered-deleted-bytes"
+    );
+    // Original snapshot MUST remain intact on disk!
+    assert_eq!(fs::read(&deleted_snap).unwrap(), b"recovered-deleted-bytes");
+
+    // 3. Explicit `--side right` selects the strictly newer timestamp (`run-r2`), keeping history intact.
+    let mut opts_right = RestoreVersionOptions::new(rp("shared.txt"));
+    opts_right.side = Some(Side::Right);
+    let res_r2 = restore_job_version(Arc::clone(&store), &job.name, opts_right)
+        .await
+        .unwrap();
+    assert_eq!(res_r2.snapshot.run_id, "run-r2");
+    assert_eq!(
+        fs::read(ws.right.join("shared.txt")).unwrap(),
+        b"from-right-v2"
+    );
+    assert_eq!(fs::read(&right_snap_new).unwrap(), b"from-right-v2");
+    assert_eq!(fs::read(&right_snap_old).unwrap(), b"from-right-v1");
+
+    // 4. Existing destination WITHOUT `--overwrite` MUST fail closed and leave file untouched.
+    let mut no_overwrite = RestoreVersionOptions::new(rp("shared.txt"));
+    no_overwrite.side = Some(Side::Right);
+    no_overwrite.run_id = Some("run-r1".to_owned());
+    let exists_err = restore_job_version(Arc::clone(&store), &job.name, no_overwrite)
+        .await
+        .expect_err("must fail closed when destination exists without --overwrite");
+    assert!(
+        matches!(
+            exists_err,
+            RunnerError::DestinationExists {
+                side: Side::Right,
+                ..
+            }
+        ),
+        "unexpected error: {exists_err:?}"
+    );
+    assert_eq!(
+        fs::read(ws.right.join("shared.txt")).unwrap(),
+        b"from-right-v2"
+    );
+
+    // 5. With `--overwrite` and `--run-id run-r1`: preserves current `"from-right-v2"` into a
+    //    fresh collision-free version slot and restores `"from-right-v1"` atomically!
+    let mut overwrite_opts = RestoreVersionOptions::new(rp("shared.txt"));
+    overwrite_opts.side = Some(Side::Right);
+    overwrite_opts.run_id = Some("run-r1".to_owned());
+    overwrite_opts.overwrite = true;
+    overwrite_opts.now_ms_override = Some(t2 + 60_000);
+    let res_ow = restore_job_version(Arc::clone(&store), &job.name, overwrite_opts)
+        .await
+        .unwrap();
+    assert!(res_ow.overwritten);
+    assert!(res_ow.original_snapshot_intact);
+    let preserved_rel = res_ow
+        .preserved_existing_path
+        .as_ref()
+        .expect("must record preserved backup slot");
+    assert!(preserved_rel.as_str().starts_with(".sumsync-versions/"));
+    assert!(preserved_rel.as_str().ends_with("/shared.txt"));
+    assert_eq!(
+        fs::read(ws.right.join("shared.txt")).unwrap(),
+        b"from-right-v1"
+    );
+    assert_eq!(
+        fs::read(ws.right.join(preserved_rel.as_str())).unwrap(),
+        b"from-right-v2"
+    );
+    // Original `run-r1` and `left` snapshots remain untouched!
+    assert_eq!(fs::read(&right_snap_old).unwrap(), b"from-right-v1");
+    assert_eq!(fs::read(&left_snap_file).unwrap(), b"from-left-snapshot");
+
+    // 6. Alternate destination `--to`: restores Left's snapshot into `alt/copy.txt` without
+    //    touching `shared.txt` on Left.
+    let mut alt_opts = RestoreVersionOptions::new(rp("shared.txt"));
+    alt_opts.side = Some(Side::Left);
+    alt_opts.to = Some(rp("alt/copy.txt"));
+    alt_opts.now_ms_override = Some(t1 + 120_000);
+    let res_alt = restore_job_version(Arc::clone(&store), &job.name, alt_opts)
+        .await
+        .unwrap();
+    assert_eq!(res_alt.side, Side::Left);
+    assert_eq!(res_alt.restored_to, rp("alt/copy.txt"));
+    assert!(!ws.left.join("shared.txt").exists());
+    assert_eq!(
+        fs::read(ws.left.join("alt/copy.txt")).unwrap(),
+        b"from-left-snapshot"
+    );
+    assert_eq!(fs::read(&left_snap_file).unwrap(), b"from-left-snapshot");
+
+    // 7. Baseline isolation: SQLite `baseline_entries` and `sync_runs` remain completely untouched.
+    let guard = store.lock().unwrap();
+    assert_eq!(guard.count_baseline_entries(&job.job_id).unwrap(), 0);
+    assert_eq!(guard.count_sync_runs(&job.job_id).unwrap(), 0);
+}
+
+#[tokio::test]
+async fn within_side_run_id_and_op_id_ambiguity_and_validation_guards() {
+    let ws = TempWorkspace::new("ambig-selection");
+    let store = ws.open_store();
+    let job = ws.create_local_job(&store, "Selection-Job", JobConfig::default());
+
+    // Two ops in the SAME run and SAME second, plus another run sharing `op-shared`.
+    seed_local_version_file(
+        &ws.right,
+        ".sumsync-versions",
+        "2025-12-06_13-00-00_run-a",
+        "op-shared",
+        "note.txt",
+        b"run-a-op-shared",
+    );
+    seed_local_version_file(
+        &ws.right,
+        ".sumsync-versions",
+        "2025-12-06_13-00-00_run-a",
+        "op-other",
+        "note.txt",
+        b"run-a-op-other",
+    );
+    seed_local_version_file(
+        &ws.right,
+        ".sumsync-versions",
+        "2025-12-06_13-00-00_run-b",
+        "op-shared",
+        "note.txt",
+        b"run-b-op-shared",
+    );
+
+    // 1. Omitting both `--run-id` and `--op-id` on untracked same-second tie -> AmbiguousVersionSelection.
+    let mut opts_none = RestoreVersionOptions::new(rp("note.txt"));
+    opts_none.side = Some(Side::Right);
+    assert!(matches!(
+        restore_job_version(Arc::clone(&store), &job.name, opts_none).await,
+        Err(RunnerError::AmbiguousVersionSelection { .. })
+    ));
+
+    // 2. `--run-id run-a` without `--op-id` (2 ops in `run-a`) -> AmbiguousVersionSelection.
+    let mut opts_run = RestoreVersionOptions::new(rp("note.txt"));
+    opts_run.side = Some(Side::Right);
+    opts_run.run_id = Some("run-a".to_owned());
+    assert!(matches!(
+        restore_job_version(Arc::clone(&store), &job.name, opts_run).await,
+        Err(RunnerError::AmbiguousVersionSelection { matches: 2, .. })
+    ));
+
+    // 3. `--op-id op-shared` without `--run-id` (2 runs have `op-shared`) -> AmbiguousVersionSelection.
+    let mut opts_op = RestoreVersionOptions::new(rp("note.txt"));
+    opts_op.side = Some(Side::Right);
+    opts_op.op_id = Some("op-shared".to_owned());
+    assert!(matches!(
+        restore_job_version(Arc::clone(&store), &job.name, opts_op).await,
+        Err(RunnerError::AmbiguousVersionSelection { matches: 2, .. })
+    ));
+
+    // 4. Both `--run-id run-a` and `--op-id op-other` disambiguate cleanly!
+    let mut opts_exact = RestoreVersionOptions::new(rp("note.txt"));
+    opts_exact.side = Some(Side::Right);
+    opts_exact.run_id = Some("run-a".to_owned());
+    opts_exact.op_id = Some("op-other".to_owned());
+    let ok = restore_job_version(Arc::clone(&store), &job.name, opts_exact)
+        .await
+        .unwrap();
+    assert_eq!(ok.snapshot.run_id, "run-a");
+    assert_eq!(ok.snapshot.op_id, "op-other");
+    assert_eq!(
+        fs::read(ws.right.join("note.txt")).unwrap(),
+        b"run-a-op-other"
+    );
+
+    // 5. Traversal in `--run-id` / `--op-id` or reserved destination `--to` rejected upfront.
+    let mut bad_run = RestoreVersionOptions::new(rp("note.txt"));
+    bad_run.run_id = Some("../escape".to_owned());
+    assert!(matches!(
+        restore_job_version(Arc::clone(&store), &job.name, bad_run).await,
+        Err(RunnerError::InvalidFlags(_))
+    ));
+
+    let mut bad_op = RestoreVersionOptions::new(rp("note.txt"));
+    bad_op.op_id = Some("sub/op".to_owned());
+    assert!(matches!(
+        restore_job_version(Arc::clone(&store), &job.name, bad_op).await,
+        Err(RunnerError::InvalidFlags(_))
+    ));
+
+    let mut reserved_dest = RestoreVersionOptions::new(rp("note.txt"));
+    reserved_dest.side = Some(Side::Right);
+    reserved_dest.run_id = Some("run-b".to_owned());
+    reserved_dest.to = Some(rp(".sumsync-versions/injected.txt"));
+    assert!(matches!(
+        restore_job_version(Arc::clone(&store), &job.name, reserved_dest).await,
+        Err(RunnerError::InvalidFlags(_))
+    ));
+
+    // 6. Missing snapshot -> VersionNotFound.
+    let mut missing = RestoreVersionOptions::new(rp("does-not-exist.txt"));
+    missing.side = Some(Side::Right);
+    assert!(matches!(
+        restore_job_version(Arc::clone(&store), &job.name, missing).await,
+        Err(RunnerError::VersionNotFound { .. })
+    ));
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn overwrite_rollback_on_write_error_real_local_and_memory_endpoints() {
+    // Subcase A: Real LocalEndpoint wrapped with injected VerifyReadBack write failure.
+    {
+        let ws = TempWorkspace::new("rollback-local");
+        let store = ws.open_store();
+        let job = ws.create_local_job(&store, "Rollback-Local", JobConfig::default());
+
+        write_file(&ws.right, "doc.txt", b"live-important-bytes");
+        let snap_path = seed_local_version_file(
+            &ws.right,
+            ".sumsync-versions",
+            "2025-12-06_13-00-00_run-1",
+            "op-1",
+            "doc.txt",
+            b"older-snapshot-bytes",
+        );
+
+        let real_ep = Arc::new(
+            LocalEndpoint::new("right", &ws.right)
+                .unwrap()
+                .with_job_id(&job.job_id),
+        );
+        let failing_ep: Arc<dyn StorageEndpoint> =
+            Arc::new(FailingWriteEndpoint { inner: real_ep });
+
+        let mut opts = RestoreVersionOptions::new(rp("doc.txt"));
+        opts.side = Some(Side::Right);
+        opts.overwrite = true;
+        opts.now_ms_override = Some(1_765_026_500_000);
+        let err = restore_endpoint_version(Arc::clone(&store), &job, None, Some(failing_ep), opts)
+            .await
+            .expect_err("injected write error must fail restore");
+        assert!(matches!(
+            err,
+            RunnerError::Storage(StorageError::VerificationMismatch { .. })
+        ));
+
+        // Live destination MUST have rolled back cleanly to exact prior bytes!
+        assert_eq!(
+            fs::read(ws.right.join("doc.txt")).unwrap(),
+            b"live-important-bytes"
+        );
+        // Original snapshot MUST stay intact!
+        assert_eq!(fs::read(&snap_path).unwrap(), b"older-snapshot-bytes");
+        // Empty rollback backup bucket MUST have been cleaned up, leaving only `run-1`!
+        let buckets: Vec<String> = fs::read_dir(ws.right.join(".sumsync-versions"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(buckets, vec!["2025-12-06_13-00-00_run-1"]);
+    }
+
+    // Subcase B: MemoryEndpoint mid-stream drop (`fail_after_bytes`) on BOTH atomic and
+    // non-atomic endpoints, plus mid-read source mutation (`mutate_source_during_read`, I12).
+    for atomic in [true, false] {
+        let store = Arc::new(Mutex::new(StateStore::open_in_memory().unwrap()));
+        let job = create_mem_job(&store, "rollback-mem", JobConfig::default());
+        let ep = Arc::new(if atomic {
+            MemoryEndpoint::linux_ext4("right")
+        } else {
+            MemoryEndpoint::non_atomic_webdav("right")
+        });
+        let snap_path = rp(".sumsync-versions/2025-12-06_13-00-00_run-1/op-1/payload.bin");
+        let snap_bytes = vec![0x5Au8; 1024];
+        ep.seed_file(&snap_path, snap_bytes.clone(), 1_700_000_000_000)
+            .unwrap();
+        ep.seed_file(
+            &rp("payload.bin"),
+            b"live-payload-v2".as_slice(),
+            1_700_000_001_000,
+        )
+        .unwrap();
+
+        ep.fail_after_bytes(128);
+        let mut opts = RestoreVersionOptions::new(rp("payload.bin"));
+        opts.side = Some(Side::Right);
+        opts.overwrite = true;
+        opts.now_ms_override = Some(1_765_026_500_000);
+        let err = restore_endpoint_version(
+            Arc::clone(&store),
+            &job,
+            None,
+            Some(Arc::clone(&ep) as Arc<dyn StorageEndpoint>),
+            opts,
+        )
+        .await
+        .expect_err("mid-stream drop must fail restore");
+        assert!(matches!(err, RunnerError::Storage(_)));
+
+        // Live destination rolled back cleanly to `"live-payload-v2"`!
+        assert_eq!(
+            read_endpoint_bytes(ep.as_ref(), &rp("payload.bin")).await,
+            b"live-payload-v2"
+        );
+        // Original snapshot intact!
+        assert_eq!(
+            read_endpoint_bytes(ep.as_ref(), &snap_path).await,
+            snap_bytes
+        );
+    }
+
+    // Subcase C: Snapshot mutated mid-read (`PreCommitHook` TOCTOU guard, Invariant I12).
+    {
+        let store = Arc::new(Mutex::new(StateStore::open_in_memory().unwrap()));
+        let job = create_mem_job(&store, "toctou-snap", JobConfig::default());
+        let ep = Arc::new(MemoryEndpoint::linux_ext4("right"));
+        let snap_path = rp(".sumsync-versions/2025-12-06_13-00-00_run-1/op-1/data.txt");
+        ep.seed_file(&snap_path, b"original-snap".as_slice(), 1_700_000_000_000)
+            .unwrap();
+        ep.seed_file(
+            &rp("data.txt"),
+            b"current-live".as_slice(),
+            1_700_000_001_000,
+        )
+        .unwrap();
+        ep.mutate_source_during_read(snap_path.clone(), 4, b"tampered-mid-read".as_slice());
+
+        let mut opts = RestoreVersionOptions::new(rp("data.txt"));
+        opts.side = Some(Side::Right);
+        opts.overwrite = true;
+        let err = restore_endpoint_version(
+            Arc::clone(&store),
+            &job,
+            None,
+            Some(Arc::clone(&ep) as Arc<dyn StorageEndpoint>),
+            opts,
+        )
+        .await
+        .expect_err("mid-read snapshot mutation must abort restore");
+        assert!(matches!(
+            err,
+            RunnerError::Storage(StorageError::PreconditionFailed { .. })
+        ));
+        assert_eq!(
+            read_endpoint_bytes(ep.as_ref(), &rp("data.txt")).await,
+            b"current-live"
+        );
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn symlink_containment_and_case_aliasing_guards() {
+    let ws = TempWorkspace::new("containment");
+    let store = ws.open_store();
+    let job = ws.create_local_job(&store, "Contain-Job", JobConfig::default());
+
+    let external_dir = ws.root.join("external_secrets");
+    fs::create_dir_all(&external_dir).unwrap();
+    let external_secret = external_dir.join("secret.txt");
+    fs::write(&external_secret, b"top-secret-outside").unwrap();
+
+    // 1. Real valid snapshot on Left so we can test destination symlink escapes and case aliasing.
+    seed_local_version_file(
+        &ws.left,
+        ".sumsync-versions",
+        "2025-12-06_13-00-00_run-ok",
+        "op-ok",
+        "good.txt",
+        b"restorable-payload",
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        // 1a. Symlinked `.sumsync-versions` root on Right -> MUST fail closed with PermissionDenied!
+        let right_versions_link = ws.right.join(".sumsync-versions");
+        symlink(&external_dir, &right_versions_link).unwrap();
+        let list_err = {
+            let guard = store.lock().unwrap();
+            list_job_versions(
+                &guard,
+                &job.name,
+                &ListVersionsOptions {
+                    side: Some(Side::Right),
+                    path: None,
+                },
+            )
+            .expect_err("symlinked version root must fail closed")
+        };
+        assert!(matches!(
+            list_err,
+            RunnerError::Storage(StorageError::PermissionDenied(_))
+        ));
+        fs::remove_file(&right_versions_link).unwrap();
+
+        // 1b. Symlinked run bucket, op dir, inner escape dir, and file symlink inside Left's versions.
+        let versions_root = ws.left.join(".sumsync-versions");
+        let ext_bucket = ws.root.join("ext_bucket");
+        fs::create_dir_all(ext_bucket.join("op-x")).unwrap();
+        fs::write(ext_bucket.join("op-x/leaked.txt"), b"leak").unwrap();
+        symlink(
+            &ext_bucket,
+            versions_root.join("2025-12-06_14-00-00_evil-bucket"),
+        )
+        .unwrap();
+
+        let op_dir = versions_root.join("2025-12-06_13-00-00_run-ok/op-ok");
+        symlink(&external_dir, op_dir.join("escape_dir")).unwrap();
+        symlink(&external_secret, op_dir.join("evil_file.txt")).unwrap();
+
+        let listed = {
+            let guard = store.lock().unwrap();
+            list_job_versions(
+                &guard,
+                &job.name,
+                &ListVersionsOptions {
+                    side: Some(Side::Left),
+                    path: None,
+                },
+            )
+            .unwrap()
+        };
+        // NEVER follows `evil-bucket` or `escape_dir`: neither `leaked.txt` nor
+        // `escape_dir/secret.txt` may appear!
+        assert!(
+            !listed
+                .snapshots
+                .iter()
+                .any(|s| s.rel_path.as_str().contains("leaked")
+                    || s.rel_path.as_str().contains("secret.txt")),
+            "symlink escaped version root: {:?}",
+            listed.snapshots
+        );
+        // `evil_file.txt` is reported as `Symlink` (`size = 0`) without dereferencing, and
+        // attempting to restore it MUST fail closed with `UnsupportedSnapshotKind`!
+        let evil_snap = listed
+            .snapshots
+            .iter()
+            .find(|s| s.rel_path == rp("evil_file.txt"))
+            .expect("symlink snapshot entry should be visible as EntryKind::Symlink");
+        assert_eq!(evil_snap.kind, EntryKind::Symlink);
+        assert_eq!(evil_snap.size, 0);
+
+        let mut restore_sym = RestoreVersionOptions::new(rp("evil_file.txt"));
+        restore_sym.side = Some(Side::Left);
+        assert!(matches!(
+            restore_job_version(Arc::clone(&store), &job.name, restore_sym).await,
+            Err(RunnerError::UnsupportedSnapshotKind {
+                kind: EntryKind::Symlink,
+                ..
+            })
+        ));
+
+        let mut restore_through_dir = RestoreVersionOptions::new(rp("escape_dir/secret.txt"));
+        restore_through_dir.side = Some(Side::Left);
+        assert!(matches!(
+            restore_job_version(Arc::clone(&store), &job.name, restore_through_dir).await,
+            Err(RunnerError::VersionNotFound { .. })
+        ));
+
+        // 1c. Destination symlink ancestor (`linkdir -> external_dir`) MUST be rejected!
+        symlink(&external_dir, ws.left.join("linkdir")).unwrap();
+        let mut to_anc_link = RestoreVersionOptions::new(rp("good.txt"));
+        to_anc_link.side = Some(Side::Left);
+        to_anc_link.to = Some(rp("linkdir/pwned.txt"));
+        let err_anc = restore_job_version(Arc::clone(&store), &job.name, to_anc_link)
+            .await
+            .expect_err("symlink ancestor destination must be rejected");
+        assert!(matches!(
+            err_anc,
+            RunnerError::Storage(StorageError::PermissionDenied(_))
+        ));
+        assert!(!external_dir.join("pwned.txt").exists());
+
+        // 1d. Destination leaf symlink (`victim_link -> external_secret`) MUST be rejected even with `--overwrite`!
+        symlink(&external_secret, ws.left.join("victim_link")).unwrap();
+        let mut to_leaf_link = RestoreVersionOptions::new(rp("good.txt"));
+        to_leaf_link.side = Some(Side::Left);
+        to_leaf_link.to = Some(rp("victim_link"));
+        to_leaf_link.overwrite = true;
+        let err_leaf = restore_job_version(Arc::clone(&store), &job.name, to_leaf_link)
+            .await
+            .expect_err("symlink leaf destination must be rejected even with --overwrite");
+        assert!(matches!(
+            err_leaf,
+            RunnerError::Storage(StorageError::PermissionDenied(_))
+        ));
+        assert_eq!(fs::read(&external_secret).unwrap(), b"top-secret-outside");
+    }
+
+    // 2. Case-aliasing collision rejection on case-insensitive endpoints (Invariant I6):
+    //    Tested on both `LocalEndpoint::with_capabilities(windows_ntfs())` and `MemoryEndpoint::windows_ntfs()`.
+    {
+        let ci_ws = TempWorkspace::new("case-alias-local");
+        let ci_store = ci_ws.open_store();
+        let ci_job = ci_ws.create_local_job(&ci_store, "CI-Local", JobConfig::default());
+        write_file(&ci_ws.right, "readme.txt", b"lowercase-live");
+        write_file(&ci_ws.right, "docs/existing.txt", b"dir-lowercase");
+        seed_local_version_file(
+            &ci_ws.right,
+            ".sumsync-versions",
+            "2025-12-06_13-00-00_run-1",
+            "op-1",
+            "Readme.txt",
+            b"uppercase-snap",
+        );
+
+        let ci_ep: Arc<dyn StorageEndpoint> = Arc::new(
+            LocalEndpoint::new("right", &ci_ws.right)
+                .unwrap()
+                .with_job_id(&ci_job.job_id)
+                .with_capabilities(EndpointCapabilities::windows_ntfs()),
+        );
+
+        // Leaf case-aliasing collision rejected even with `--overwrite`!
+        let mut leaf_ci = RestoreVersionOptions::new(rp("Readme.txt"));
+        leaf_ci.side = Some(Side::Right);
+        leaf_ci.overwrite = true;
+        let err_leaf = restore_endpoint_version(
+            Arc::clone(&ci_store),
+            &ci_job,
+            None,
+            Some(Arc::clone(&ci_ep)),
+            leaf_ci,
+        )
+        .await
+        .expect_err("leaf case-aliasing collision must fail closed");
+        assert!(matches!(
+            err_leaf,
+            RunnerError::Storage(StorageError::PreconditionFailed { .. })
+        ));
+        assert_eq!(
+            fs::read(ci_ws.right.join("readme.txt")).unwrap(),
+            b"lowercase-live"
+        );
+
+        // Ancestor case-aliasing collision (`Docs/out.txt` vs existing `docs/`) rejected!
+        let mut anc_ci = RestoreVersionOptions::new(rp("Readme.txt"));
+        anc_ci.side = Some(Side::Right);
+        anc_ci.to = Some(rp("Docs/out.txt"));
+        let err_anc = restore_endpoint_version(
+            Arc::clone(&ci_store),
+            &ci_job,
+            None,
+            Some(Arc::clone(&ci_ep)),
+            anc_ci,
+        )
+        .await
+        .expect_err("ancestor case-aliasing collision must fail closed");
+        assert!(matches!(
+            err_anc,
+            RunnerError::Storage(StorageError::PreconditionFailed { .. })
+        ));
+
+        // Case-folded reserved folder (`--to .SUMSYNC-VERSIONS/x.txt`) rejected!
+        let mut reserved_ci = RestoreVersionOptions::new(rp("Readme.txt"));
+        reserved_ci.side = Some(Side::Right);
+        reserved_ci.to = Some(rp(".SUMSYNC-VERSIONS/x.txt"));
+        assert!(matches!(
+            restore_endpoint_version(
+                Arc::clone(&ci_store),
+                &ci_job,
+                None,
+                Some(Arc::clone(&ci_ep)),
+                reserved_ci,
+            )
+            .await,
+            Err(RunnerError::InvalidFlags(_))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn restore_refuses_while_os_lock_or_sqlite_lease_held_and_supports_custom_version_folder() {
+    let ws = TempWorkspace::new("locks-and-custom");
+    let store = ws.open_store();
+    let cfg = JobConfig {
+        versioning: VersioningPolicy::MoveToTrashFolder {
+            folder_name: ".archive".to_owned(),
+            retention_days: 14,
+        },
+        ..JobConfig::default()
+    };
+    let job = ws.create_local_job(&store, "Archive-Job", cfg);
+
+    seed_local_version_file(
+        &ws.right,
+        ".archive",
+        "2025-12-06_13-00-00_run-1",
+        "op-1",
+        "doc.txt",
+        b"archived-v1",
+    );
+
+    // 1. Holding Layer-1 OS lock -> `restore_job_version` MUST fail immediately with `JobAlreadyRunning`.
+    let held_os_lock = {
+        let guard = store.lock().unwrap();
+        OsJobLock::acquire_for_store(&guard, &job.job_id)
+            .unwrap()
+            .unwrap()
+    };
+    let mut opts1 = RestoreVersionOptions::new(rp("doc.txt"));
+    opts1.side = Some(Side::Right);
+    let err_os = restore_job_version(Arc::clone(&store), &job.name, opts1)
+        .await
+        .expect_err("restore must fail when OS lock is held");
+    assert!(matches!(err_os, RunnerError::JobAlreadyRunning { .. }));
+    assert!(!ws.right.join("doc.txt").exists());
+    drop(held_os_lock);
+
+    // 2. Holding active SQLite `job_locks` lease -> `restore_job_version` MUST fail with `StateError::JobLocked`.
+    let lease = store
+        .lock()
+        .unwrap()
+        .acquire_lease(&job.job_id, "other-worker:999", 30_000, 1_765_026_123_000)
+        .unwrap();
+    let mut opts2 = RestoreVersionOptions::new(rp("doc.txt"));
+    opts2.side = Some(Side::Right);
+    let err_lease = restore_job_version(Arc::clone(&store), &job.name, opts2)
+        .await
+        .expect_err("restore must fail when active SQLite lease is held");
+    assert!(matches!(
+        err_lease,
+        RunnerError::State(StateError::JobLocked { .. })
+    ));
+    assert!(!ws.right.join("doc.txt").exists());
+    store.lock().unwrap().release_lease(&lease).unwrap();
+
+    // 3. After lock & lease release, custom `.archive` folder lists and restores cleanly,
+    //    and releases the OS lock cleanly afterwards so a follow-up OS lock succeeds.
+    let listed = {
+        let guard = store.lock().unwrap();
+        list_job_versions(&guard, &job.name, &ListVersionsOptions::default()).unwrap()
+    };
+    assert_eq!(listed.version_folder, ".archive");
+    assert_eq!(listed.snapshots.len(), 1);
+    assert_eq!(listed.snapshots[0].rel_path, rp("doc.txt"));
+
+    let mut opts3 = RestoreVersionOptions::new(rp("doc.txt"));
+    opts3.side = Some(Side::Right);
+    let ok = restore_job_version(Arc::clone(&store), &job.name, opts3)
+        .await
+        .unwrap();
+    assert_eq!(ok.version_folder, ".archive");
+    assert_eq!(fs::read(ws.right.join("doc.txt")).unwrap(), b"archived-v1");
+
+    // OS lock must have been cleanly released.
+    let reacquired = {
+        let guard = store.lock().unwrap();
+        OsJobLock::acquire_for_store(&guard, &job.job_id).unwrap()
+    };
+    assert!(reacquired.is_some());
+}
+
+#[tokio::test]
+async fn empty_directory_snapshot_listed_and_rejected_on_restore() {
+    let ws = TempWorkspace::new("empty-dir-snap");
+    let store = ws.open_store();
+    let job = ws.create_local_job(&store, "EmptyDir-Job", JobConfig::default());
+
+    let empty_dir = ws
+        .right
+        .join(".sumsync-versions/2025-12-06_13-00-00_run-1/op-1/old_folder/empty_leaf");
+    fs::create_dir_all(&empty_dir).unwrap();
+
+    let listed = {
+        let guard = store.lock().unwrap();
+        list_job_versions(&guard, &job.name, &ListVersionsOptions::default()).unwrap()
+    };
+    // Only the empty leaf directory is emitted (NOT the non-empty intermediate `old_folder`).
+    assert_eq!(listed.snapshots.len(), 1);
+    assert_eq!(listed.snapshots[0].rel_path, rp("old_folder/empty_leaf"));
+    assert_eq!(listed.snapshots[0].kind, EntryKind::Directory);
+    assert_eq!(listed.snapshots[0].size, 0);
+
+    let mut restore_dir = RestoreVersionOptions::new(rp("old_folder/empty_leaf"));
+    restore_dir.side = Some(Side::Right);
+    assert!(matches!(
+        restore_job_version(Arc::clone(&store), &job.name, restore_dir).await,
+        Err(RunnerError::UnsupportedSnapshotKind {
+            kind: EntryKind::Directory,
+            ..
+        })
+    ));
+}
+
+// -----------------------------------------------------------------------------
+// Property-Based Verification (Invariants I2, I4, I6)
+// -----------------------------------------------------------------------------
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    /// Invariant I2 (Zero Silent Data Loss): Across arbitrary multi-version histories and
+    /// sequences of restores (with/without `--overwrite` and `--to`), every historical snapshot
+    /// AND every overwritten live byte payload MUST survive intact on the endpoint, and original
+    /// snapshot files MUST never be deleted or mutated.
+    #[test]
+    fn prop_i2_version_restore_never_loses_snapshot_or_overwritten_bytes(
+        versions in prop::collection::vec(prop::collection::vec(any::<u8>(), 1..128), 2..5),
+        live_bytes in prop::collection::vec(any::<u8>(), 1..128),
+        restore_steps in prop::collection::vec((0usize..5, any::<bool>(), any::<bool>()), 1..6),
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let store = Arc::new(Mutex::new(StateStore::open_in_memory().unwrap()));
+            let job = create_mem_job(&store, "prop-i2", JobConfig::default());
+            let left = Arc::new(MemoryEndpoint::linux_ext4("left"));
+            let right = Arc::new(MemoryEndpoint::linux_ext4("right"));
+
+            let base_ts = 1_765_000_000_000_i64;
+            let mut expected_blobs: Vec<Vec<u8>> = Vec::new();
+            let mut snap_paths: Vec<(String, RelPath, Vec<u8>)> = Vec::new();
+
+            // Generate genuine version snapshots via sequential sync overwrites (tagging each
+            // version with its index so every iteration mutates content hash deterministically).
+            for (idx, payload) in versions.iter().enumerate() {
+                let ts = base_ts + i64::try_from(idx).unwrap() * 5_000;
+                let mut distinct_payload = payload.clone();
+                distinct_payload.push(u8::try_from(idx).unwrap());
+                left.seed_file(&rp("item.bin"), distinct_payload.clone(), ts)
+                    .unwrap();
+                let res = sync_endpoints(
+                    Arc::clone(&store),
+                    &job,
+                    Arc::clone(&left) as Arc<dyn StorageEndpoint>,
+                    Arc::clone(&right) as Arc<dyn StorageEndpoint>,
+                    SyncOptions {
+                        now_ms_override: Some(ts),
+                        ..SyncOptions::default()
+                    },
+                )
+                .await
+                .unwrap();
+                prop_assert_eq!(res.run.status, RunStatus::Completed);
+            }
+
+            // Record every initial version snapshot path & bytes on Right.
+            let initial_list = list_endpoint_versions(
+                store.as_ref(),
+                &job,
+                None,
+                Some(right.as_ref()),
+                &ListVersionsOptions {
+                    side: Some(Side::Right),
+                    path: Some(rp("item.bin")),
+                },
+            )
+            .await
+            .unwrap();
+            prop_assert!(!initial_list.snapshots.is_empty());
+            for snap in &initial_list.snapshots {
+                let bucket = format!("{}_{}", snap.timestamp, snap.run_id);
+                let full_p = RelPath::from_segments([".sumsync-versions", bucket.as_str(), snap.op_id.as_str()])
+                    .unwrap()
+                    .join_path(&snap.rel_path);
+                let bytes = read_endpoint_bytes(right.as_ref(), &full_p).await;
+                expected_blobs.push(bytes.clone());
+                snap_paths.push((snap.run_id.clone(), full_p, bytes));
+            }
+
+            // Replace Right's live `item.bin` with fresh `live_bytes` (the pre-restore live state
+            // that `--overwrite` must preserve in a fresh collision-free version slot).
+            right
+                .seed_file(&rp("item.bin"), live_bytes.clone(), base_ts + 99_000)
+                .unwrap();
+            expected_blobs.push(live_bytes);
+
+            // Execute arbitrary restore steps.
+            for (step_idx, (pick, overwrite, use_alt)) in restore_steps.into_iter().enumerate() {
+                let chosen = &initial_list.snapshots[pick % initial_list.snapshots.len()];
+                let mut opts = RestoreVersionOptions::new(rp("item.bin"));
+                opts.side = Some(Side::Right);
+                opts.run_id = Some(chosen.run_id.clone());
+                opts.op_id = Some(chosen.op_id.clone());
+                opts.overwrite = overwrite;
+                if use_alt {
+                    opts.to = Some(rp(&format!("restored_{step_idx}.bin")));
+                }
+                opts.now_ms_override =
+                    Some(base_ts + 200_000 + i64::try_from(step_idx).unwrap() * 2_000);
+
+                let res = restore_endpoint_version(
+                    Arc::clone(&store),
+                    &job,
+                    None,
+                    Some(Arc::clone(&right) as Arc<dyn StorageEndpoint>),
+                    opts,
+                )
+                .await;
+
+                if !overwrite && !use_alt {
+                    let is_dest_exists = matches!(res, Err(RunnerError::DestinationExists { .. }));
+                    prop_assert!(is_dest_exists, "expected DestinationExists, got {:?}", res);
+                } else {
+                    let ok = res.unwrap();
+                    prop_assert!(ok.original_snapshot_intact);
+                }
+            }
+
+            // 1. Every original snapshot path MUST still exist with identical bytes!
+            for (_, full_p, orig_bytes) in &snap_paths {
+                let actual = read_endpoint_bytes(right.as_ref(), full_p).await;
+                prop_assert_eq!(&actual, orig_bytes);
+            }
+
+            // 2. Every historical & overwritten byte blob MUST exist somewhere on Right!
+            let snap_now = right.snapshot().unwrap();
+            let mut surviving_blobs = Vec::new();
+            for (p, entry) in &snap_now.entries {
+                if entry.kind == EntryKind::File {
+                    surviving_blobs.push(read_endpoint_bytes(right.as_ref(), p).await);
+                }
+            }
+            for blob in &expected_blobs {
+                prop_assert!(
+                    surviving_blobs.iter().any(|b| b == blob),
+                    "Invariant I2 violated: lost byte payload of len {}",
+                    blob.len()
+                );
+            }
+            Ok(())
+        })?;
+    }
+
+    /// Invariant I4 (Mid-Stream Drop & Rollback Safety): Injecting `fail_after_bytes(cut)` at any
+    /// offset strictly less than snapshot size during `--overwrite` restore MUST fail cleanly,
+    /// NEVER corrupt the destination, ALWAYS roll back the prior destination bytes, and leave
+    /// zero orphan `.sumsync.tmp.*` files.
+    #[test]
+    fn prop_i4_mid_stream_drop_rolls_back_cleanly(
+        snap_payload in prop::collection::vec(any::<u8>(), 16..512),
+        live_payload in prop::collection::vec(any::<u8>(), 1..256),
+        cut_ratio in 0usize..100,
+        atomic in any::<bool>(),
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let store = Arc::new(Mutex::new(StateStore::open_in_memory().unwrap()));
+            let job = create_mem_job(&store, "prop-i4", JobConfig::default());
+            let ep = Arc::new(if atomic {
+                MemoryEndpoint::linux_ext4("right")
+            } else {
+                MemoryEndpoint::non_atomic_webdav("right")
+            });
+
+            let snap_path = rp(".sumsync-versions/2025-12-06_13-00-00_run-1/op-1/data.bin");
+            ep.seed_file(&snap_path, snap_payload.clone(), 1_700_000_000_000)
+                .unwrap();
+            ep.seed_file(&rp("data.bin"), live_payload.clone(), 1_700_000_001_000)
+                .unwrap();
+
+            let cut = ((snap_payload.len() - 1) * cut_ratio / 100) as u64;
+            ep.fail_after_bytes(cut);
+
+            let mut opts = RestoreVersionOptions::new(rp("data.bin"));
+            opts.side = Some(Side::Right);
+            opts.overwrite = true;
+            opts.now_ms_override = Some(1_765_026_900_000);
+
+            let res = restore_endpoint_version(
+                Arc::clone(&store),
+                &job,
+                None,
+                Some(Arc::clone(&ep) as Arc<dyn StorageEndpoint>),
+                opts,
+            )
+            .await;
+            prop_assert!(res.is_err());
+
+            // Prior destination bytes MUST be restored verbatim.
+            let after_live = read_endpoint_bytes(ep.as_ref(), &rp("data.bin")).await;
+            prop_assert_eq!(after_live, live_payload);
+
+            // Original snapshot MUST remain intact.
+            let after_snap = read_endpoint_bytes(ep.as_ref(), &snap_path).await;
+            prop_assert_eq!(after_snap, snap_payload);
+
+            // Zero temp files left behind.
+            let final_snap = ep.snapshot().unwrap();
+            prop_assert!(
+                !final_snap
+                    .entries
+                    .keys()
+                    .any(|p| p.as_str().contains(".sumsync.tmp.")),
+                "stray temp files remained after failed restore"
+            );
+            Ok(())
+        })?;
+    }
+
+    /// Invariant I6 (Case-Aliasing Containment): Restoring a path that differs only in ASCII case
+    /// from an existing file on a case-insensitive endpoint (`windows_ntfs` / `macos_apfs`) MUST
+    /// always fail closed (even with `--overwrite`) without modifying the existing file.
+    #[test]
+    fn prop_i6_case_aliasing_restore_always_rejected_on_case_insensitive_endpoints(
+        stem in "[a-z]{3,10}",
+        use_macos in any::<bool>(),
+        overwrite in any::<bool>(),
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let store = Arc::new(Mutex::new(StateStore::open_in_memory().unwrap()));
+            let job = create_mem_job(&store, "prop-i6", JobConfig::default());
+            let ep = Arc::new(if use_macos {
+                MemoryEndpoint::macos_apfs("right")
+            } else {
+                MemoryEndpoint::windows_ntfs("right")
+            });
+
+            let lower_name = format!("{stem}.txt");
+            let upper_name = format!("{}.txt", stem.to_ascii_uppercase());
+            let snap_path = rp(&format!(
+                ".sumsync-versions/2025-12-06_13-00-00_run-1/op-1/{upper_name}"
+            ));
+            ep.seed_file(&snap_path, b"upper-snap".as_slice(), 1_700_000_000_000)
+                .unwrap();
+            ep.seed_file(&rp(&lower_name), b"lower-live".as_slice(), 1_700_000_001_000)
+                .unwrap();
+
+            let mut opts = RestoreVersionOptions::new(rp(&upper_name));
+            opts.side = Some(Side::Right);
+            opts.overwrite = overwrite;
+
+            let res = restore_endpoint_version(
+                Arc::clone(&store),
+                &job,
+                None,
+                Some(Arc::clone(&ep) as Arc<dyn StorageEndpoint>),
+                opts,
+            )
+            .await;
+            let is_case_err = matches!(
+                res,
+                Err(RunnerError::Storage(StorageError::PreconditionFailed { .. }))
+            );
+            prop_assert!(
+                is_case_err,
+                "expected case-aliasing PreconditionFailed, got {:?}",
+                res
+            );
+            // Existing lowercase sibling MUST remain untouched!
+            let live_after = read_endpoint_bytes(ep.as_ref(), &rp(&lower_name)).await;
+            prop_assert_eq!(live_after, b"lower-live");
+            Ok(())
+        })?;
+    }
+}
