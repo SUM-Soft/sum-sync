@@ -2798,29 +2798,29 @@ async fn macos_apfs_preserves_raw_creation_names_and_enforces_unicode_full_guard
     use std::ffi::OsStr;
 
     let dir = TempDir::new("apfs_nfc");
-    let nfd_dir = "Re\u{0301}sume\u{0301}";
-    let nfd_file = "Cafe\u{0301}.txt";
-    let nfc_file = "Éclair.txt";
+    let resume_nfd = "Re\u{0301}sume\u{0301}";
+    let cafe_nfd = "Cafe\u{0301}.txt";
+    let eclair_nfc = "Éclair.txt";
 
-    fs::create_dir_all(dir.path().join(nfd_dir)).unwrap();
-    fs::write(dir.path().join(nfd_dir).join(nfd_file), b"apfs-nfd").unwrap();
-    fs::write(dir.path().join(nfc_file), b"apfs-nfc").unwrap();
+    fs::create_dir_all(dir.path().join(resume_nfd)).unwrap();
+    fs::write(dir.path().join(resume_nfd).join(cafe_nfd), b"apfs-nfd").unwrap();
+    fs::write(dir.path().join(eclair_nfc), b"apfs-nfc").unwrap();
 
     // Verify real APFS preserved raw creation forms in directory listings.
     assert!(
         raw_dir_basenames(dir.path())
             .iter()
-            .any(|n| n.as_os_str() == OsStr::new(nfd_dir))
+            .any(|n| n.as_os_str() == OsStr::new(resume_nfd))
     );
     assert!(
-        raw_dir_basenames(&dir.path().join(nfd_dir))
+        raw_dir_basenames(&dir.path().join(resume_nfd))
             .iter()
-            .any(|n| n.as_os_str() == OsStr::new(nfd_file))
+            .any(|n| n.as_os_str() == OsStr::new(cafe_nfd))
     );
     assert!(
         raw_dir_basenames(dir.path())
             .iter()
-            .any(|n| n.as_os_str() == OsStr::new(nfc_file))
+            .any(|n| n.as_os_str() == OsStr::new(eclair_nfc))
     );
 
     let ep = LocalEndpoint::new("apfs", dir.path())
@@ -2829,19 +2829,19 @@ async fn macos_apfs_preserves_raw_creation_names_and_enforces_unicode_full_guard
     let ScanResult::Full { snapshot, .. } = ep.scan(None).await.unwrap() else {
         panic!("expected Full scan");
     };
-    assert!(snapshot.issues.is_empty());
+    assert!(snapshot.issues.is_empty(), "issues: {:?}", snapshot.issues);
     assert!(snapshot.entries.contains_key(&rel("Résumé/Café.txt")));
     assert!(snapshot.entries.contains_key(&rel("Éclair.txt")));
 
     let exc = ep.raw_name_exceptions_snapshot();
     assert_eq!(
         exc.get(&rel("Résumé")).map(std::ffi::OsString::as_os_str),
-        Some(OsStr::new(nfd_dir))
+        Some(OsStr::new(resume_nfd))
     );
     assert_eq!(
         exc.get(&rel("Résumé/Café.txt"))
             .map(std::ffi::OsString::as_os_str),
-        Some(OsStr::new(nfd_file))
+        Some(OsStr::new(cafe_nfd))
     );
     assert!(
         !exc.contains_key(&rel("Éclair.txt")),
