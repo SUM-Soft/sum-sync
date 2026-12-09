@@ -22,9 +22,9 @@ use crate::schema::{
     read_user_version, run_migrations,
 };
 use crate::types::{
-    AuditInsertStats, BaselineMutation, EndpointCursor, JobLease, JobLockRecord, JobRecord,
-    NewAuditEvent, NewJob, NewJournalEntry, PruneStats, RemoteItemRecord, RetentionPolicy,
-    RunAuditEvent, RunStatus, SchemaMigrationRecord, SyncRun, SyncRunCounters,
+    AuditInsertStats, BaselineMutation, EndpointCursor, IncompleteGroupJournalTransition, JobLease,
+    JobLockRecord, JobRecord, NewAuditEvent, NewJob, NewJournalEntry, PruneStats, RemoteItemRecord,
+    RetentionPolicy, RunAuditEvent, RunStatus, SchemaMigrationRecord, SyncRun, SyncRunCounters,
     TransferJournalEntry, UpsertRemoteItem, audit_outcome_from_str, audit_outcome_to_str,
     compare_method_from_str, compare_method_to_str, conflict_policy_from_str,
     conflict_policy_to_str, entry_kind_from_str, entry_kind_to_str, hash_alg_from_str,
@@ -1633,6 +1633,43 @@ impl StateStore {
         Ok(updated)
     }
 
+    /// Atomically transitions a batch of incomplete compound-group `transfer_journal` rows
+    /// (`Aborted` / `Failed` / `Resumable`) and forgets any `baseline_entries` paths whose
+    /// target entries were irreversibly deleted under `VersioningPolicy::PermanentDelete`
+    /// (`PreReplaceDelete` / `ReplaceSubtree`) before the group failed (`docs/specs/state.md` §7.4).
+    ///
+    /// Executes in ONE fenced `BEGIN IMMEDIATE` transaction so a crash mid-reconciliation cannot
+    /// abort the group without forgetting those irreversibly deleted baseline rows (or vice versa).
+    /// Only baseline deletions are permitted — never upserting unverified replacement state.
+    pub fn finalize_incomplete_group_reconciliation(
+        &mut self,
+        lease: &JobLease,
+        transitions: &[IncompleteGroupJournalTransition<'_>],
+        baseline_deletes: &[RelPath],
+        now_ms: i64,
+    ) -> Result<(), StateError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        verify_lease_tx(&tx, lease)?;
+
+        for tr in transitions {
+            apply_incomplete_group_transition_tx(&tx, lease, tr, now_ms)?;
+        }
+
+        if !baseline_deletes.is_empty() {
+            let delete_mutations: Vec<BaselineMutation> = baseline_deletes
+                .iter()
+                .cloned()
+                .map(BaselineMutation::Delete)
+                .collect();
+            apply_baseline_mutations_tx(&tx, &lease.job_id, &delete_mutations)?;
+        }
+
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Finds the latest `'resumable'` upload journal row for `(job_id, rel_path)` using
     /// `idx_journal_resumable`.
     pub fn find_latest_resumable_upload(
@@ -2185,6 +2222,104 @@ fn validate_resumable_adoption(
         }
     }
     Ok(())
+}
+
+fn apply_incomplete_group_transition_tx(
+    tx: &Transaction<'_>,
+    lease: &JobLease,
+    tr: &IncompleteGroupJournalTransition<'_>,
+    now_ms: i64,
+) -> Result<(), StateError> {
+    match *tr {
+        IncompleteGroupJournalTransition::Terminal {
+            op_id,
+            status,
+            last_error,
+        } => {
+            if !matches!(status, JournalStatus::Aborted | JournalStatus::Failed) {
+                return Err(StateError::InvalidArgument(format!(
+                    "finalize_incomplete_group_reconciliation terminal transition requires Aborted or Failed, got {status:?}"
+                )));
+            }
+            let existing = load_journal_for_job_tx(tx, &lease.job_id, op_id)?;
+            if !is_valid_journal_transition(existing.status, status) {
+                return Err(StateError::InvalidJournalTransition {
+                    op_id: op_id.to_owned(),
+                    from: existing.status,
+                    to: status,
+                });
+            }
+            if existing.status == JournalStatus::InProgress
+                && existing.fencing_token != lease.fencing_token
+            {
+                return Err(StateError::LeaseLost {
+                    job_id: lease.job_id.clone(),
+                    fencing_token: lease.fencing_token,
+                });
+            }
+            tx.execute(
+                "UPDATE transfer_journal
+                 SET status = ?2,
+                     upload_session_url_enc = NULL,
+                     session_expires_ms = NULL,
+                     last_error = ?3,
+                     updated_at_ms = ?4
+                 WHERE op_id = ?1",
+                params![op_id, journal_status_to_str(status), last_error, now_ms],
+            )?;
+            Ok(())
+        }
+        IncompleteGroupJournalTransition::Resumable {
+            op_id,
+            session_expires_ms,
+            bytes_transferred,
+            last_error,
+        } => {
+            if session_expires_ms <= now_ms {
+                return Err(StateError::InvalidArgument(format!(
+                    "resumable session_expires_ms ({session_expires_ms}) must be > now_ms ({now_ms})"
+                )));
+            }
+            let existing = load_journal_for_job_tx(tx, &lease.job_id, op_id)?;
+            if !is_valid_journal_transition(existing.status, JournalStatus::Resumable) {
+                return Err(StateError::InvalidJournalTransition {
+                    op_id: op_id.to_owned(),
+                    from: existing.status,
+                    to: JournalStatus::Resumable,
+                });
+            }
+            if existing.status == JournalStatus::InProgress
+                && existing.fencing_token != lease.fencing_token
+            {
+                return Err(StateError::LeaseLost {
+                    job_id: lease.job_id.clone(),
+                    fencing_token: lease.fencing_token,
+                });
+            }
+            let Some(enc) = existing.upload_session_url_enc.as_deref() else {
+                return Err(StateError::InvalidArgument(format!(
+                    "resumable journal op `{op_id}` requires non-empty upload_session_url_enc"
+                )));
+            };
+            if enc.is_empty() {
+                return Err(StateError::InvalidArgument(format!(
+                    "resumable journal op `{op_id}` requires non-empty upload_session_url_enc"
+                )));
+            }
+            let bytes_i64 = u64_to_i64("bytes_transferred", bytes_transferred)?;
+            tx.execute(
+                "UPDATE transfer_journal
+                 SET status = 'resumable',
+                     session_expires_ms = ?2,
+                     bytes_transferred = ?3,
+                     last_error = ?4,
+                     updated_at_ms = ?5
+                 WHERE op_id = ?1",
+                params![op_id, session_expires_ms, bytes_i64, last_error, now_ms],
+            )?;
+            Ok(())
+        }
+    }
 }
 
 fn validate_new_journal_entry(entry: &NewJournalEntry) -> Result<(), StateError> {

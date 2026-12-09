@@ -12,10 +12,10 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use sumsync_engine::{BaselineMap, PlanOptions};
 use sumsync_model::{
-    Action, AuditOutcome, BaselineEntry, Conflict, ContentHash, DecisionReason, DiffPlan,
-    EndpointCapabilities, EndpointSnapshot, EntryKind, ExecutionEvent, ExpectedEntryState,
-    FileEntry, HashAlgorithm, IssueScope, IssueSeverity, JournalStatus, PathDecision, PlanIssue,
-    RelPath, SafetyViolation, Side, VerifyPolicy,
+    Action, AuditOutcome, BaselineEntry, CompareMethod, Conflict, ContentHash, DecisionReason,
+    DiffPlan, EndpointCapabilities, EndpointSnapshot, EntryKind, ExecutionEvent,
+    ExpectedEntryState, FileEntry, HashAlgorithm, IssueScope, IssueSeverity, JournalStatus,
+    PathDecision, PlanIssue, RelPath, SafetyViolation, Side, VerifyPolicy,
 };
 use sumsync_state::{
     BaselineMutation, DEFAULT_LEASE_TTL_MS, EndpointCursor, JobLease, JobRecord, NewAuditEvent,
@@ -2087,9 +2087,14 @@ impl ExecutionContext<'_> {
             }
         }
 
-        // Determine streaming hash algorithm according to VerifyPolicy and endpoint capabilities.
+        // Determine streaming hash algorithm according to VerifyPolicy, CompareMethod, and capabilities.
         let verify_policy = self.job.config.verify_policy;
-        let stream_hash_alg = select_transfer_hash_alg(verify_policy, &source_caps, &target_caps);
+        let stream_hash_alg = select_transfer_hash_alg(
+            verify_policy,
+            self.job.config.compare_method,
+            &source_caps,
+            &target_caps,
+        );
         let stream_state = StreamHashState::new(stream_hash_alg);
 
         self.verify_lease_held()?;
@@ -2572,7 +2577,8 @@ impl ExecutionContext<'_> {
 
         let verified_hash = target_verified_hash
             .or(source_hash)
-            .or_else(|| source_pre.hash.clone());
+            .or_else(|| source_pre.hash.clone())
+            .or_else(|| receipt.entry.hash.clone());
 
         let mut updated_source = source_pre.clone();
         if updated_source.hash.is_none() {
@@ -3929,7 +3935,13 @@ fn build_pending_journal_entry(
                     .entries
                     .get(path)
                     .map(ExpectedEntryState::from_entry);
-                (src_state, None, None, None, 0)
+                let tgt_state = Some(
+                    snapshot_for(*side)
+                        .entries
+                        .get(path)
+                        .map_or_else(ExpectedEntryState::absent, ExpectedEntryState::from_entry),
+                );
+                (src_state, tgt_state, None, None, 0)
             }
             Action::RecordBaselineOnly { .. }
             | Action::RefreshFileIdOnly { .. }
@@ -3960,11 +3972,18 @@ fn build_pending_journal_entry(
 
 fn select_transfer_hash_alg(
     verify: VerifyPolicy,
+    compare: CompareMethod,
     source_caps: &EndpointCapabilities,
     target_caps: &EndpointCapabilities,
 ) -> Option<HashAlgorithm> {
     match verify {
-        VerifyPolicy::SizeOnly => None,
+        VerifyPolicy::SizeOnly => {
+            if compare == CompareMethod::ContentHashAlways {
+                source_caps.common_hash_algorithm(target_caps)
+            } else {
+                None
+            }
+        }
         VerifyPolicy::StreamHash | VerifyPolicy::VerifyReadBack => source_caps
             .common_hash_algorithm(target_caps)
             .or(target_caps.preferred_hash)

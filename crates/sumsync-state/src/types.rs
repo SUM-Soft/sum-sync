@@ -345,6 +345,25 @@ pub enum BaselineMutation {
     },
 }
 
+/// Journal row transition applied atomically when finalizing an incomplete compound
+/// `action_group_id` during Startup Reconciliation (`docs/specs/state.md` §7.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IncompleteGroupJournalTransition<'a> {
+    /// Transition the row to terminal `Aborted` or `Failed` (clearing upload session URL/expiry).
+    Terminal {
+        op_id: &'a str,
+        status: JournalStatus,
+        last_error: Option<&'a str>,
+    },
+    /// Preserve an existing valid unexpired upload session (`status = 'resumable'`).
+    Resumable {
+        op_id: &'a str,
+        session_expires_ms: i64,
+        bytes_transferred: u64,
+        last_error: Option<&'a str>,
+    },
+}
+
 /// Persisted per-path audit event row from `run_audit_events`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunAuditEvent {

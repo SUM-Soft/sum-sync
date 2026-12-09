@@ -14,7 +14,9 @@ use crate::error::StateError;
 use crate::permissions::append_suffix;
 use crate::schema::{BUSY_TIMEOUT_MS, CURRENT_SCHEMA_VERSION, Migration, SCHEMA_V1_SQL};
 use crate::store::StateStore;
-use crate::types::{DEFAULT_LEASE_TTL_MS, NewJob, NewJournalEntry, RunStatus};
+use crate::types::{
+    DEFAULT_LEASE_TTL_MS, IncompleteGroupJournalTransition, NewJob, NewJournalEntry, RunStatus,
+};
 
 static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -808,4 +810,215 @@ fn windows_ensure_owner_only_dir_handles_long_paths_on_create_and_reopen() {
     // Clean up deep tree via extended-length prefix so TempDir::drop doesn't hit MAX_PATH.
     let ext_root = PathBuf::from(format!(r"\\?\{}", dir.path.display()));
     let _ = fs::remove_dir_all(&ext_root);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn finalize_incomplete_group_reconciliation_commits_atomically_and_rolls_back_on_error() {
+    use sumsync_model::BaselineEntry;
+
+    let mut store = StateStore::open_in_memory().expect("open in-memory store");
+    let now_ms = 1_700_000_000_000_i64;
+    let job = store
+        .create_job(&sample_job("job-grp-rec", "grp-rec"))
+        .unwrap();
+    let lease = store
+        .acquire_lease(&job.job_id, "owner-1", DEFAULT_LEASE_TTL_MS, now_ms)
+        .unwrap();
+
+    let p_target = RelPath::new("dir/file.txt").unwrap();
+    let p_keep = RelPath::new("keep.txt").unwrap();
+    store
+        .upsert_baseline_entry(
+            &lease,
+            &BaselineEntry {
+                path: p_target.clone(),
+                kind: EntryKind::File,
+                size: 4,
+                left_file_id: Some("L1".to_owned()),
+                right_file_id: Some("R1".to_owned()),
+                left_mtime_ms: now_ms,
+                right_mtime_ms: now_ms,
+                left_etag: None,
+                right_etag: None,
+                left_ctag: None,
+                right_ctag: None,
+                hash: None,
+                symlink_target: None,
+                synced_at_ms: now_ms,
+            },
+        )
+        .unwrap();
+    store
+        .upsert_baseline_entry(
+            &lease,
+            &BaselineEntry {
+                path: p_keep.clone(),
+                kind: EntryKind::File,
+                size: 4,
+                left_file_id: Some("L2".to_owned()),
+                right_file_id: Some("R2".to_owned()),
+                left_mtime_ms: now_ms,
+                right_mtime_ms: now_ms,
+                left_etag: None,
+                right_etag: None,
+                left_ctag: None,
+                right_ctag: None,
+                hash: None,
+                symlink_target: None,
+                synced_at_ms: now_ms,
+            },
+        )
+        .unwrap();
+
+    store
+        .start_sync_run(&lease, "run-1", RunStatus::Running, now_ms)
+        .unwrap();
+    store
+        .insert_journal_entries(
+            &lease,
+            &[
+                NewJournalEntry {
+                    run_id: "run-1".to_owned(),
+                    op_index: 0,
+                    op_id: "op-del".to_owned(),
+                    action_group_id: Some("grp-1".to_owned()),
+                    resumed_from_op_id: None,
+                    rel_path: p_target.clone(),
+                    action: Action::Delete {
+                        side: Side::Right,
+                        path: p_target.clone(),
+                        kind: EntryKind::File,
+                        expected_target: ExpectedEntryState::absent(),
+                        pre_replace: true,
+                        action_group_id: Some("grp-1".to_owned()),
+                    },
+                    status: JournalStatus::Done,
+                    source_pre_state: None,
+                    target_pre_state: None,
+                    expected_size: None,
+                    expected_hash: None,
+                    upload_session_url_enc: None,
+                    session_expires_ms: None,
+                    bytes_transferred: 0,
+                    total_bytes: 0,
+                    last_error: None,
+                    updated_at_ms: now_ms,
+                },
+                NewJournalEntry {
+                    run_id: "run-1".to_owned(),
+                    op_index: 1,
+                    op_id: "op-copy".to_owned(),
+                    action_group_id: Some("grp-1".to_owned()),
+                    resumed_from_op_id: None,
+                    rel_path: p_target.clone(),
+                    action: Action::CreateSymlink {
+                        side: Side::Right,
+                        path: p_target.clone(),
+                        target: "keep.txt".to_owned(),
+                        expected_target: ExpectedEntryState::absent(),
+                        action_group_id: Some("grp-1".to_owned()),
+                    },
+                    status: JournalStatus::ReconcileRequired,
+                    source_pre_state: None,
+                    target_pre_state: None,
+                    expected_size: None,
+                    expected_hash: None,
+                    upload_session_url_enc: Some(vec![1, 2, 3, 4]),
+                    session_expires_ms: Some(now_ms + 60_000),
+                    bytes_transferred: 10,
+                    total_bytes: 20,
+                    last_error: None,
+                    updated_at_ms: now_ms,
+                },
+            ],
+        )
+        .unwrap();
+
+    // Reject disallowed terminal status (`Done`) and roll back entire tx (baseline stays intact!).
+    let bad_err = store
+        .finalize_incomplete_group_reconciliation(
+            &lease,
+            &[IncompleteGroupJournalTransition::Terminal {
+                op_id: "op-copy",
+                status: JournalStatus::Done,
+                last_error: Some("bad"),
+            }],
+            std::slice::from_ref(&p_target),
+            now_ms + 100,
+        )
+        .unwrap_err();
+    assert!(matches!(bad_err, StateError::InvalidArgument(_)));
+    assert!(
+        store
+            .get_baseline_entry(&job.job_id, &p_target)
+            .unwrap()
+            .is_some(),
+        "failed tx must not delete baseline entry"
+    );
+
+    // Reject expired resumable transition and leave both journal row and baseline intact.
+    let exp_err = store
+        .finalize_incomplete_group_reconciliation(
+            &lease,
+            &[IncompleteGroupJournalTransition::Resumable {
+                op_id: "op-copy",
+                session_expires_ms: now_ms + 50,
+                bytes_transferred: 10,
+                last_error: Some("expired"),
+            }],
+            std::slice::from_ref(&p_target),
+            now_ms + 100,
+        )
+        .unwrap_err();
+    assert!(matches!(exp_err, StateError::InvalidArgument(_)));
+    assert!(
+        store
+            .get_baseline_entry(&job.job_id, &p_target)
+            .unwrap()
+            .is_some()
+    );
+
+    // Valid atomic finalization: aborts `op-copy` (clearing upload_session_url_enc) AND forgets
+    // ONLY `p_target` while keeping `p_keep` intact.
+    store
+        .finalize_incomplete_group_reconciliation(
+            &lease,
+            &[IncompleteGroupJournalTransition::Terminal {
+                op_id: "op-copy",
+                status: JournalStatus::Aborted,
+                last_error: Some("aborted incomplete pre-replace group"),
+            }],
+            std::slice::from_ref(&p_target),
+            now_ms + 200,
+        )
+        .unwrap();
+
+    let op_copy = store.get_journal_entry("op-copy").unwrap().unwrap();
+    assert_eq!(op_copy.status, JournalStatus::Aborted);
+    assert!(op_copy.upload_session_url_enc.is_none());
+    assert!(op_copy.session_expires_ms.is_none());
+    assert!(
+        store
+            .get_baseline_entry(&job.job_id, &p_target)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .get_baseline_entry(&job.job_id, &p_keep)
+            .unwrap()
+            .is_some()
+    );
+
+    // Stale lease MUST be rejected with LeaseLost.
+    let stale_lease = lease.clone();
+    store.release_lease(&lease).unwrap();
+    let _new_lease = store
+        .acquire_lease(&job.job_id, "owner-2", DEFAULT_LEASE_TTL_MS, now_ms + 300)
+        .unwrap();
+    let lease_err = store
+        .finalize_incomplete_group_reconciliation(&stale_lease, &[], &[], now_ms + 400)
+        .unwrap_err();
+    assert!(matches!(lease_err, StateError::LeaseLost { .. }));
 }
