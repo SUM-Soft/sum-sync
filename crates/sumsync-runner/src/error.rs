@@ -7,6 +7,9 @@ use sumsync_state::StateError;
 use sumsync_storage::StorageError;
 use thiserror::Error;
 
+use crate::crypto::CryptoError;
+use crate::vault::VaultError;
+
 /// Errors returned by [`crate`] planning, locking, and execution workflows.
 #[derive(Debug, Error)]
 pub enum RunnerError {
@@ -48,6 +51,14 @@ pub enum RunnerError {
     /// Execution was cooperatively cancelled via [`tokio_util::sync::CancellationToken`].
     #[error("sync cancelled")]
     Cancelled,
+
+    /// AEAD upload-session envelope or keyring cryptographic error.
+    #[error("upload session crypto error: {0}")]
+    Crypto(#[from] CryptoError),
+
+    /// Headless unlock or encrypted local vault error.
+    #[error("secret vault error: {0}")]
+    Vault(#[from] VaultError),
 
     /// Underlying persistent state store error.
     #[error("state store error: {0}")]
