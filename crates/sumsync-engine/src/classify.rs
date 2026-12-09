@@ -118,36 +118,10 @@ fn classify_two_way_no_baseline(
     match (left_entry, right_entry) {
         (None, None) => {}
         (Some(left), None) => {
-            if state.is_standalone_selected_root(path)
-                || state.effective_conflict_policy(path) != ConflictPolicy::PreferNewerMtime
-            {
-                if let Some(detected) = state.detected_conflict(path).cloned() {
-                    if matches!(detected.kind, ConflictKind::DeleteModifySubtree { .. }) {
-                        resolve_conflict(state, &mut rec, detected);
-                        state.insert_record(rec);
-                        return;
-                    }
-                }
-            }
-            let op_id = emit_propagate_create(state, Side::Left, Side::Right, path, left, None);
-            rec.reason = DecisionReason::CreatedOnSource;
-            rec.add_op_id_local(op_id);
+            classify_no_baseline_single_side(state, &mut rec, path, Side::Left, left);
         }
         (None, Some(right)) => {
-            if state.is_standalone_selected_root(path)
-                || state.effective_conflict_policy(path) != ConflictPolicy::PreferNewerMtime
-            {
-                if let Some(detected) = state.detected_conflict(path).cloned() {
-                    if matches!(detected.kind, ConflictKind::DeleteModifySubtree { .. }) {
-                        resolve_conflict(state, &mut rec, detected);
-                        state.insert_record(rec);
-                        return;
-                    }
-                }
-            }
-            let op_id = emit_propagate_create(state, Side::Right, Side::Left, path, right, None);
-            rec.reason = DecisionReason::CreatedOnSource;
-            rec.add_op_id_local(op_id);
+            classify_no_baseline_single_side(state, &mut rec, path, Side::Right, right);
         }
         (Some(left), Some(right)) => {
             if left.kind == right.kind {
@@ -197,6 +171,36 @@ fn classify_two_way_no_baseline(
     }
 
     state.insert_record(rec);
+}
+
+fn classify_no_baseline_single_side(
+    state: &mut PlannerState<'_>,
+    rec: &mut PathRecord,
+    path: &RelPath,
+    present_side: Side,
+    entry: &FileEntry,
+) {
+    let absent_side = present_side.other();
+    if state.is_standalone_selected_root(path)
+        || state.effective_conflict_policy(path) != ConflictPolicy::PreferNewerMtime
+    {
+        if let Some(detected) = state.detected_conflict(path).cloned() {
+            if matches!(detected.kind, ConflictKind::DeleteModifySubtree { .. }) {
+                resolve_conflict(state, rec, detected);
+                return;
+            }
+        }
+    }
+    if entry.kind == EntryKind::Directory
+        && state.detected_conflict(path).is_none()
+        && state.selected_ancestor_delete_modify_subtree_state(path) == Some((absent_side, false))
+    {
+        rec.reason = DecisionReason::PreservedNonEmptyAncestor;
+        return;
+    }
+    let op_id = emit_propagate_create(state, present_side, absent_side, path, entry, None);
+    rec.reason = DecisionReason::CreatedOnSource;
+    rec.add_op_id_local(op_id);
 }
 
 /// Table 6.3b — `TwoWay` Mode when `Baseline == Present`.

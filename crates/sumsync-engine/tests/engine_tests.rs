@@ -6972,4 +6972,76 @@ fn regression_r1_conflict_resolution_modify_delete_dir_and_nested_dms_fallback()
         .map(|c| c.path.as_str())
         .collect();
     assert_eq!(left_child_remaining, vec!["mproj"]);
+
+    // 4. Unbaselined nested directory (`proj/newsub`) under a `TwoWay` `DeleteModifySubtree` root:
+    //    Resolving `proj` with `PreferNewerMtime`, fallback `KeepBothRename` (`!supports_dir_move`),
+    //    or hard-blocker-vetoed `KeepBothRename` MUST NOT synthesize a phantom conflict on `proj/newsub`!
+    let unb_base = base_map(vec![base_dir("proj", 1000, Some("Lp"), Some("Rp"))]);
+    let unb_left = snap(vec![file_entry("proj", 5, 2000, Some("Lf"), Some(b3(91)))]);
+    let unb_right = snap(vec![
+        dir_entry("proj", 1000, Some("Rp")),
+        dir_entry("proj/newsub", 2000, Some("Rns")),
+        file_entry("proj/newsub/f.txt", 12, 2000, Some("Rf"), Some(b3(92))),
+    ]);
+
+    for (policy, right_caps) in [
+        (ConflictPolicy::PreferNewerMtime, &linux),
+        (ConflictPolicy::KeepBothRename, &no_dir_move),
+    ] {
+        let res = run_resolve(
+            &unb_left,
+            &unb_right,
+            &unb_base,
+            &linux,
+            right_caps,
+            &JobConfig::default(),
+            Some(&["proj"]),
+            policy,
+            false,
+        );
+        assert_empty(&res.actions);
+        let paths: Vec<&str> = res.conflicts.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(paths, vec!["proj", "proj/newsub/f.txt"]);
+        assert_eq!(
+            decision_for(&res, "proj/newsub").reason,
+            DecisionReason::PreservedNonEmptyAncestor
+        );
+        assert!(decision_for(&res, "proj/newsub").conflict.is_none());
+    }
+
+    // Hard-blocker-vetoed `KeepBothRename` (`PermissionDenied` sibling inside `proj`):
+    // `veto_conflict_dir_rename` MUST also revert unbaselined `proj/newsub` cleanly!
+    let mut unb_right_blocked = unb_right.clone();
+    unb_right_blocked.issues.push(ScanIssue::PermissionDenied {
+        path: rp("proj/unreadable.txt"),
+        is_directory: false,
+        message: "permission denied".to_owned(),
+    });
+    let res_vetoed_kb = run_resolve(
+        &unb_left,
+        &unb_right_blocked,
+        &unb_base,
+        &linux,
+        &linux,
+        &JobConfig::default(),
+        Some(&["proj"]),
+        ConflictPolicy::KeepBothRename,
+        false,
+    );
+    assert_empty(&res_vetoed_kb.actions);
+    let vetoed_paths: Vec<&str> = res_vetoed_kb
+        .conflicts
+        .iter()
+        .map(|c| c.path.as_str())
+        .collect();
+    assert_eq!(vetoed_paths, vec!["proj", "proj/newsub/f.txt"]);
+    assert_eq!(
+        decision_for(&res_vetoed_kb, "proj/newsub").reason,
+        DecisionReason::PreservedNonEmptyAncestor
+    );
+    assert!(
+        decision_for(&res_vetoed_kb, "proj/newsub")
+            .conflict
+            .is_none()
+    );
 }

@@ -126,8 +126,8 @@ fn veto_conflict_dir_rename(state: &mut PlannerState<'_>, item: PendingConflictD
     rec.reason = DecisionReason::ConflictDetected(item.original_conflict.kind.clone());
     rec.conflict = Some(item.original_conflict);
 
-    // For a vetoed `DeleteModifySubtree` dir rename, revert any baselined directory descendant
-    // that was not originally in conflict back to `PreservedNonEmptyAncestor` so Step 2
+    // For a vetoed `DeleteModifySubtree` dir rename, revert any non-conflicting directory
+    // descendant (both baselined and unbaselined) back to `PreservedNonEmptyAncestor` so Step 2
     // `enforce_parent_consistency` cannot synthesize a phantom conflict on it.
     if is_dms {
         let dir_descs: Vec<RelPath> = descendants_in_map(&state.records, &item.path)
@@ -135,7 +135,6 @@ fn veto_conflict_dir_rename(state: &mut PlannerState<'_>, item: PendingConflictD
             .filter(|(p, r)| {
                 !r.excluded_by_system
                     && state.detected_conflict(p).is_none()
-                    && state.baseline_entry(p).is_some()
                     && state
                         .entry_on(item.loser_side, p)
                         .is_some_and(|e| e.kind == EntryKind::Directory)

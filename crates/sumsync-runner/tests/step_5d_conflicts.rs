@@ -1354,6 +1354,49 @@ async fn regression_r2_mirror_delete_modify_subtree_preserves_right_under_non_le
     );
 }
 
+#[tokio::test]
+async fn regression_r3_unbaselined_nested_dir_under_dms_no_phantom_conflict() {
+    let ws = TempWorkspace::new("r3-unbaselined-dms");
+    let store = ws.open_store();
+    let job = ws.create_local_job(&store, "r3-dms-job", JobConfig::default());
+
+    // Baseline has Dir `proj` (plus an anchor so Left isn't empty).
+    fs::create_dir_all(ws.left.join("proj")).unwrap();
+    write_file(&ws.left, "anchor.txt", b"anchor");
+    sync_job(Arc::clone(&store), "r3-dms-job", SyncOptions::default())
+        .await
+        .unwrap();
+
+    // Left replaces `proj` with a File; Right creates unbaselined `proj/newsub/f.txt`.
+    fs::remove_dir_all(ws.left.join("proj")).unwrap();
+    write_file(&ws.left, "proj", b"file-now");
+    write_file(&ws.right, "proj/newsub/f.txt", b"unbaselined-child");
+
+    let out = resolve_job_conflicts(
+        Arc::clone(&store),
+        "r3-dms-job",
+        ResolveConflictsOptions::new(ConflictSelection::Path(rp("proj")), ConflictChoice::Newer),
+    )
+    .await
+    .unwrap();
+    assert_eq!(out.run.status, RunStatus::Completed);
+    assert_eq!(out.actions_executed, 0);
+    let rem_paths: Vec<&str> = out
+        .remaining_conflicts
+        .iter()
+        .map(|c| c.path.as_str())
+        .collect();
+    assert_eq!(rem_paths, vec!["proj", "proj/newsub/f.txt"]);
+
+    let listed = {
+        let guard = store.lock().unwrap();
+        list_job_conflicts(&guard, &job.job_id, None).unwrap()
+    };
+    let listed_paths: Vec<&str> = listed.conflicts.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(listed_paths, vec!["proj", "proj/newsub/f.txt"]);
+    assert!(!listed_paths.contains(&"proj/newsub"));
+}
+
 // ---------------------------------------------------------------------------
 // Deterministic `proptest` verifying Invariants I1 & I2 across targeted/bulk resolution
 // ---------------------------------------------------------------------------
