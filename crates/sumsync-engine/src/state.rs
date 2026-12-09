@@ -308,9 +308,16 @@ impl<'a> PlannerState<'a> {
             .and_then(|res| res.detected_conflicts.get(path))
     }
 
-    /// Returns `Some(deleted_side)` if `path` has an ancestor in `selected_roots` that was
-    /// detected as `ConflictKind::DeleteModifySubtree { deleted_side }`.
-    pub(crate) fn selected_ancestor_delete_modify_subtree(&self, path: &RelPath) -> Option<Side> {
+    /// Returns `Some((deleted_side, ancestor_resolved))` if `path` has an ancestor in
+    /// `selected_roots` that was detected as `ConflictKind::DeleteModifySubtree { deleted_side }`.
+    ///
+    /// `ancestor_resolved` is `true` only when that already-classified ancestor did NOT fall back
+    /// to `MarkForReview` (`conflict.is_none()`) AND `effective_conflict_policy(path)` is not
+    /// `PreferNewerMtime`.
+    pub(crate) fn selected_ancestor_delete_modify_subtree_state(
+        &self,
+        path: &RelPath,
+    ) -> Option<(Side, bool)> {
         let res = self.conflict_resolution?;
         for anc in path.ancestors() {
             if res.selected_roots.contains(&anc) {
@@ -319,7 +326,14 @@ impl<'a> PlannerState<'a> {
                     ..
                 }) = res.detected_conflicts.get(&anc)
                 {
-                    return Some(*deleted_side);
+                    let anc_resolved = self.effective_conflict_policy(path)
+                        != ConflictPolicy::PreferNewerMtime
+                        && self.records.get(&anc).is_some_and(|r| {
+                            r.conflict.is_none()
+                                && r.issue_indices.is_empty()
+                                && !r.op_ids.is_empty()
+                        });
+                    return Some((*deleted_side, anc_resolved));
                 }
             }
         }

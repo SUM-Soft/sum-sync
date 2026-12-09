@@ -1169,6 +1169,97 @@ async fn case_collision_against_unselected_sibling_conflict_blocks_safely_i6() {
     assert_eq!(events.len(), 2);
 }
 
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn regression_r1_modify_delete_dir_deletion_and_nested_dms_no_phantom_conflict() {
+    let ws = TempWorkspace::new("r1-regressions");
+    let store = ws.open_store();
+    let job = ws.create_local_job(&store, "r1-job", JobConfig::default());
+
+    // 1. Baseline file `item` deleted on Left, replaced by non-empty Dir `item/sub/child.txt` on Right.
+    //    Also keep an anchor file so Left is not empty (no PossibleUnmountedRoot).
+    write_file(&ws.left, "anchor.txt", b"anchor");
+    write_file(&ws.left, "item", b"orig-file");
+    sync_job(Arc::clone(&store), "r1-job", SyncOptions::default())
+        .await
+        .unwrap();
+
+    fs::remove_file(ws.left.join("item")).unwrap();
+    fs::remove_file(ws.right.join("item")).unwrap();
+    write_file(&ws.right, "item/sub/child.txt", b"new-child-on-right");
+
+    // First delete ONLY `item/sub` with `--choose left` -> deletes `item/sub/child.txt` and
+    // `item/sub` on Right while keeping parent `item` in conflict and never copying to Left!
+    let res_sub = resolve_job_conflicts(
+        Arc::clone(&store),
+        "r1-job",
+        ResolveConflictsOptions::new(
+            ConflictSelection::Path(rp("item/sub")),
+            ConflictChoice::Left,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_sub.run.status, RunStatus::Completed);
+    assert!(!ws.left.join("item").exists());
+    assert!(!ws.right.join("item/sub").exists());
+    assert!(ws.right.join("item").is_dir());
+    assert_eq!(res_sub.remaining_conflicts.len(), 1);
+    assert_eq!(res_sub.remaining_conflicts[0].path, rp("item"));
+
+    // Re-add `item/sub/child.txt` on Right and resolve `item --choose left` -> deletes entire `item/`!
+    write_file(&ws.right, "item/sub/child.txt", b"second-child");
+    let res_root = resolve_job_conflicts(
+        Arc::clone(&store),
+        "r1-job",
+        ResolveConflictsOptions::new(ConflictSelection::Path(rp("item")), ConflictChoice::Left),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_root.run.status, RunStatus::Completed);
+    assert!(!ws.left.join("item").exists());
+    assert!(!ws.right.join("item").exists());
+    assert_empty(&res_root.remaining_conflicts);
+
+    // 2. Baselined nested directory under `DeleteModifySubtree` (`proj/sub/a.txt`) under `--choose newer`:
+    //    MUST NOT emit a phantom conflict on `proj/sub` in `remaining_conflicts` or `list_job_conflicts`!
+    write_file(&ws.left, "proj/sub/a.txt", b"v1");
+    write_file(&ws.left, "proj/sub/same.txt", b"same");
+    sync_job(Arc::clone(&store), "r1-job", SyncOptions::default())
+        .await
+        .unwrap();
+
+    fs::remove_dir_all(ws.left.join("proj")).unwrap();
+    write_file(&ws.left, "proj", b"file-now");
+    write_file(&ws.right, "proj/sub/a.txt", b"v2-modified");
+
+    let res_newer = resolve_job_conflicts(
+        Arc::clone(&store),
+        "r1-job",
+        ResolveConflictsOptions::new(ConflictSelection::Path(rp("proj")), ConflictChoice::Newer),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_newer.run.status, RunStatus::Completed);
+    assert_eq!(res_newer.actions_executed, 0);
+    let remaining_paths: Vec<&str> = res_newer
+        .remaining_conflicts
+        .iter()
+        .map(|c| c.path.as_str())
+        .collect();
+    assert_eq!(
+        remaining_paths,
+        vec!["proj", "proj/sub/a.txt", "proj/sub/same.txt"]
+    );
+    let listed = {
+        let guard = store.lock().unwrap();
+        list_job_conflicts(&guard, &job.job_id, None).unwrap()
+    };
+    let listed_paths: Vec<&str> = listed.conflicts.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(listed_paths, remaining_paths);
+    assert!(!listed_paths.contains(&"proj/sub"));
+}
+
 // ---------------------------------------------------------------------------
 // Deterministic `proptest` verifying Invariants I1 & I2 across targeted/bulk resolution
 // ---------------------------------------------------------------------------

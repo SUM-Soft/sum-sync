@@ -117,10 +117,43 @@ fn has_hard_blocker_descendant(state: &PlannerState<'_>, root: &RelPath) -> bool
 }
 
 fn veto_conflict_dir_rename(state: &mut PlannerState<'_>, item: PendingConflictDirRename) {
+    let is_dms = matches!(
+        item.original_conflict.kind,
+        ConflictKind::DeleteModifySubtree { .. }
+    );
     state.cancel_action_group(&item.action_group_id);
     let rec = state.record_mut(&item.path);
     rec.reason = DecisionReason::ConflictDetected(item.original_conflict.kind.clone());
     rec.conflict = Some(item.original_conflict);
+
+    // For a vetoed `DeleteModifySubtree` dir rename, revert any baselined directory descendant
+    // that was not originally in conflict back to `PreservedNonEmptyAncestor` so Step 2
+    // `enforce_parent_consistency` cannot synthesize a phantom conflict on it.
+    if is_dms {
+        let dir_descs: Vec<RelPath> = descendants_in_map(&state.records, &item.path)
+            .into_iter()
+            .filter(|(p, r)| {
+                !r.excluded_by_system
+                    && state.detected_conflict(p).is_none()
+                    && state.baseline_entry(p).is_some()
+                    && state
+                        .entry_on(item.loser_side, p)
+                        .is_some_and(|e| e.kind == EntryKind::Directory)
+            })
+            .map(|(p, _)| p.clone())
+            .collect();
+        for d in dir_descs {
+            cancel_ops_for_path(state, &d);
+            let rec = state.record_mut(&d);
+            if rec.conflict.is_none()
+                && !rec.blocked_by_scan
+                && !rec.excluded_by_user_or_policy
+                && rec.issue_indices.is_empty()
+            {
+                rec.reason = DecisionReason::PreservedNonEmptyAncestor;
+            }
+        }
+    }
 }
 
 /// Finalizes all `Directory -> File/Symlink` (`ReplaceSubtree`) candidates shallowest-first.

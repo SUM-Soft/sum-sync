@@ -118,7 +118,9 @@ fn classify_two_way_no_baseline(
     match (left_entry, right_entry) {
         (None, None) => {}
         (Some(left), None) => {
-            if state.is_standalone_selected_root(path) {
+            if state.is_standalone_selected_root(path)
+                || state.effective_conflict_policy(path) != ConflictPolicy::PreferNewerMtime
+            {
                 if let Some(detected) = state.detected_conflict(path).cloned() {
                     if matches!(detected.kind, ConflictKind::DeleteModifySubtree { .. }) {
                         resolve_conflict(state, &mut rec, detected);
@@ -132,7 +134,9 @@ fn classify_two_way_no_baseline(
             rec.add_op_id_local(op_id);
         }
         (None, Some(right)) => {
-            if state.is_standalone_selected_root(path) {
+            if state.is_standalone_selected_root(path)
+                || state.effective_conflict_policy(path) != ConflictPolicy::PreferNewerMtime
+            {
                 if let Some(detected) = state.detected_conflict(path).cloned() {
                     if matches!(detected.kind, ConflictKind::DeleteModifySubtree { .. }) {
                         resolve_conflict(state, &mut rec, detected);
@@ -342,16 +346,25 @@ fn classify_two_way_with_baseline(
                     .cloned()
                 {
                     resolve_conflict(state, &mut rec, detected);
-                } else if state.selected_ancestor_delete_modify_subtree(path) == Some(Side::Left) {
-                    let conflict = Conflict {
-                        path: path.clone(),
-                        kind: ConflictKind::DeleteModifySubtree {
-                            deleted_side: Side::Left,
-                        },
-                        left: None,
-                        right: Some(right.clone()),
-                    };
-                    resolve_conflict(state, &mut rec, conflict);
+                } else if let Some((Side::Left, anc_resolved)) =
+                    state.selected_ancestor_delete_modify_subtree_state(path)
+                {
+                    if anc_resolved {
+                        let conflict = Conflict {
+                            path: path.clone(),
+                            kind: ConflictKind::DeleteModifySubtree {
+                                deleted_side: Side::Left,
+                            },
+                            left: None,
+                            right: Some(right.clone()),
+                        };
+                        resolve_conflict(state, &mut rec, conflict);
+                    } else {
+                        // Ancestor fell back to MarkForReview (e.g., `--choose newer` or
+                        // `!supports_dir_move` under `keep-both`): preserve baselined nested
+                        // directory without emitting a phantom conflict.
+                        rec.reason = DecisionReason::PreservedNonEmptyAncestor;
+                    }
                 } else {
                     let op_id = state.insert_op(Action::Delete {
                         side: Side::Right,
@@ -374,16 +387,24 @@ fn classify_two_way_with_baseline(
                     .cloned()
                 {
                     resolve_conflict(state, &mut rec, detected);
-                } else if state.selected_ancestor_delete_modify_subtree(path) == Some(Side::Right) {
-                    let conflict = Conflict {
-                        path: path.clone(),
-                        kind: ConflictKind::DeleteModifySubtree {
-                            deleted_side: Side::Right,
-                        },
-                        left: Some(left.clone()),
-                        right: None,
-                    };
-                    resolve_conflict(state, &mut rec, conflict);
+                } else if let Some((Side::Right, anc_resolved)) =
+                    state.selected_ancestor_delete_modify_subtree_state(path)
+                {
+                    if anc_resolved {
+                        let conflict = Conflict {
+                            path: path.clone(),
+                            kind: ConflictKind::DeleteModifySubtree {
+                                deleted_side: Side::Right,
+                            },
+                            left: Some(left.clone()),
+                            right: None,
+                        };
+                        resolve_conflict(state, &mut rec, conflict);
+                    } else {
+                        // Ancestor fell back to MarkForReview: preserve baselined nested
+                        // directory without emitting a phantom conflict.
+                        rec.reason = DecisionReason::PreservedNonEmptyAncestor;
+                    }
                 } else {
                     let op_id = state.insert_op(Action::Delete {
                         side: Side::Left,
