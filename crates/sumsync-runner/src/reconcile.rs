@@ -3452,6 +3452,16 @@ async fn list_live_descendants(
             .into_iter()
             .filter(|(p, _)| p.is_descendant_of(root_dir))
             .collect()),
+        ScanResult::Delta(batch) if batch.is_full_reset => {
+            let root = endpoint.probe_root().await?;
+            let snapshot =
+                crate::planner::snapshot_from_scan(endpoint.id(), &root, ScanResult::Delta(batch))?;
+            Ok(snapshot
+                .entries
+                .into_iter()
+                .filter(|(p, _)| p.is_descendant_of(root_dir))
+                .collect())
+        }
         ScanResult::Delta(_) => Ok(Vec::new()),
     }
 }
