@@ -212,6 +212,12 @@ struct InnerState {
     root: DirNode,
     /// Sparse `RelPath (NFC) -> raw basename` exception map storing ONLY entries where `raw != NFC`.
     raw_name_exceptions: HashMap<RelPath, String>,
+    /// Monotonic flag: `true` once a raw (possibly unnormalized / NFD) basename has been
+    /// inserted anywhere in the tree. While `false`, every raw child key is canonical NFC, so
+    /// byte-exact lookups are complete and correct for NFC-equivalent resolution (distinct NFC
+    /// strings never normalize equal). This keeps per-operation sibling resolution O(1) instead
+    /// of O(children) for large trees (`docs/SPEC.md` §13 scale budget).
+    has_non_nfc_raw_names: bool,
     /// In-memory resumable upload buffers keyed by upload session URL (supporting cross-run
     /// `resumed_from_op_id` adoption with a fresh `op_id`).
     resumable_sessions: ResumableSessionStore,
@@ -236,6 +242,7 @@ impl InnerState {
                 children: BTreeMap::new(),
             },
             raw_name_exceptions: HashMap::new(),
+            has_non_nfc_raw_names: false,
             resumable_sessions: ResumableSessionStore::default(),
             next_id: 1,
             next_rev: 1,
@@ -641,6 +648,7 @@ impl MemoryEndpoint {
         }
 
         let mut guard = self.lock_state()?;
+        guard.has_non_nfc_raw_names = true;
         let now = self.quantize_mtime(guard.now_ms());
         let parent_dir = ensure_parent_dir_for_rel(
             &mut guard,
@@ -747,7 +755,7 @@ impl MemoryEndpoint {
         )?;
         let (existing_raw, existing_kind, existing_fid, parent_id) = {
             let dir = get_dir_by_raw_path(&guard.root, &parent_raw)?;
-            let matches = find_nfc_matches(dir, path.file_name());
+            let matches = find_nfc_matches(dir, path.file_name(), !guard.has_non_nfc_raw_names);
             if matches.len() > 1 {
                 return Err(StorageError::Permanent(format!(
                     "NFC normalization collision at '{path}': {matches:?}"
@@ -844,7 +852,7 @@ impl MemoryEndpoint {
         };
         let (target_raw, existing_fid, existing_mode, parent_id) = {
             let dir = get_dir_by_raw_path(&guard.root, &parent_raw)?;
-            let matches = find_nfc_matches(dir, path.file_name());
+            let matches = find_nfc_matches(dir, path.file_name(), !guard.has_non_nfc_raw_names);
             if matches.len() > 1 {
                 return Err(StorageError::Permanent(format!(
                     "NFC normalization collision at '{path}': {matches:?}"
@@ -917,6 +925,7 @@ impl MemoryEndpoint {
         }
 
         let mut guard = self.lock_state()?;
+        guard.has_non_nfc_raw_names = true;
         let stored_mtime = self.quantize_mtime(mtime_ms);
         let (parent_segs, leaf) = (
             &raw_segments[..raw_segments.len() - 1],
@@ -1003,6 +1012,7 @@ impl MemoryEndpoint {
         }
 
         let mut guard = self.lock_state()?;
+        guard.has_non_nfc_raw_names = true;
         let stored_mtime = self.quantize_mtime(mtime_ms);
         ensure_raw_dir_chain(
             &mut guard,
@@ -1029,6 +1039,7 @@ impl MemoryEndpoint {
         }
 
         let mut guard = self.lock_state()?;
+        guard.has_non_nfc_raw_names = true;
         let stored_mtime = self.quantize_mtime(mtime_ms);
         let (parent_segs, leaf) = (
             &raw_segments[..raw_segments.len() - 1],
@@ -1103,6 +1114,7 @@ impl MemoryEndpoint {
             validate_raw_segment(seg)?;
         }
         let mut guard = self.lock_state()?;
+        guard.has_non_nfc_raw_names = true;
         let from_parent: Vec<String> = from_raw[..from_raw.len() - 1]
             .iter()
             .map(|s| (*s).to_owned())
@@ -1137,6 +1149,7 @@ impl MemoryEndpoint {
             return Err(StorageError::Permanent("empty raw path".to_owned()));
         }
         let mut guard = self.lock_state()?;
+        guard.has_non_nfc_raw_names = true;
         let stored_mtime = self.quantize_mtime(mtime_ms);
         let parent_owned: Vec<String> = raw_segments[..raw_segments.len() - 1]
             .iter()
@@ -1300,7 +1313,7 @@ impl MemoryEndpoint {
         };
         let (existing_raw, existing_kind, existing_fid, parent_id) = {
             let dir = get_dir_by_raw_path(&guard.root, &parent_raw)?;
-            let matches = find_nfc_matches(dir, path.file_name());
+            let matches = find_nfc_matches(dir, path.file_name(), !guard.has_non_nfc_raw_names);
             let existing_raw = if matches.len() == 1 {
                 Some(matches[0].clone())
             } else {
@@ -1786,7 +1799,7 @@ impl StorageEndpoint for MemoryEndpoint {
 
             let (existing_raw, existing_entry, case_collision) = {
                 let dir = get_dir_by_raw_path(&guard.root, &parent_raw)?;
-                let matches = find_nfc_matches(dir, path.file_name());
+                let matches = find_nfc_matches(dir, path.file_name(), !guard.has_non_nfc_raw_names);
                 if matches.len() > 1 {
                     return Err(StorageError::Permanent(format!(
                         "NFC normalization collision at '{path}': {matches:?}"
@@ -2179,7 +2192,7 @@ impl StorageEndpoint for MemoryEndpoint {
 
             let (existing_raw, existing_entry, existing_raw_fid, case_collision) = {
                 let dir = get_dir_by_raw_path(&guard.root, &final_parent_raw)?;
-                let matches = find_nfc_matches(dir, path.file_name());
+                let matches = find_nfc_matches(dir, path.file_name(), !guard.has_non_nfc_raw_names);
                 if matches.len() > 1 {
                     cleanup_staged(&mut guard, Some(&final_parent_raw));
                     return Err(StorageError::Permanent(format!(
@@ -2364,7 +2377,7 @@ impl StorageEndpoint for MemoryEndpoint {
 
             let (matches, case_collision, parent_id) = {
                 let dir = get_dir_by_raw_path(&guard.root, &raw_prefix)?;
-                let matches = find_nfc_matches(dir, seg);
+                let matches = find_nfc_matches(dir, seg, !guard.has_non_nfc_raw_names);
                 let case_collision =
                     self.has_case_colliding_sibling(dir, seg, matches.first().map(String::as_str));
                 (matches, case_collision, dir.file_id.clone())
@@ -2486,7 +2499,7 @@ impl StorageEndpoint for MemoryEndpoint {
 
         let (existing_raw, existing_entry, case_collision, parent_id) = {
             let dir = get_dir_by_raw_path(&guard.root, &parent_raw)?;
-            let matches = find_nfc_matches(dir, path.file_name());
+            let matches = find_nfc_matches(dir, path.file_name(), !guard.has_non_nfc_raw_names);
             if matches.len() > 1 {
                 return Err(StorageError::Permanent(format!(
                     "NFC normalization collision at '{path}': {matches:?}"
@@ -2674,7 +2687,7 @@ impl StorageEndpoint for MemoryEndpoint {
 
         let (dst_existing_raw, dst_existing_entry, dst_case_collision, dst_parent_id) = {
             let dir = get_dir_by_raw_path(&guard.root, &dst_parent_raw)?;
-            let matches = find_nfc_matches(dir, to.file_name());
+            let matches = find_nfc_matches(dir, to.file_name(), !guard.has_non_nfc_raw_names);
             if matches.len() > 1 {
                 return Err(StorageError::Permanent(format!(
                     "NFC normalization collision at destination '{to}': {matches:?}"
@@ -3177,7 +3190,19 @@ fn validate_raw_segment(seg: &str) -> Result<(), StorageError> {
     Ok(())
 }
 
-fn find_nfc_matches(dir: &DirNode, nfc_seg: &str) -> Vec<String> {
+/// Resolves every raw child key whose NFC form equals `nfc_seg`.
+///
+/// When `exact_only` is `true` the endpoint has never seen a non-canonical-NFC raw basename
+/// (see [`InnerState::has_non_nfc_raw_names`]), so a byte-exact lookup is complete and correct:
+/// every raw key is already its own NFC form, and distinct NFC strings never normalize equal.
+/// Otherwise falls back to the full-scan NFC-equivalence check.
+fn find_nfc_matches(dir: &DirNode, nfc_seg: &str, exact_only: bool) -> Vec<String> {
+    if exact_only {
+        if dir.children.contains_key(nfc_seg) {
+            return vec![nfc_seg.to_owned()];
+        }
+        return Vec::new();
+    }
     dir.children
         .keys()
         .filter(|raw_key| nfc_normalize(raw_key) == nfc_seg)
@@ -3300,7 +3325,7 @@ fn resolve_existing_path_locked(
         let cached_raw = guard.raw_name_exceptions.get(&step_rel).cloned();
         let (matches, is_dir_if_single) = {
             let dir = get_dir_by_raw_path(&guard.root, &raw_chain)?;
-            let matches = find_nfc_matches(dir, seg);
+            let matches = find_nfc_matches(dir, seg, !guard.has_non_nfc_raw_names);
             let is_dir = if matches.len() == 1 {
                 matches!(dir.children.get(&matches[0]), Some(Node::Directory(_)))
             } else {
@@ -3390,7 +3415,10 @@ fn ensure_parent_dir_for_rel(
 
         let (matches, parent_id) = {
             let dir = get_dir_by_raw_path(&guard.root, &raw_chain)?;
-            (find_nfc_matches(dir, seg), dir.file_id.clone())
+            (
+                find_nfc_matches(dir, seg, !guard.has_non_nfc_raw_names),
+                dir.file_id.clone(),
+            )
         };
         if matches.len() > 1 {
             return Err(StorageError::Permanent(format!(
