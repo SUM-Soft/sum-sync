@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.2.0] - 2026-12-10
 
-> **Pre-release Notice:** `v0.2.0` is the full hardening & crash-recovery pre-release of SumSync (all `v0.*` tags publish as GitHub pre-releases). OneDrive Personal (`sumsync-onedrive`, [#7](https://github.com/SUM-Soft/sumsync/issues/7)) ships in `v0.3`. Always preview changes with `sumsync plan` before running `sumsync sync` on important data.
+> **First Release:** `v0.2.0` is the first full (non-pre-release) release of SumSync, delivering the hardened Local ↔ Local CLI with complete crash recovery. Only SemVer pre-release tags (e.g. `v0.3.0-rc.1`) publish as GitHub pre-releases from now on. OneDrive Personal (`sumsync-onedrive`, [#7](https://github.com/SUM-Soft/sumsync/issues/7)) ships in `v0.3`. Always preview changes with `sumsync plan` before running `sumsync sync` on important data.
 
 **`v0.2` — Hardening & Crash Recovery** (tracked under [#10](https://github.com/SUM-Soft/sumsync/issues/10) and [#11](https://github.com/SUM-Soft/sumsync/issues/11)): full startup crash-recovery reconciliation, `fencing_token` split-brain hardening, collision-free versioning with inspection/restore CLI, AEAD-encrypted resumable upload sessions, Windows DACL hardening, the full `proptest` chaos (`I1–I8, I10–I12`) + real-OS filesystem verification suites, and the 500k-entry memory & scale budget verification harness.
 

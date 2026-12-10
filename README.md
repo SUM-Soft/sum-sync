@@ -43,36 +43,36 @@ Track public progress on the [SumSync Roadmap](https://github.com/users/SUM-Soft
 
 ## Installation
 
-> **Pre-release (`v0.1.0`):** The current `v0.1` pre-release delivers the Local ↔ Local CLI (`TwoWay`, `Mirror`, `Update`), dry-run `plan`, `sync`, and `audit`. Full crash-recovery reconciliation hardening and `proptest` chaos / real-OS integration suites ship in `v0.2` ([#10](https://github.com/SUM-Soft/sumsync/issues/10), [#11](https://github.com/SUM-Soft/sumsync/issues/11)).
+> **Latest release (`v0.2.0`):** The first full release of SumSync delivers the hardened Local ↔ Local CLI (`TwoWay`, `Mirror`, `Update`) with full crash-recovery reconciliation, `fencing_token` split-brain hardening, read-back verification, `conflicts` / `versions` inspection & restore commands, and the `proptest` chaos + real-OS integration suites. OneDrive Personal ships in `v0.3`.
 
 ### Pre-built Binaries (GitHub Releases)
 
 Download the archive for your platform along with `SHA256SUMS` from [GitHub Releases](https://github.com/SUM-Soft/sumsync/releases):
 
-- **Linux (`x86_64`):** `sumsync-v0.1.0-linux-x86_64.tar.gz`
-- **Windows (`x86_64`):** `sumsync-v0.1.0-windows-x86_64.zip`
-- **macOS (Apple Silicon):** `sumsync-v0.1.0-macos-arm64.tar.gz`
-- **macOS (Intel):** `sumsync-v0.1.0-macos-x86_64.tar.gz`
+- **Linux (`x86_64`):** `sumsync-v0.2.0-linux-x86_64.tar.gz`
+- **Windows (`x86_64`):** `sumsync-v0.2.0-windows-x86_64.zip`
+- **macOS (Apple Silicon):** `sumsync-v0.2.0-macos-arm64.tar.gz`
+- **macOS (Intel):** `sumsync-v0.2.0-macos-x86_64.tar.gz`
 
 Verify the checksum, extract, and confirm the binary runs:
 
 ```bash
 # Linux
 sha256sum -c SHA256SUMS --ignore-missing
-tar -xzf sumsync-v0.1.0-linux-x86_64.tar.gz
-./sumsync-v0.1.0-linux-x86_64/sumsync --version
+tar -xzf sumsync-v0.2.0-linux-x86_64.tar.gz
+./sumsync-v0.2.0-linux-x86_64/sumsync --version
 
 # macOS (replace <platform> with macos-arm64 or macos-x86_64)
-grep "sumsync-v0.1.0-<platform>.tar.gz" SHA256SUMS | shasum -a 256 -c -
-tar -xzf sumsync-v0.1.0-<platform>.tar.gz
-./sumsync-v0.1.0-<platform>/sumsync --version
+grep "sumsync-v0.2.0-<platform>.tar.gz" SHA256SUMS | shasum -a 256 -c -
+tar -xzf sumsync-v0.2.0-<platform>.tar.gz
+./sumsync-v0.2.0-<platform>/sumsync --version
 ```
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\sumsync-v0.1.0-windows-x86_64.zip -Algorithm SHA256
-Expand-Archive .\sumsync-v0.1.0-windows-x86_64.zip -DestinationPath .
-.\sumsync-v0.1.0-windows-x86_64\sumsync.exe --version
+Get-FileHash .\sumsync-v0.2.0-windows-x86_64.zip -Algorithm SHA256
+Expand-Archive .\sumsync-v0.2.0-windows-x86_64.zip -DestinationPath .
+.\sumsync-v0.2.0-windows-x86_64\sumsync.exe --version
 ```
 
 ### Build from Source
@@ -84,7 +84,7 @@ cargo install --path apps/sumsync-cli --locked
 sumsync --version
 ```
 
-## CLI Quickstart (`v0.1` Local ↔ Local)
+## CLI Quickstart (`v0.2` Local ↔ Local)
 
 ```bash
 # 1. Create a two-way local sync job with 30-day version snapshots
@@ -110,6 +110,14 @@ sumsync job list
 sumsync job show "Home-Backup"
 sumsync audit <run-id>
 sumsync audit <run-id> --json
+
+# 5. Review and resolve conflicts flagged for manual review
+sumsync conflicts list "Home-Backup"
+sumsync conflicts resolve "Home-Backup" --all --choose keep-both
+
+# 6. List and atomically restore preserved version snapshots
+sumsync versions list "Home-Backup"
+sumsync versions restore "Home-Backup" Reports/q3.xlsx --to Reports/q3-restored.xlsx
 ```
 
 **Safety defaults:**
