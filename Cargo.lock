@@ -948,7 +948,7 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "sumsync-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "serde",
@@ -965,7 +965,7 @@ dependencies = [
 
 [[package]]
 name = "sumsync-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proptest",
  "serde_json",
@@ -974,7 +974,7 @@ dependencies = [
 
 [[package]]
 name = "sumsync-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "globset",
  "icu_casemap",
@@ -988,7 +988,7 @@ dependencies = [
 
 [[package]]
 name = "sumsync-runner"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "blake3",
@@ -1015,7 +1015,7 @@ dependencies = [
 
 [[package]]
 name = "sumsync-state"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rusqlite",
  "serde",
@@ -1027,7 +1027,7 @@ dependencies = [
 
 [[package]]
 name = "sumsync-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "blake3",
