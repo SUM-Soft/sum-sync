@@ -70,6 +70,11 @@ jobs:
         shell: powershell
         run: powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
 
+      - name: Run Windows FAT32 & exFAT VHD case-folding soundness tests
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File scripts/verify-vhd-case-soundness.ps1
+
   msrv:
     name: MSRV (Rust 1.85.0)
     runs-on: ubuntu-latest

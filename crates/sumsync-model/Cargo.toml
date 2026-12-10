@@ -20,5 +20,8 @@ unicode-normalization.workspace = true
 proptest.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+libc.workspace = true
+
 [lints]
 workspace = true
