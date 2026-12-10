@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 - `v0.2`: Full startup crash-recovery reconciliation, `fencing_token` hardening, collision-free versioning CLI (`conflicts` / `versions`), `proptest` chaos invariants (`I1–I8, I10–I12`), and real Linux/Windows OS integration test suites ([#10](https://github.com/SUM-Soft/sumsync/issues/10), [#11](https://github.com/SUM-Soft/sumsync/issues/11)).
+- **Memory & Scale Budgets verification harness ([#48](https://github.com/SUM-Soft/sumsync/issues/48)):** fast default CI regressions for bounded `<= 10 MiB` streaming chunk buffers (`> 32 MiB` synthetic transfers on `MemoryEndpoint`) and `UnchangedBothSides` omission in `DiffPlan.decisions` / `run_audit_events`, plus opt-in `#[ignore]` 500,000-entry steady-state/incremental scale harnesses for `sumsync-runner` and `sumsync-state` with recorded baseline timings/RSS/DB sizes ([docs/scale-budget.md](docs/scale-budget.md)). Fixed the `MemoryEndpoint` O(children) NFC sibling-resolution bottleneck uncovered by benchmarking (monotonic `has_non_nfc_raw_names` fast path), lifting 500k-entry seeding from non-terminating to ~54,000 entries/s per side.
 
 ## [0.1.0] - 2026-12-06
 
