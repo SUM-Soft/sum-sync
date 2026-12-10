@@ -828,6 +828,79 @@ impl MemoryEndpoint {
         Ok(entry)
     }
 
+    /// Overwrites an existing regular file at `path` in place (simulating POSIX `O_TRUNC` /
+    /// in-place editor save), preserving its existing `file_id` while rotating `etag`/`ctag`
+    /// and updating `data` and quantized `mtime_ms`.
+    pub fn edit_file_in_place(
+        &self,
+        path: &RelPath,
+        data: impl Into<Bytes>,
+        mtime_ms: i64,
+    ) -> Result<FileEntry, StorageError> {
+        let mut guard = self.lock_state()?;
+        let stored_mtime = self.quantize_mtime(mtime_ms);
+        let Some(parent_raw) = resolve_parent_dir_locked(&mut guard, path)? else {
+            return Err(StorageError::Permanent(format!("file '{path}' not found")));
+        };
+        let (target_raw, existing_fid, existing_mode, parent_id) = {
+            let dir = get_dir_by_raw_path(&guard.root, &parent_raw)?;
+            let matches = find_nfc_matches(dir, path.file_name());
+            if matches.len() > 1 {
+                return Err(StorageError::Permanent(format!(
+                    "NFC normalization collision at '{path}': {matches:?}"
+                )));
+            }
+            let Some(target_raw) = matches.into_iter().next() else {
+                return Err(StorageError::Permanent(format!("file '{path}' not found")));
+            };
+            let Some(node) = dir.children.get(&target_raw) else {
+                return Err(StorageError::Permanent(format!("file '{path}' not found")));
+            };
+            let Node::File(existing) = node else {
+                return Err(StorageError::PreconditionFailed {
+                    path: path.clone(),
+                    reason: format!("cannot edit non-file entry ({:?}) in place", node.kind()),
+                });
+            };
+            (
+                target_raw,
+                existing.file_id.clone(),
+                existing.unix_mode,
+                dir.file_id.clone(),
+            )
+        };
+
+        let fid = existing_fid.unwrap_or_else(|| guard.alloc_file_id());
+        let etag = guard.alloc_etag();
+        let ctag = guard.alloc_ctag();
+
+        let file_node = Node::File(FileNode {
+            file_id: Some(fid.clone()),
+            mtime_ms: stored_mtime,
+            etag: Some(etag),
+            ctag: Some(ctag),
+            data: data.into(),
+            unix_mode: existing_mode,
+        });
+        let entry = file_node.to_file_entry(path.clone(), self.emit_file_ids);
+        let meta = file_node.to_remote_metadata(self.emit_file_ids);
+
+        let dir = get_dir_mut_by_raw_path(&mut guard.root, &parent_raw)?;
+        dir.children.insert(target_raw.clone(), file_node);
+
+        if self.capabilities.supports_delta_scan {
+            guard.record_delta(DeltaItem {
+                item_id: fid,
+                parent_id,
+                name: target_raw,
+                deleted: false,
+                metadata: Some(meta),
+            });
+        }
+
+        Ok(entry)
+    }
+
     /// Seeds a file at an explicit **raw (possibly unnormalized / NFD)** segment path without
     /// populating the sparse `raw_name_exceptions` cache (enabling cold/pre-scan tests).
     pub fn seed_raw_file(

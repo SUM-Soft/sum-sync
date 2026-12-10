@@ -322,9 +322,18 @@ fn reconstruct_full_reset_delta(root: &RootInfo, batch: DeltaBatch) -> EndpointS
         }
     }
 
+    // Process shallowest paths first so any colliding parent directory is registered in
+    // `collided_paths` BEFORE inspecting its descendants (preventing spurious duplicate
+    // `NormalizationCollision` issues for identically-named children inside collided dirs).
+    let mut ordered_paths: Vec<(RelPath, Vec<&DeltaItem>)> = by_path.into_iter().collect();
+    ordered_paths.sort_by(|(a, _), (b, _)| a.depth().cmp(&b.depth()).then_with(|| a.cmp(b)));
+
     let mut collided_paths: Vec<RelPath> = Vec::new();
     let mut entries = BTreeMap::new();
-    for (rel_path, group) in &by_path {
+    for (rel_path, group) in ordered_paths {
+        if collided_paths.iter().any(|c| rel_path.is_descendant_of(c)) {
+            continue;
+        }
         if group.len() > 1 {
             let mut raw_names: Vec<String> = group.iter().map(|it| it.name.clone()).collect();
             raw_names.sort();
@@ -332,12 +341,7 @@ fn reconstruct_full_reset_delta(root: &RootInfo, batch: DeltaBatch) -> EndpointS
                 normalized_path: rel_path.clone(),
                 raw_names,
             });
-            collided_paths.push(rel_path.clone());
-        }
-    }
-
-    for (rel_path, group) in by_path {
-        if group.len() > 1 || collided_paths.iter().any(|c| rel_path.is_descendant_of(c)) {
+            collided_paths.push(rel_path);
             continue;
         }
         let item = group[0];
@@ -385,34 +389,51 @@ fn resolve_delta_item_path(
 
     let result = (|| {
         let item = active_items.get(item_id)?;
+
+        // Resolve the parent chain up to `root_id` FIRST so out-of-scope, ancestor, or cyclic
+        // items (e.g., drive root above a subfolder sync root with an empty/special name) are
+        // cleanly ignored without emitting spurious blocking `ScanIssue::InvalidLocalPath`.
+        let parent_rel: Option<RelPath> = if item.parent_id.as_deref() == root_id {
+            None
+        } else {
+            let parent_id = item.parent_id.as_deref()?;
+            let parent_item = active_items.get(parent_id)?;
+            if parent_item
+                .metadata
+                .as_ref()
+                .is_none_or(|meta| meta.kind != EntryKind::Directory)
+            {
+                return None;
+            }
+            Some(resolve_delta_item_path(
+                parent_id,
+                root_id,
+                active_items,
+                resolved,
+                visiting,
+                issues,
+            )?)
+        };
+
         let seg_rel = match RelPath::from_segments([item.name.as_str()]) {
             Ok(seg) => seg,
             Err(err) => {
+                let raw_path = match &parent_rel {
+                    Some(p) => format!("{p}/{}", item.name),
+                    None => item.name.clone(),
+                };
                 issues.push(ScanIssue::InvalidLocalPath {
-                    raw_path: item.name.clone(),
+                    raw_path,
                     reason: err.to_string(),
                 });
                 return None;
             }
         };
 
-        if item.parent_id.as_deref() == root_id {
-            return Some(seg_rel);
-        }
-
-        let parent_id = item.parent_id.as_deref()?;
-        let parent_item = active_items.get(parent_id)?;
-        if parent_item
-            .metadata
-            .as_ref()
-            .is_none_or(|meta| meta.kind != EntryKind::Directory)
-        {
-            return None;
-        }
-
-        let parent_rel =
-            resolve_delta_item_path(parent_id, root_id, active_items, resolved, visiting, issues)?;
-        Some(parent_rel.join_path(&seg_rel))
+        Some(match parent_rel {
+            Some(p) => p.join_path(&seg_rel),
+            None => seg_rel,
+        })
     })();
 
     visiting.remove(item_id);
@@ -487,18 +508,25 @@ mod tests {
                     deleted: true,
                     metadata: None,
                 },
-                // Out-of-scope orphan + cycle (must be ignored without looping).
+                // Out-of-scope orphan & drive-root ancestor with invalid/empty names (must NOT emit InvalidLocalPath).
+                DeltaItem {
+                    item_id: "drive-root".to_owned(),
+                    parent_id: None,
+                    name: String::new(),
+                    deleted: false,
+                    metadata: Some(meta(EntryKind::Directory, 0, "drive-root")),
+                },
                 DeltaItem {
                     item_id: "orphan".to_owned(),
                     parent_id: Some("external-parent".to_owned()),
-                    name: "outside.txt".to_owned(),
+                    name: "..".to_owned(),
                     deleted: false,
                     metadata: Some(meta(EntryKind::File, 5, "orphan")),
                 },
                 DeltaItem {
                     item_id: "cyc-a".to_owned(),
                     parent_id: Some("cyc-b".to_owned()),
-                    name: "a".to_owned(),
+                    name: String::new(),
                     deleted: false,
                     metadata: Some(meta(EntryKind::Directory, 0, "cyc-a")),
                 },
@@ -509,7 +537,17 @@ mod tests {
                     deleted: false,
                     metadata: Some(meta(EntryKind::Directory, 0, "cyc-b")),
                 },
-                // NFC/NFD collision on a directory + child underneath (both dirs & child omitted).
+                // In-scope nested item with an invalid segment (MUST emit InvalidLocalPath with full `docs/..`).
+                DeltaItem {
+                    item_id: "bad-nested".to_owned(),
+                    parent_id: Some("dir-1".to_owned()),
+                    name: "..".to_owned(),
+                    deleted: false,
+                    metadata: Some(meta(EntryKind::File, 1, "bad-nested")),
+                },
+                // NFC/NFD collision on parent directories BOTH containing an identically-named
+                // child `child.txt`: MUST emit ONLY ONE NormalizationCollision (for `café`), NOT
+                // a spurious collision for `café/child.txt`, and omit both dirs and children.
                 DeltaItem {
                     item_id: "nfc-dir".to_owned(),
                     parent_id: Some("root-0".to_owned()),
@@ -530,6 +568,13 @@ mod tests {
                     name: "child.txt".to_owned(),
                     deleted: false,
                     metadata: Some(meta(EntryKind::File, 7, "under-nfc")),
+                },
+                DeltaItem {
+                    item_id: "under-nfd".to_owned(),
+                    parent_id: Some("nfd-dir".to_owned()),
+                    name: "child.txt".to_owned(),
+                    deleted: false,
+                    metadata: Some(meta(EntryKind::File, 9, "under-nfd")),
                 },
             ],
             issues: Vec::new(),
@@ -552,11 +597,6 @@ mod tests {
         assert!(
             !snap
                 .entries
-                .contains_key(&RelPath::new("outside.txt").unwrap())
-        );
-        assert!(
-            !snap
-                .entries
                 .contains_key(&RelPath::new("caf\u{00e9}").unwrap())
         );
         assert!(
@@ -564,11 +604,37 @@ mod tests {
                 .entries
                 .contains_key(&RelPath::new("caf\u{00e9}/child.txt").unwrap())
         );
-        assert!(snap.issues.iter().any(|iss| matches!(
-            iss,
+
+        let norm_issues: Vec<&ScanIssue> = snap
+            .issues
+            .iter()
+            .filter(|iss| matches!(iss, ScanIssue::NormalizationCollision { .. }))
+            .collect();
+        assert_eq!(
+            norm_issues.len(),
+            1,
+            "expected exactly 1 NormalizationCollision (for parent dir only), got {norm_issues:?}"
+        );
+        assert!(matches!(
+            norm_issues[0],
             ScanIssue::NormalizationCollision { normalized_path, .. }
                 if *normalized_path == RelPath::new("caf\u{00e9}").unwrap()
-        )));
+        ));
+
+        let invalid_issues: Vec<&ScanIssue> = snap
+            .issues
+            .iter()
+            .filter(|iss| matches!(iss, ScanIssue::InvalidLocalPath { .. }))
+            .collect();
+        assert_eq!(
+            invalid_issues.len(),
+            1,
+            "out-of-scope/cyclic invalid names must not emit InvalidLocalPath; got {invalid_issues:?}"
+        );
+        assert!(matches!(
+            invalid_issues[0],
+            ScanIssue::InvalidLocalPath { raw_path, .. } if raw_path == "docs/.."
+        ));
     }
 
     #[test]

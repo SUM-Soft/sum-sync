@@ -1008,12 +1008,18 @@ proptest! {
                         .expect("move folder");
                 }
                 I5CleanRenameKind::FileRenamePlusEdit { new_payload } => {
-                    // Rename preserving file_id, then edit content in place with distinct bytes.
+                    // Rename preserving file_id, then edit content IN PLACE preserving the SAME
+                    // file_id so Step 3's primary file_id rename+edit safety guard (§6.5.2) is
+                    // genuinely exercised on every preset!
                     let st = source_ep
                         .stat(&rp("src/orig.bin"))
                         .await
                         .expect("stat")
                         .expect("orig exists");
+                    assert!(
+                        st.file_id.is_some(),
+                        "I5a FileRenamePlusEdit requires stable source file_id"
+                    );
                     source_ep
                         .move_entry_if_unchanged(
                             &rp("src/orig.bin"),
@@ -1027,9 +1033,13 @@ proptest! {
                     if modified == base_payload {
                         modified.push(0xAA);
                     }
-                    source_ep
-                        .seed_file(&rp("src/edited.bin"), modified, t2)
-                        .expect("edit renamed file");
+                    let edited_entry = source_ep
+                        .edit_file_in_place(&rp("src/edited.bin"), modified, t2)
+                        .expect("edit renamed file in place");
+                    assert_eq!(
+                        edited_entry.file_id, st.file_id,
+                        "I5a: in-place edit must preserve file_id so Step 3 rename+edit guard executes"
+                    );
                 }
             }
 
@@ -3674,6 +3684,10 @@ proptest! {
                 }
                 CaseOnlyRenameScenario::FileCaseRenamePlusEdit { new_payload } => {
                     let st = harness.left.stat(&rp("notes.txt")).await.expect("stat").expect("exists");
+                    assert!(
+                        st.file_id.is_some(),
+                        "I11b FileCaseRenamePlusEdit requires stable source file_id"
+                    );
                     harness
                         .left
                         .move_entry_if_unchanged(
@@ -3688,10 +3702,14 @@ proptest! {
                     if edited == base_payload {
                         edited.push(0xAB);
                     }
-                    harness
+                    let edited_entry = harness
                         .left
-                        .seed_file(&rp("Notes.TXT"), edited, t2)
-                        .expect("edit after case rename");
+                        .edit_file_in_place(&rp("Notes.TXT"), edited, t2)
+                        .expect("edit after case rename in place");
+                    assert_eq!(
+                        edited_entry.file_id, st.file_id,
+                        "I11b: in-place edit must preserve file_id so grouped Move(case_only: true) + Copy executes"
+                    );
                 }
                 CaseOnlyRenameScenario::DirCaseRename {
                     child_payloads,
@@ -3713,8 +3731,8 @@ proptest! {
                         edited.push(0xEE);
                         harness
                             .left
-                            .seed_file(&rp("Docs/p0.txt"), edited, t2)
-                            .expect("edit child inside case-renamed dir");
+                            .edit_file_in_place(&rp("Docs/p0.txt"), edited, t2)
+                            .expect("edit child inside case-renamed dir in place");
                     }
                 }
                 CaseOnlyRenameScenario::CaseFoldSwap { .. } => {
@@ -3804,36 +3822,132 @@ proptest! {
             harness.assert_no_temp_remnants();
             harness.assert_baseline_matches_live_hashes().await;
 
-            // For DirCaseRename, verify baseline descendant paths were updated to `Docs/...`.
-            if let CaseOnlyRenameScenario::DirCaseRename { child_payloads, .. } = &scenario {
-                let base = harness.baseline();
-                assert!(base.contains_key(&rp("Docs")));
-                assert!(!base.contains_key(&rp("docs")));
-                for i in 0..child_payloads.len() {
-                    assert!(base.contains_key(&rp(&format!("Docs/p{i}.txt"))));
-                    assert!(!base.contains_key(&rp(&format!("docs/p{i}.txt"))));
+            // Assert exact planned Move / compound action_group_id shapes for every I11b scenario!
+            match &scenario {
+                CaseOnlyRenameScenario::FileCaseRename { nested } => {
+                    let (from, to) = if *nested {
+                        (rp("sub/alpha.txt"), rp("sub/Alpha.TXT"))
+                    } else {
+                        (rp("café.txt"), rp("CAFÉ.txt"))
+                    };
+                    assert!(
+                        outcome.plan.actions.iter().any(|a| matches!(
+                            a,
+                            Action::Move {
+                                side: Side::Right,
+                                from: mf,
+                                to: mt,
+                                kind: EntryKind::File,
+                                case_only: true,
+                                ..
+                            } if *mf == from && *mt == to
+                        )),
+                        "I11b violated on {preset:?}: expected case_only File Move {from} -> {to}, got {:?}",
+                        outcome.plan.actions
+                    );
                 }
-            }
-
-            // For SharpSRename, verify `case_only == preset.is_unicode_full()` per docs/specs/engine.md §6.5.1!
-            if matches!(scenario, CaseOnlyRenameScenario::SharpSRename) {
-                let expected_case_only = preset.is_unicode_full();
-                assert!(
-                    outcome.plan.actions.iter().any(|a| matches!(
-                        a,
+                CaseOnlyRenameScenario::FileCaseRenamePlusEdit { .. } => {
+                    let move_gid = outcome.plan.actions.iter().find_map(|a| match a {
                         Action::Move {
                             side: Side::Right,
                             from,
                             to,
-                            case_only,
+                            kind: EntryKind::File,
+                            case_only: true,
+                            action_group_id: Some(gid),
                             ..
-                        } if *from == rp("Straße.txt")
-                            && *to == rp("STRASSE.txt")
-                            && *case_only == expected_case_only
-                    )),
-                    "I11b violated on {preset:?}: expected Straße->STRASSE Move with case_only={expected_case_only}, got {:?}",
-                    outcome.plan.actions
-                );
+                        } if *from == rp("notes.txt") && *to == rp("Notes.TXT") => Some(gid.as_str()),
+                        _ => None,
+                    });
+                    assert!(
+                        move_gid.is_some(),
+                        "I11b violated on {preset:?}: FileCaseRenamePlusEdit must emit grouped Move(case_only: true), got {:?}",
+                        outcome.plan.actions
+                    );
+                    assert!(
+                        outcome.plan.actions.iter().any(|a| matches!(
+                            a,
+                            Action::Copy {
+                                from: Side::Left,
+                                to: Side::Right,
+                                path,
+                                action_group_id,
+                                ..
+                            } if *path == rp("Notes.TXT") && action_group_id.as_deref() == move_gid
+                        )),
+                        "I11b violated on {preset:?}: FileCaseRenamePlusEdit must pair Move with Copy sharing action_group_id {move_gid:?}, got {:?}",
+                        outcome.plan.actions
+                    );
+                }
+                CaseOnlyRenameScenario::DirCaseRename { child_payloads, .. } => {
+                    assert!(
+                        outcome.plan.actions.iter().any(|a| matches!(
+                            a,
+                            Action::Move {
+                                side: Side::Right,
+                                from,
+                                to,
+                                kind: EntryKind::Directory,
+                                case_only: true,
+                                ..
+                            } if *from == rp("docs") && *to == rp("Docs")
+                        )),
+                        "I11b violated on {preset:?}: DirCaseRename must emit case_only Directory Move docs -> Docs, got {:?}",
+                        outcome.plan.actions
+                    );
+                    let base = harness.baseline();
+                    assert!(base.contains_key(&rp("Docs")));
+                    assert!(!base.contains_key(&rp("docs")));
+                    for i in 0..child_payloads.len() {
+                        assert!(base.contains_key(&rp(&format!("Docs/p{i}.txt"))));
+                        assert!(!base.contains_key(&rp(&format!("docs/p{i}.txt"))));
+                    }
+                }
+                CaseOnlyRenameScenario::CaseFoldSwap { .. } => {
+                    let swap_moves = outcome
+                        .plan
+                        .actions
+                        .iter()
+                        .filter(|a| {
+                            matches!(
+                                a,
+                                Action::Move {
+                                    side: Side::Right,
+                                    from,
+                                    to,
+                                    action_group_id: Some(_),
+                                    ..
+                                } if from.as_str().contains(".sumsync.swap.")
+                                    || to.as_str().contains(".sumsync.swap.")
+                            )
+                        })
+                        .count();
+                    assert!(
+                        swap_moves >= 4,
+                        "I11b violated on {preset:?}: CaseFoldSwap must emit >= 4 grouped .sumsync.swap.* Moves, got {:?}",
+                        outcome.plan.actions
+                    );
+                }
+                CaseOnlyRenameScenario::SharpSRename => {
+                    // Verify `case_only == preset.is_unicode_full()` per docs/specs/engine.md §6.5.1!
+                    let expected_case_only = preset.is_unicode_full();
+                    assert!(
+                        outcome.plan.actions.iter().any(|a| matches!(
+                            a,
+                            Action::Move {
+                                side: Side::Right,
+                                from,
+                                to,
+                                case_only,
+                                ..
+                            } if *from == rp("Straße.txt")
+                                && *to == rp("STRASSE.txt")
+                                && *case_only == expected_case_only
+                        )),
+                        "I11b violated on {preset:?}: expected Straße->STRASSE Move with case_only={expected_case_only}, got {:?}",
+                        outcome.plan.actions
+                    );
+                }
             }
 
             let t4 = harness.clock.tick(4_000);
