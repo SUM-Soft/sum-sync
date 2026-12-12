@@ -3,10 +3,11 @@
 [![CI](https://github.com/SUM-Soft/sumsync/actions/workflows/ci.yml/badge.svg)](https://github.com/SUM-Soft/sumsync/actions/workflows/ci.yml)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
-**A 100% native Rust file synchronization and versioned backup engine by [SUMsoft Solutions](https://sumsoftsolutions.com/).**
+**A 100% native Rust file synchronization engine designed around data safety, by [SUMsoft Solutions](https://sumsoftsolutions.com/).**
 
 > **Core Principle: Zero silent data loss.**  
 > All sync planning is pure, deterministic, previewable, auditable, and protected by safety guardrails before any I/O occurs.
+> *(Note: SumSync is a file synchronization engine with protective version snapshots — not a replacement for dedicated off-site or archival backups.)*
 
 <p align="center">
   <img src="docs/assets/sumsync-demo.gif" alt="SumSync CLI demo: dry-run plan, conflict-safe sync, and atomic version restore" width="800" />
@@ -26,7 +27,16 @@
   - Two-sided TOCTOU checks (source stability mid-read + target stability pre-overwrite/delete)
   - Collision-free version snapshots before destructive operations (`.sumsync-versions/<timestamp>_<run_id>/<op_id>/<path>`)
   - Empty-root unmounted NAS/USB circuit breaker, delete-threshold circuit breaker, case-collision & Unicode NFC collision guards
-- **Linux First-Class & Cross-OS Correct:** Headless CLI and `systemd`-ready daemon sharing 100% of the core engine across Linux, Windows, and macOS.
+- **Linux First-Class & Cross-OS Correct:** Headless CLI running identically across Linux, Windows, and macOS (`sumsync daemon` background scheduling planned for an upcoming release).
+
+## How SumSync Compares
+
+SumSync focuses specifically on **deterministic dry-run planning, crash-recoverable dual-write state, and explicit conflict/version safety** in a single zero-FFI Rust binary:
+
+- **vs. `rsync`:** `rsync` excels at one-way mirroring over SSH, but does not maintain a 3-way baseline for bidirectional conflict detection or atomic crash-reconciled version recovery.
+- **vs. `unison`:** `unison` pioneered safe bidirectional sync, but requires matching OCaml versions across peers and has no native cloud/object backends; SumSync aims for single-binary local, OneDrive (`v0.3`–`v0.4`), and NAS/cloud (`v0.5`) sync.
+- **vs. `rclone bisync`:** `rclone` supports dozens of remotes today, whereas SumSync trades breadth for a strictly verified, pure zero-I/O 3-way planner (`proptest` invariants **I1–I12**), fenced OS+SQLite locks, and built-in collision-free version snapshots.
+- **vs. `Syncthing`:** `Syncthing` is ideal for continuous peer-to-peer mesh sync between always-on devices; SumSync targets explicit, previewable job-based sync (`plan` → `sync` → `audit`) across local drives, removable media, and (upcoming) OneDrive/NAS endpoints.
 
 ## Architecture Overview
 
@@ -94,36 +104,36 @@ sumsync --version
 
 ```bash
 # 1. Create a two-way local sync job with 30-day version snapshots
-sumsync job create "Home-Backup" \
+sumsync job create "Docs-Sync" \
   --mode two-way \
   --left local:///home/user/Docs \
-  --right local:///mnt/backup/Docs \
+  --right local:///mnt/drive/Docs \
   --exclude "**/node_modules/**" \
   --exclude "**/.git/**" \
   --versioning trash:30d
 
-# (On Windows, pass e.g. --left local:///C:/Users/you/Docs --right local:///D:/Backup/Docs)
+# (On Windows, pass e.g. --left local:///C:/Users/you/Docs --right local:///D:/Drive/Docs)
 
 # 2. Preview the deterministic diff plan (dry-run; no files modified)
-sumsync plan "Home-Backup"
-sumsync plan "Home-Backup" --json
+sumsync plan "Docs-Sync"
+sumsync plan "Docs-Sync" --json
 
 # 3. Execute the sync (or pass --dry-run to preview)
-sumsync sync "Home-Backup"
+sumsync sync "Docs-Sync"
 
 # 4. Inspect configured jobs and the persisted run audit trail
 sumsync job list
-sumsync job show "Home-Backup"
+sumsync job show "Docs-Sync"
 sumsync audit <run-id>
 sumsync audit <run-id> --json
 
 # 5. Review and resolve conflicts flagged for manual review
-sumsync conflicts list "Home-Backup"
-sumsync conflicts resolve "Home-Backup" --all --choose keep-both
+sumsync conflicts list "Docs-Sync"
+sumsync conflicts resolve "Docs-Sync" --all --choose keep-both
 
 # 6. List and atomically restore preserved version snapshots
-sumsync versions list "Home-Backup"
-sumsync versions restore "Home-Backup" Reports/q3.xlsx --to Reports/q3-restored.xlsx
+sumsync versions list "Docs-Sync"
+sumsync versions restore "Docs-Sync" Reports/q3.xlsx --to Reports/q3-restored.xlsx
 ```
 
 **Safety defaults:**
