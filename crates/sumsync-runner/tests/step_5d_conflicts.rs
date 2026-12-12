@@ -1531,6 +1531,11 @@ proptest! {
                 }
             }
 
+            let mtime_tolerance_ms = left
+                .capabilities()
+                .mtime_granularity_ms
+                .max(right.capabilities().mtime_granularity_ms);
+
             for (idx, spec) in specs.iter().enumerate() {
                 let p = rp(&spec.name);
                 // Invariant I2: both Left's and Right's modified bytes MUST still exist somewhere
@@ -1550,8 +1555,10 @@ proptest! {
                     assert_eq!(read_mem_bytes(&left, &p).unwrap(), orig_left[&p]);
                     assert_eq!(read_mem_bytes(&right, &p).unwrap(), orig_right[&p]);
                     assert!(out.remaining_conflicts.iter().any(|c| c.path == p));
-                } else if choice == ConflictChoice::Newer && spec.left_mtime == spec.right_mtime {
-                    // Equal-mtime tie under `newer` MUST remain untouched & listed unresolved.
+                } else if choice == ConflictChoice::Newer
+                    && spec.left_mtime.abs_diff(spec.right_mtime) <= mtime_tolerance_ms
+                {
+                    // Within-tolerance mtime tie under `newer` MUST remain untouched & listed unresolved.
                     assert_eq!(read_mem_bytes(&left, &p).unwrap(), orig_left[&p]);
                     assert_eq!(read_mem_bytes(&right, &p).unwrap(), orig_right[&p]);
                     assert!(out.unresolved_selected_paths.contains(&p));
