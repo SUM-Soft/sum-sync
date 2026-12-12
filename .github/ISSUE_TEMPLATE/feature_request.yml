@@ -1,0 +1,33 @@
+name: Feature request
+description: Suggest an improvement, CLI enhancement, or new capability
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Before opening a feature request, please check the [Roadmap](https://github.com/users/SUM-Soft/projects/1) and [GitHub Discussions](https://github.com/SUM-Soft/sumsync/discussions).
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow or safety problem are you trying to solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How would you like SumSync to behave (CLI flags, safety rules, output format, etc.)?
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered (optional)
+      description: Any workarounds or alternative designs you've considered.
+    validations:
+      required: false

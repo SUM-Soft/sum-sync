@@ -1,0 +1,83 @@
+name: Bug report
+description: Report a bug, unexpected sync behavior, crash, or data-safety issue
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please redact any personal file paths, usernames, or tokens before pasting CLI output.
+        For security vulnerabilities, please follow [SECURITY.md](../../SECURITY.md) instead of opening a public issue.
+
+  - type: input
+    id: version
+    attributes:
+      label: SumSync version
+      description: Output of `sumsync --version`
+      placeholder: "sumsync 0.2.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Linux (x86_64)
+        - Linux (aarch64)
+        - Windows (x86_64)
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x86_64)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: filesystems
+    attributes:
+      label: Left / Right filesystems
+      description: Filesystems involved (e.g., ext4 ↔ exFAT USB, NTFS ↔ NTFS, APFS ↔ FAT32)
+      placeholder: "ext4 -> NTFS"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Sync mode
+      options:
+        - two-way
+        - mirror
+        - update
+        - Not applicable / other command
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Exact commands or directory state needed to trigger the issue.
+      placeholder: |
+        1. sumsync job create ...
+        2. sumsync plan ...
+        3. sumsync sync ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant output (optional)
+      description: Paste sanitized output from `sumsync plan --json`, `sumsync audit <run-id>`, or CLI stderr.
+      render: text
+    validations:
+      required: false

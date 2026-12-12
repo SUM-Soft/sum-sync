@@ -155,7 +155,11 @@ bash scripts/verify.sh
 powershell -ExecutionPolicy Bypass -File scripts/verify.ps1
 ```
 
-## Contributing
+## Feedback & Contributing
+
+- **Questions, feedback, and architecture discussions:** [GitHub Discussions](https://github.com/SUM-Soft/sumsync/discussions)
+- **Bugs and feature requests:** [GitHub Issues](https://github.com/SUM-Soft/sumsync/issues/new/choose)
+- **Security vulnerabilities:** See [SECURITY.md](SECURITY.md)
 
 Please read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request. Commits follow [Conventional Commits](https://www.conventionalcommits.org/), and strict dependency DAG boundaries plus all safety invariants are enforced as CI gates.
 
