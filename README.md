@@ -8,6 +8,12 @@
 > **Core Principle: Zero silent data loss.**  
 > All sync planning is pure, deterministic, previewable, auditable, and protected by safety guardrails before any I/O occurs.
 
+<p align="center">
+  <img src="docs/assets/sumsync-demo.gif" alt="SumSync CLI demo: dry-run plan, conflict-safe sync, and atomic version restore" width="800" />
+  <br />
+  <em>Preview with <code>sumsync plan</code> · Hold conflicts untouched during <code>sumsync sync</code> · Restore atomically with <code>sumsync versions restore</code> (<a href="https://www.sumsoftsolutions.com/products/sumsync/#demo">watch 40s narrated demo</a>)</em>
+</p>
+
 ---
 
 ## Why SumSync?
